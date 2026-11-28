@@ -58,8 +58,8 @@ pub use storage::{
     delete_entity_by_id, delete_entity_documents, delete_entity_type, dump_all, encode_document,
     entity_exists, entity_type_exists, get_entity_schema, get_list_of_ids, import_all,
     is_core_entity_type, list_entities, list_entities_guarded, list_entity_types,
-    list_public_entity_types, new_import_rejection, paginate, read_entity_by_id,
-    read_entity_bytes_by_id, take_write_failure, update_entity_by_id, update_entity_schema,
-    update_list_of_entities, validate_import, write_entity, write_entity_bytes,
-    write_list_of_entities, write_list_of_entities_bytes,
+    list_public_entity_types, new_import_rejection, note_write_failure, paginate,
+    read_entity_by_id, read_entity_bytes_by_id, take_write_failure, update_entity_by_id,
+    update_entity_schema, update_list_of_entities, validate_import, write_entity,
+    write_entity_bytes, write_list_of_entities, write_list_of_entities_bytes,
 };

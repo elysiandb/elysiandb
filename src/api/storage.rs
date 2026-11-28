@@ -173,6 +173,20 @@ fn failure_of(err: &BoxError) -> Option<WriteFailure> {
     None
 }
 
+pub fn note_write_failure(err: &BoxError) -> bool {
+    let Some(failure) = failure_of(err) else {
+        return false;
+    };
+
+    WRITE_FAILURE.with(|f| {
+        if f.get().is_none() {
+            f.set(Some(failure));
+        }
+    });
+
+    true
+}
+
 pub(crate) fn log_write_error(op: &str, entity: &[u8], err: Result<(), BoxError>) {
     let Err(err) = err else {
         return;
@@ -182,13 +196,7 @@ pub(crate) fn log_write_error(op: &str, entity: &[u8], err: Result<(), BoxError>
         return;
     }
 
-    if let Some(failure) = failure_of(&err) {
-        WRITE_FAILURE.with(|f| {
-            if f.get().is_none() {
-                f.set(Some(failure));
-            }
-        });
-    }
+    note_write_failure(&err);
 
     API_LOG.error(
         "write failed",
