@@ -44,6 +44,7 @@ pub struct Tx<'e> {
     clear: bool,
     decoded: HashMap<Vec<u8>, Decoded>,
     failure: Option<BoxError>,
+    ensured: BTreeSet<Vec<u8>>,
 }
 
 fn doc_key(entity: &[u8], id: &[u8]) -> Vec<u8> {
@@ -88,6 +89,7 @@ impl Engine {
             clear: false,
             decoded: HashMap::new(),
             failure: None,
+            ensured: BTreeSet::new(),
         }
     }
 
@@ -318,7 +320,8 @@ impl Engine {
     ) -> Result<Ticket, BoxError> {
         let type_ops = tx.clear
             || tx.ops.iter().any(|op| {
-                op.kind == journal::KIND_ENTITY_CREATE || op.kind == journal::KIND_ENTITY_DROP
+                op.kind == journal::KIND_ENTITY_DROP
+                    || (op.kind == journal::KIND_ENTITY_CREATE && !self.type_exists(&op.entity))
             });
 
         let types_guard = if type_ops {
@@ -367,7 +370,7 @@ impl Engine {
 
         let mut recs: Vec<Record> = Vec::with_capacity(tx.ops.len());
         let mut docs: Vec<DocRef> = Vec::with_capacity(tx.ops.len());
-        let mut types = self.types();
+        let mut types = if type_ops { self.types() } else { Vec::new() };
 
         for op in &tx.ops {
             match op.kind {
@@ -404,7 +407,7 @@ impl Engine {
                     docs.push(None);
                 }
                 journal::KIND_ENTITY_CREATE => {
-                    if types.contains(&op.entity) {
+                    if !type_ops || types.contains(&op.entity) {
                         continue;
                     }
                     types.push(op.entity.clone());
@@ -636,6 +639,10 @@ impl<'e> Tx<'e> {
     }
 
     pub fn ensure_type(&mut self, entity: &[u8]) {
+        if self.ensured.contains(entity) {
+            return;
+        }
+        self.ensured.insert(entity.to_vec());
         self.ops.push(TxOp {
             kind: journal::KIND_ENTITY_CREATE,
             entity: entity.to_vec(),
@@ -646,6 +653,7 @@ impl<'e> Tx<'e> {
     }
 
     pub fn drop_type(&mut self, entity: &[u8]) {
+        self.ensured.remove(entity);
         self.ops.push(TxOp {
             kind: journal::KIND_ENTITY_DROP,
             entity: entity.to_vec(),
@@ -656,6 +664,7 @@ impl<'e> Tx<'e> {
     }
 
     pub fn clear_all(&mut self) {
+        self.ensured.clear();
         self.ops.push(TxOp {
             kind: journal::KIND_CLEAR_ALL,
             entity: Vec::new(),
