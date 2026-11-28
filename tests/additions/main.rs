@@ -2,6 +2,7 @@
 mod tempdir;
 
 mod adminui;
+mod batch;
 mod boot;
 mod build;
 mod cache;

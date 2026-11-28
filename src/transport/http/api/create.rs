@@ -1,5 +1,5 @@
 use crate::acl;
-use crate::api::{self, ByteFields, WriteSimulation, encode_document};
+use crate::api::{self, ByteFields, encode_document};
 use crate::cache;
 use crate::engine;
 use crate::globals;
@@ -159,10 +159,7 @@ fn handle_entity_list(ctx: &mut RequestCtx, entity: &[u8], body: &[u8]) -> bool 
         fields.apply(item);
     }
 
-    let (mut validation_errors, valid) = simulate_list_write(entity, &list);
-    if valid {
-        validation_errors = engine::write_list_of_entities_bytes(entity, &mut list, &fields);
-    }
+    let validation_errors = engine::write_list_of_entities_bytes(entity, &mut list, &fields);
 
     if has_validation_errors(&validation_errors) {
         send_list_validation_errors(ctx, &validation_errors);
@@ -183,21 +180,6 @@ fn handle_entity_list(ctx: &mut RequestCtx, entity: &[u8], body: &[u8]) -> bool 
     ctx.set_body(response);
 
     true
-}
-
-fn simulate_list_write(entity: &[u8], list: &[Map]) -> (Vec<Vec<ValidationError>>, bool) {
-    let mut simulation = WriteSimulation::new(
-        Box::new(engine::get_entity_schema),
-        Box::new(engine::read_entity_by_id),
-    );
-
-    let validation_errors: Vec<Vec<ValidationError>> = list
-        .iter()
-        .map(|item| simulation.write(entity, item))
-        .collect();
-
-    let valid = !has_validation_errors(&validation_errors);
-    (validation_errors, valid)
 }
 
 fn has_validation_errors(validation_errors: &[Vec<ValidationError>]) -> bool {

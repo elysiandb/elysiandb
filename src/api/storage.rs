@@ -622,23 +622,32 @@ pub fn write_list_of_entities_bytes(
     let err = update(|tx| {
         errors = Vec::with_capacity(source.len());
         results = vec![None; source.len()];
+        let mut invalid = false;
         for (i, data) in source.iter().enumerate() {
             let mut attempt = deep_copy_document(data);
             let errs = write_entity_tx(tx, entity, &mut attempt, true, fields);
-            let valid = errs.is_empty();
-            errors.push(errs);
-            if valid {
+            if errs.is_empty() {
                 results[i] = Some(attempt);
+            } else {
+                invalid = true;
             }
+            errors.push(errs);
+        }
+
+        if invalid {
+            return Err(Box::new(ValidationFailed));
         }
 
         Ok(())
     });
 
+    let applied = err.is_ok();
     log_write_error("write_list", entity, err);
-    for (i, result) in results.into_iter().enumerate() {
-        if let Some(result) = result {
-            replace_contents(&mut list[i], result);
+    if applied {
+        for (i, result) in results.into_iter().enumerate() {
+            if let Some(result) = result {
+                replace_contents(&mut list[i], result);
+            }
         }
     }
 
