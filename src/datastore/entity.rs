@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 
@@ -9,7 +9,7 @@ use crate::gocompat::errors::BoxError;
 use crate::gocompat::json::{self, Map, Value};
 use crate::journal::{self, Location, Record};
 use crate::pagetree::{Token, Tree};
-use crate::sync::{Mutex, RwLock};
+use crate::sync::{Mutex, MutexGuard, RwLock};
 
 use super::backlog::{IndexBacklog, IndexOp, change_ops};
 use super::bitmap::update_bitmap;
@@ -179,6 +179,32 @@ pub(crate) struct Entity {
     pub(crate) stale: AtomicI64,
     pub(crate) advised: AtomicI64,
     pub(crate) backlog: IndexBacklog,
+    pub(crate) priority: AtomicU32,
+}
+
+const PRIORITY_SPINS: u32 = 64;
+
+impl Entity {
+    pub(crate) fn lock_for_commit(&self) -> MutexGuard<'_, EntityState> {
+        let mut spins = 0u32;
+        while self.priority.load(Ordering::Acquire) > 0 {
+            if spins < PRIORITY_SPINS {
+                std::hint::spin_loop();
+                spins += 1;
+            } else {
+                std::thread::yield_now();
+            }
+        }
+
+        self.apply.lock()
+    }
+
+    pub(crate) fn lock_first(&self) -> MutexGuard<'_, EntityState> {
+        self.priority.fetch_add(1, Ordering::AcqRel);
+        let g = self.apply.lock();
+        self.priority.fetch_sub(1, Ordering::AcqRel);
+        g
+    }
 }
 
 impl Engine {
@@ -196,6 +222,7 @@ impl Engine {
             stale: AtomicI64::new(0),
             advised: AtomicI64::new(0),
             backlog: IndexBacklog::default(),
+            priority: AtomicU32::new(0),
         })
     }
 

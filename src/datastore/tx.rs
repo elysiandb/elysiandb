@@ -151,7 +151,7 @@ impl Engine {
                 .filter_map(|n| self.entity(n, created.contains(n)))
                 .collect();
             let guards: Vec<MutexGuard<'_, EntityState>> =
-                ents.iter().map(|ent| ent.apply.lock()).collect();
+                ents.iter().map(|ent| ent.lock_for_commit()).collect();
 
             let mut tx = self.new_tx();
             f(&mut tx)?;
@@ -305,7 +305,7 @@ impl Engine {
         let ents: Vec<Arc<Entity>> = sorted.iter().map(|n| self.entity_or_create(n)).collect();
         let mut guards: Vec<MutexGuard<'_, EntityState>> = Vec::with_capacity(ents.len());
         for ent in &ents {
-            guards.push(ent.apply.lock());
+            guards.push(ent.lock_for_commit());
         }
 
         self.commit_held(tx, &sorted, &ents, guards)

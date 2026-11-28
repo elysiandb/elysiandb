@@ -890,7 +890,7 @@ impl Engine {
         let mut snaps: Vec<EntitySnapshot> = Vec::with_capacity(ents.len());
         let mut doc_live = self.live.snapshot();
         for ent in ents {
-            let g = ent.apply.lock();
+            let g = ent.lock_first();
             let r = ent.root.load_full();
             let lag = ent.backlog.lag_names();
             for (&seg, &n) in &g.live {
