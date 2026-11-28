@@ -62,5 +62,5 @@ pub use status::*;
 pub(crate) use sys::{TCP_KEEPIDLE_OPTION, somaxconn};
 pub use textproto::{MimeHeader, canonical_mime_header_key, header_get as mime_header_get};
 pub use uri::{URI, UriError, normalize_path};
-pub(crate) use workers::Pool;
+pub(crate) use workers::{Pool, pool};
 pub use workers::{RESERVE_WORKERS, worker_limit};

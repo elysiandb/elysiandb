@@ -13,9 +13,9 @@ pub(crate) struct Turn {
 pub(crate) type Job = Box<dyn FnOnce(Turn) + Send>;
 
 const WORKER_STACK_SIZE: usize = 8 << 20;
-const WORKERS_PER_PROC: usize = 4;
-const MIN_WORKERS: usize = 4;
-const MAX_WORKERS: usize = 64;
+const WORKERS_PER_PROC: usize = 2;
+const MIN_WORKERS: usize = 16;
+const MAX_WORKERS: usize = 32;
 const SPAWN_RETRY_MIN: Duration = Duration::from_millis(5);
 const SPAWN_RETRY_MAX: Duration = Duration::from_secs(1);
 
@@ -33,14 +33,14 @@ struct Waiting {
 struct State {
     ordinary: VecDeque<Waiting>,
     reserved: VecDeque<Job>,
-    idle: usize,
+    idle: Vec<usize>,
     idle_reserve: usize,
     closed: bool,
 }
 
 struct Shared {
     state: Mutex<State>,
-    work: Condvar,
+    wake: Vec<Condvar>,
     watch: Condvar,
 }
 
@@ -52,20 +52,15 @@ pub(crate) struct Pool {
 static POOL: OnceLock<Pool> = OnceLock::new();
 
 pub(crate) fn pool() -> &'static Pool {
-    POOL.get_or_init(|| {
-        Pool::new(
-            "http-worker",
-            WORKER_STACK_SIZE,
-            worker_limit(),
-            RESERVE_WORKERS,
-        )
-    })
+    POOL.get_or_init(|| Pool::new("worker", WORKER_STACK_SIZE, worker_limit(), RESERVE_WORKERS))
 }
 
 impl Drop for Pool {
     fn drop(&mut self) {
         self.shared.state.lock().closed = true;
-        self.shared.work.notify_all();
+        for cv in &self.shared.wake {
+            cv.notify_all();
+        }
         self.shared.watch.notify_all();
     }
 }
@@ -77,33 +72,38 @@ impl Pool {
         workers: usize,
         reserve: usize,
     ) -> Pool {
+        let workers = workers.max(1);
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 ordinary: VecDeque::new(),
                 reserved: VecDeque::new(),
-                idle: 0,
+                idle: Vec::with_capacity(workers),
                 idle_reserve: 0,
                 closed: false,
             }),
-            work: Condvar::new(),
+            wake: (0..workers).map(|_| Condvar::new()).collect(),
             watch: Condvar::new(),
         });
         let mut threads = 0;
-        for (count, reserve) in [(workers.max(1), false), (reserve, true)] {
-            let mut started = 0;
-            let mut delay = SPAWN_RETRY_MIN;
-            while started < count {
-                if spawn(name, stack_size, &shared, reserve) {
-                    started += 1;
-                    continue;
+        let slots: Vec<Option<usize>> = (0..workers)
+            .map(Some)
+            .chain((0..reserve).map(|_| None))
+            .collect();
+        let mut delay = SPAWN_RETRY_MIN;
+        let mut started_ordinary = false;
+        for slot in slots {
+            loop {
+                if spawn(name, stack_size, &shared, slot) {
+                    threads += 1;
+                    started_ordinary |= slot.is_some();
+                    break;
                 }
-                if started > 0 {
+                if slot.is_none() || started_ordinary {
                     break;
                 }
                 std::thread::sleep(delay);
                 delay = (delay * 2).min(SPAWN_RETRY_MAX);
             }
-            threads += started;
         }
         Pool { shared, threads }
     }
@@ -116,21 +116,24 @@ impl Pool {
         let mut st = self.shared.state.lock();
         if reserved {
             st.reserved.push_back(job);
-            let (reserve, ordinary) = (st.idle_reserve > 0, st.idle > 0);
-            drop(st);
-            if reserve {
+            if st.idle_reserve > 0 {
+                drop(st);
                 self.shared.watch.notify_one();
-            } else if ordinary {
-                self.shared.work.notify_one();
+                return;
+            }
+            let worker = st.idle.pop();
+            drop(st);
+            if let Some(i) = worker {
+                self.shared.wake[i].notify_one();
             }
             return;
         }
         st.ordinary.push_back(Waiting { job, expires });
-        let wake = st.idle > 0;
-        let watch = expires.is_some() && st.ordinary.len() > st.idle && st.idle_reserve > 0;
+        let watch = expires.is_some() && st.ordinary.len() > st.idle.len() && st.idle_reserve > 0;
+        let worker = st.idle.pop();
         drop(st);
-        if wake {
-            self.shared.work.notify_one();
+        if let Some(i) = worker {
+            self.shared.wake[i].notify_one();
         }
         if watch {
             self.shared.watch.notify_one();
@@ -138,16 +141,16 @@ impl Pool {
     }
 }
 
-fn spawn(name: &'static str, stack_size: usize, shared: &Arc<Shared>, reserve: bool) -> bool {
+fn spawn(name: &'static str, stack_size: usize, shared: &Arc<Shared>, slot: Option<usize>) -> bool {
     let shared = shared.clone();
     std::thread::Builder::new()
         .name(name.to_string())
         .stack_size(stack_size)
-        .spawn(move || crate::sync::run_fatal(|| run(&shared, reserve)))
+        .spawn(move || crate::sync::run_fatal(|| run(&shared, slot)))
         .is_ok()
 }
 
-fn run(shared: &Shared, reserve: bool) {
+fn run(shared: &Shared, slot: Option<usize>) {
     loop {
         let mut st = shared.state.lock();
         let (job, expired) = loop {
@@ -157,14 +160,16 @@ fn run(shared: &Shared, reserve: bool) {
             if let Some(job) = st.reserved.pop_front() {
                 break (job, false);
             }
-            if !reserve {
+            if let Some(i) = slot {
                 if let Some(w) = st.ordinary.pop_front() {
                     let expired = w.expires.is_some_and(|at| at <= Instant::now());
                     break (w.job, expired);
                 }
-                st.idle += 1;
-                st = shared.work.wait(st);
-                st.idle -= 1;
+                st.idle.push(i);
+                st = shared.wake[i].wait(st);
+                if let Some(pos) = st.idle.iter().rposition(|&x| x == i) {
+                    st.idle.remove(pos);
+                }
                 continue;
             }
             let now = Instant::now();
@@ -182,6 +187,9 @@ fn run(shared: &Shared, reserve: bool) {
             st.idle_reserve -= 1;
         };
         drop(st);
-        job(Turn { expired, reserve });
+        job(Turn {
+            expired,
+            reserve: slot.is_none(),
+        });
     }
 }

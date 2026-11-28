@@ -336,7 +336,7 @@ fn test_tcp_worker_pool_has_its_configured_size() {
     let _log = quiet_log();
     let dir = TempDir::new();
     let addr = start_tcp(dir.path(), Some("workers-token"));
-    assert_eq!(boot::tcp_worker_threads(), worker_limit());
+    assert_eq!(boot::tcp_worker_threads(), worker_limit() + RESERVE_WORKERS);
     let threads_before = threads();
 
     let mut conns: Vec<TcpStream> = (0..TCP_CLIENTS)
@@ -360,5 +360,27 @@ fn test_tcp_worker_pool_has_its_configured_size() {
         busy <= threads_before + SPARE_THREADS,
         "{TCP_CLIENTS} connections run on {busy} threads, {threads_before} before"
     );
-    assert_eq!(boot::tcp_worker_threads(), worker_limit());
+    assert_eq!(boot::tcp_worker_threads(), worker_limit() + RESERVE_WORKERS);
+}
+
+#[test]
+fn test_sequential_requests_are_served_by_the_same_worker() {
+    let _serial = crate::serial();
+    let mut cfg = ServerConfig::new(handler(|ctx: &mut RequestCtx| {
+        let id = format!("{:?}", std::thread::current().id());
+        ctx.set_body_string(id);
+    }));
+    cfg.workers = 4;
+    let s = Running::start(cfg);
+
+    let mut conn = s.connect();
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..20 {
+        conn.write_all(b"GET / HTTP/1.1\r\nHost: h\r\n\r\n")
+            .expect("request");
+        seen.insert(read_reply(&mut conn).body);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    assert!(seen.len() <= 2, "{} workers served 20 requests", seen.len());
 }

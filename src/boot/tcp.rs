@@ -6,8 +6,8 @@ use std::net::{
     IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs,
 };
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
 use std::time::{Duration as StdDuration, Instant};
 
 use crate::globals;
@@ -15,7 +15,7 @@ use crate::gocompat::json::quote_text;
 use crate::gocompat::time::Duration;
 use crate::httpd::{
     Host, Interest, Parked, Poller, Pool, TCP_KEEPIDLE_OPTION, Wait, WakePipe, somaxconn,
-    wait_readable, worker_limit,
+    wait_readable,
 };
 use crate::kv;
 use crate::log::{self, Level, Logger, Throttle};
@@ -35,7 +35,6 @@ const SOCKET_BUFFER: libc::c_int = 256 << 10;
 const KEEP_ALIVE_IDLE: libc::c_int = 120;
 const KEEP_ALIVE_INTERVAL: libc::c_int = 15;
 const KEEP_ALIVE_COUNT: libc::c_int = 9;
-const WORKER_STACK: usize = 512 << 10;
 
 pub const LINE_TOO_LONG: &str = "line longer than 131072 bytes";
 pub const CLOSED_BY_CLIENT: &str = "connection closed by the client";
@@ -58,10 +57,8 @@ static LISTENER: Mutex<Option<Arc<Listening>>> = Mutex::new(None);
 static CONNS: WaitGroup = WaitGroup::new();
 static OPEN: Mutex<Option<HashMap<u64, Arc<TcpStream>>>> = Mutex::new(None);
 static NEXT_CONN: AtomicU64 = AtomicU64::new(0);
-static WORKERS: OnceLock<Pool> = OnceLock::new();
-
 fn workers() -> &'static Pool {
-    WORKERS.get_or_init(|| Pool::new("tcp-worker", WORKER_STACK, worker_limit(), 0))
+    crate::httpd::pool()
 }
 
 pub fn tcp_worker_threads() -> usize {
