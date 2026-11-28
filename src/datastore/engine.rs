@@ -33,6 +33,7 @@ pub enum Error {
     DiskFull,
     WriteFailed,
     Aborted,
+    EntityFull,
 }
 
 impl fmt::Display for Error {
@@ -44,6 +45,7 @@ impl fmt::Display for Error {
             Error::DiskFull => "disk full",
             Error::WriteFailed => "storage write failed",
             Error::Aborted => "datastore: aborted",
+            Error::EntityFull => "entity cannot hold more documents",
         })
     }
 }
@@ -55,6 +57,7 @@ pub const ERR_CLOSED: Error = Error::Closed;
 pub const ERR_CONFLICT: Error = Error::Conflict;
 pub const ERR_DISK_FULL: Error = Error::DiskFull;
 pub const ERR_WRITE_FAILED: Error = Error::WriteFailed;
+pub const ERR_ENTITY_FULL: Error = Error::EntityFull;
 
 pub fn is_error(err: &(dyn std::error::Error + 'static), target: Error) -> bool {
     errors::is(err, &target)

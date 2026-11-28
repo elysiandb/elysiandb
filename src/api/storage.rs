@@ -1,9 +1,10 @@
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
 use crate::configuration::Config;
-use crate::datastore::{Engine, Tx, decode_map};
+use crate::datastore::{self, Engine, Tx, decode_map};
 use crate::globals;
 use crate::gocompat::errors::{self, BoxError};
 use crate::gocompat::json::{self, Encode, EncodeState, Map, Value};
@@ -128,15 +129,71 @@ where
     e.update(f)
 }
 
-pub(crate) fn log_write_error(op: &str, entity: &[u8], err: Result<(), BoxError>) {
-    if let Err(err) = err
-        && err.downcast_ref::<ValidationFailed>().is_none()
-    {
-        API_LOG.error(
-            "write failed",
-            kv!["op" => op, "entity" => entity, "err" => log::display(&err)],
-        );
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteFailure {
+    Closed,
+    EntityFull,
+    Unencodable,
+}
+
+thread_local! {
+    static WRITE_FAILURE: Cell<Option<WriteFailure>> = const { Cell::new(None) };
+}
+
+pub fn take_write_failure() -> Option<WriteFailure> {
+    WRITE_FAILURE.with(Cell::take)
+}
+
+#[derive(Debug)]
+struct Unencodable;
+
+impl fmt::Display for Unencodable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("cannot encode a document")
     }
+}
+
+impl std::error::Error for Unencodable {}
+
+fn failure_of(err: &BoxError) -> Option<WriteFailure> {
+    if err.downcast_ref::<Unencodable>().is_some() {
+        return Some(WriteFailure::Unencodable);
+    }
+
+    if err.downcast_ref::<NotOpen>().is_some()
+        || datastore::is_error(err.as_ref(), datastore::ERR_CLOSED)
+    {
+        return Some(WriteFailure::Closed);
+    }
+
+    if datastore::is_error(err.as_ref(), datastore::ERR_ENTITY_FULL) {
+        return Some(WriteFailure::EntityFull);
+    }
+
+    None
+}
+
+pub(crate) fn log_write_error(op: &str, entity: &[u8], err: Result<(), BoxError>) {
+    let Err(err) = err else {
+        return;
+    };
+
+    if err.downcast_ref::<ValidationFailed>().is_some() {
+        return;
+    }
+
+    if let Some(failure) = failure_of(&err) {
+        WRITE_FAILURE.with(|f| {
+            if f.get().is_none() {
+                f.set(Some(failure));
+            }
+        });
+    }
+
+    API_LOG.error(
+        "write failed",
+        kv!["op" => op, "entity" => entity, "err" => log::display(&err)],
+    );
 }
 
 pub fn add_entity_type(entity: &[u8]) {
@@ -565,6 +622,7 @@ fn persist_entity(tx: &mut Tx<'_>, entity: &[u8], data: &Map, fields: &ByteField
             "cannot encode a document",
             kv!["entity" => entity, "id" => id, "err" => log::display(&err)],
         );
+        tx.fail(Box::new(Unencodable));
         return;
     }
 

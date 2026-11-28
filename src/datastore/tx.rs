@@ -14,6 +14,8 @@ use super::engine::{ENGINE_LOG, Engine, Error, WRITE_FAILURES};
 use super::entity::{DocRef, Entity, EntityState, decode_doc, decode_map};
 
 const OPTIMISTIC_ATTEMPTS: usize = 8;
+const SEQ_RESERVE: u64 = 1 << 16;
+const MAX_SEQ: u64 = u32::MAX as u64 - SEQ_RESERVE;
 pub const FAILED_WRITE_WAIT: Duration = Duration::from_secs(2);
 const RETRY_FIRST: Duration = Duration::from_millis(20);
 const RETRY_MAX: Duration = Duration::from_secs(1);
@@ -41,6 +43,7 @@ pub struct Tx<'e> {
     resets: BTreeSet<Vec<u8>>,
     clear: bool,
     decoded: HashMap<Vec<u8>, Decoded>,
+    failure: Option<BoxError>,
 }
 
 fn doc_key(entity: &[u8], id: &[u8]) -> Vec<u8> {
@@ -84,6 +87,7 @@ impl Engine {
             resets: BTreeSet::new(),
             clear: false,
             decoded: HashMap::new(),
+            failure: None,
         }
     }
 
@@ -111,6 +115,9 @@ impl Engine {
         loop {
             let mut tx = self.new_tx();
             f(&mut tx)?;
+            if let Some(err) = tx.failure.take() {
+                return Err(err);
+            }
 
             match self.commit(&mut tx) {
                 Err(err) if super::engine::is_error(err.as_ref(), Error::Conflict) => {
@@ -146,6 +153,9 @@ impl Engine {
 
             let mut tx = self.new_tx();
             f(&mut tx)?;
+            if let Some(err) = tx.failure.take() {
+                return Err(err);
+            }
 
             let written = self.written_entities(&tx);
             let held = |n: &Vec<u8>| ents.iter().any(|ent| ent.name == *n);
@@ -182,6 +192,36 @@ impl Engine {
                 Ok(ticket) => return self.wait_durable(&ticket),
             }
         }
+    }
+
+    fn has_room(&self, tx: &Tx<'_>) -> bool {
+        let mut puts: BTreeMap<&[u8], Vec<&[u8]>> = BTreeMap::new();
+        for op in &tx.ops {
+            if op.kind == journal::KIND_DOC_PUT {
+                puts.entry(op.entity.as_slice()).or_default().push(&op.id);
+            }
+        }
+
+        for (entity, ids) in puts {
+            let root = match self.entity(entity, false) {
+                Some(ent) if !tx.clear && !tx.resets.contains(entity) => ent.root.load_full(),
+                _ => continue,
+            };
+            let next = u64::from(root.next_seq);
+            if next + ids.len() as u64 <= MAX_SEQ {
+                continue;
+            }
+
+            let fresh: BTreeSet<&[u8]> = ids
+                .into_iter()
+                .filter(|id| root.slot_by_id(id).is_none())
+                .collect();
+            if next + fresh.len() as u64 > MAX_SEQ {
+                return false;
+            }
+        }
+
+        true
     }
 
     fn written_entities(&self, tx: &Tx<'_>) -> BTreeSet<Vec<u8>> {
@@ -308,6 +348,11 @@ impl Engine {
                 unlock(types_guard, guards);
                 return Err(Box::new(Error::Conflict));
             }
+        }
+
+        if !self.has_room(tx) {
+            unlock(types_guard, guards);
+            return Err(Box::new(Error::EntityFull));
         }
 
         let mut gens: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
@@ -639,6 +684,12 @@ impl<'e> Tx<'e> {
 
     pub fn is_empty(&self) -> bool {
         self.ops.is_empty()
+    }
+
+    pub fn fail(&mut self, err: BoxError) {
+        if self.failure.is_none() {
+            self.failure = Some(err);
+        }
     }
 
     fn read_entities(&self) -> BTreeSet<Vec<u8>> {

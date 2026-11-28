@@ -4,11 +4,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use crate::api::{self, WriteFailure};
 use crate::datastore::{self, ERR_WRITE_FAILED};
 use crate::gocompat::json::append_string;
 use crate::httpd::{
-    Handler, RequestCtx, STATUS_INSUFFICIENT_STORAGE, STATUS_SERVICE_UNAVAILABLE, Server,
-    ServerConfig, bind_tcp4,
+    Handler, RequestCtx, STATUS_INSUFFICIENT_STORAGE, STATUS_INTERNAL_SERVER_ERROR,
+    STATUS_SERVICE_UNAVAILABLE, Server, ServerConfig, bind_tcp4,
 };
 use crate::httprouter::Router;
 use crate::kv;
@@ -83,13 +84,44 @@ pub fn refuse_writes_without_disk(next: Handler) -> Handler {
         }
 
         let before = storage::refused_writes();
+        api::take_write_failure();
         next(ctx);
 
-        if storage::refused_writes() != before && !ctx.hijacked() {
+        let failure = api::take_write_failure();
+        if ctx.hijacked() {
+            return;
+        }
+
+        if storage::refused_writes() != before {
             let err = storage::write_refusal().unwrap_or(ERR_WRITE_FAILED);
             send_refused_write(ctx, err);
+        } else if let Some(failure) = failure {
+            send_write_failure(ctx, failure);
         }
     })
+}
+
+fn send_write_failure(ctx: &mut RequestCtx, failure: WriteFailure) {
+    let (status, message) = match failure {
+        WriteFailure::Closed => (STATUS_SERVICE_UNAVAILABLE, "server shutting down"),
+        WriteFailure::EntityFull => (
+            STATUS_INSUFFICIENT_STORAGE,
+            "entity cannot hold more documents",
+        ),
+        WriteFailure::Unencodable => (STATUS_INTERNAL_SERVER_ERROR, "cannot encode the document"),
+    };
+
+    ctx.response.reset();
+    ctx.response.header.set("Content-Type", "application/json");
+    if failure == WriteFailure::Closed {
+        ctx.response.header.set("Retry-After", "1");
+    }
+    ctx.set_status_code(status);
+    let mut body = b"{\"error\":".to_vec();
+    append_string(&mut body, message.as_bytes(), true);
+    body.push(b'}');
+    ctx.set_body(body);
+    observe::set_rejected(ctx, message);
 }
 
 fn send_refused_write(ctx: &mut RequestCtx, err: datastore::Error) {
