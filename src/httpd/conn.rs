@@ -266,6 +266,7 @@ pub(crate) struct ConnWriter {
     inner: Arc<ConnInner>,
     buf: Vec<u8>,
     cap: usize,
+    rolling: Option<Duration>,
 }
 
 impl ConnWriter {
@@ -274,7 +275,23 @@ impl ConnWriter {
             inner,
             buf: Vec::new(),
             cap: cap.max(512),
+            rolling: None,
         }
+    }
+
+    pub(crate) fn rolling(mut self, timeout: Duration) -> ConnWriter {
+        if !timeout.is_zero() {
+            self.rolling = Some(timeout);
+        }
+        self
+    }
+
+    fn send(&self, p: &[u8]) -> io::Result<()> {
+        if let Some(timeout) = self.rolling {
+            self.inner
+                .set_write_deadline(Some(Instant::now() + timeout));
+        }
+        self.inner.write_all_with_deadline(p)
     }
 }
 
@@ -284,7 +301,7 @@ impl Write for ConnWriter {
             self.flush()?;
         }
         if p.len() >= self.cap {
-            self.inner.write_all_with_deadline(p)?;
+            self.send(p)?;
         } else {
             self.buf.extend_from_slice(p);
         }
@@ -295,7 +312,7 @@ impl Write for ConnWriter {
         if self.buf.is_empty() {
             return Ok(());
         }
-        let res = self.inner.write_all_with_deadline(&self.buf);
+        let res = self.send(&self.buf);
         self.buf.clear();
         res
     }

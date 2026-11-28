@@ -20,7 +20,7 @@ use super::poller::{Host, Parked, Poller};
 use super::request::{DEFAULT_MAX_REQUEST_BODY_SIZE, HeadError, RequestError, quiet_io};
 use super::workers::{Pool, RESERVE_WORKERS, Turn, pool};
 use crate::kv;
-use crate::log::{Logger, for_component};
+use crate::log::{self, Logger, Throttle, for_component};
 use crate::sync::Mutex;
 
 pub type Handler = Arc<dyn Fn(&mut RequestCtx) + Send + Sync>;
@@ -37,6 +37,18 @@ const RECEIVE_FIRST: usize = 4 << 10;
 const RECEIVE_STEP: usize = 16 << 10;
 const CHUNKED_SLACK: usize = 64 << 10;
 const REFUSAL_WRITE_WINDOW: Duration = Duration::from_secs(1);
+const ACCEPT_RETRY_MIN: Duration = Duration::from_millis(5);
+const ACCEPT_RETRY_MAX: Duration = Duration::from_secs(1);
+
+static ACCEPT_THROTTLE: Throttle = Throttle::new(Duration::from_secs(60));
+
+fn next_accept_delay(delay: Duration) -> Duration {
+    if delay.is_zero() {
+        return ACCEPT_RETRY_MIN;
+    }
+
+    (delay * 2).min(ACCEPT_RETRY_MAX)
+}
 
 fn http_log() -> Logger {
     for_component("http")
@@ -503,6 +515,7 @@ impl ServerInner {
 
     fn accept_loop(self: &Arc<Self>, listener: &TcpListener, wake: &WakePipe) -> io::Result<()> {
         let fd = listener.as_raw_fd();
+        let mut delay = Duration::ZERO;
         loop {
             if self.is_stopping() {
                 return Ok(());
@@ -519,7 +532,10 @@ impl ServerInner {
             }
             loop {
                 match listener.accept() {
-                    Ok((stream, remote)) => self.accepted(stream, remote),
+                    Ok((stream, remote)) => {
+                        delay = Duration::ZERO;
+                        self.accepted(stream, remote);
+                    }
                     Err(e) => match e.kind() {
                         io::ErrorKind::WouldBlock
                         | io::ErrorKind::Interrupted
@@ -535,8 +551,19 @@ impl ServerInner {
                             if self.is_stopping() {
                                 return Ok(());
                             }
-                            http_log().warn("http accept error", kv!["error" => e.to_string()]);
-                            return Err(e);
+                            delay = next_accept_delay(delay);
+                            let (suppressed, ok) = ACCEPT_THROTTLE.allow("accept");
+                            if ok {
+                                http_log().warn(
+                                    "http accept error",
+                                    &log::with_suppressed(
+                                        kv!["error" => e.to_string()],
+                                        suppressed,
+                                    ),
+                                );
+                            }
+                            std::thread::sleep(delay);
+                            break;
                         }
                     },
                 }
@@ -839,7 +866,8 @@ impl ServerInner {
             }
 
             if !hijack_no_response {
-                let mut w = ConnWriter::new(st.inner.clone(), self.cfg.write_buffer_size);
+                let mut w = ConnWriter::new(st.inner.clone(), self.cfg.write_buffer_size)
+                    .rolling(write_timeout);
                 let written = ctx.response.write(&mut w).and_then(|()| w.flush());
                 if let Err(e) = written {
                     self.log_io_error(&st, &e);

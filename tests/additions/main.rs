@@ -17,6 +17,7 @@ mod limits;
 mod ready;
 mod schema;
 mod storage;
+mod streams;
 mod tcp_routing;
 mod workers;
 

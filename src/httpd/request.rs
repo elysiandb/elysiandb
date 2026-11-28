@@ -556,25 +556,30 @@ fn is_only_crlf(b: &[u8]) -> bool {
     b.iter().all(|&c| c == b'\r' || c == b'\n')
 }
 
+const READ_STEP: usize = 64 << 10;
+
 fn read_full<R: Read>(
     r: &mut BufReader<R>,
     dst: &mut Vec<u8>,
     n: usize,
 ) -> Result<(), RequestError> {
-    let start = dst.len();
-    dst.resize(start + n, 0);
-    let mut offset = start;
-    while offset < dst.len() {
-        match r.read_buf(&mut dst[offset..]) {
-            Ok(0) => {}
-            Ok(k) => offset += k,
-            Err(ReadErr::Eof) => {
-                dst.truncate(offset);
-                return Err(RequestError::bad_quiet());
-            }
-            Err(ReadErr::Io(e)) => {
-                dst.truncate(offset);
-                return Err(RequestError::direct_io(e));
+    let end = dst.len().saturating_add(n);
+    let mut offset = dst.len();
+    while offset < end {
+        let limit = offset + (end - offset).min(READ_STEP);
+        dst.resize(limit, 0);
+        while offset < limit {
+            match r.read_buf(&mut dst[offset..limit]) {
+                Ok(0) => {}
+                Ok(k) => offset += k,
+                Err(ReadErr::Eof) => {
+                    dst.truncate(offset);
+                    return Err(RequestError::bad_quiet());
+                }
+                Err(ReadErr::Io(e)) => {
+                    dst.truncate(offset);
+                    return Err(RequestError::direct_io(e));
+                }
             }
         }
     }
