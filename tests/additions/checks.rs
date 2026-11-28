@@ -66,7 +66,7 @@ fn token_config(token: &str) -> Config {
 }
 
 #[test]
-fn test_an_example_token_is_reported_at_startup() {
+fn test_startup_logs_describe_the_authentication_settings() {
     let _serial = crate::serial();
     let (captured, _restore) = capture_log();
 
@@ -91,7 +91,7 @@ fn test_an_example_token_is_reported_at_startup() {
 }
 
 #[test]
-fn test_transaction_ids_are_unique_increasing_and_keep_their_form() {
+fn test_transaction_ids_follow_the_documented_form() {
     let _serial = crate::serial();
     let mut ids = Vec::new();
     for _ in 0..5000 {
@@ -102,7 +102,7 @@ fn test_transaction_ids_are_unique_increasing_and_keep_their_form() {
     }
 
     let unique: BTreeSet<&String> = ids.iter().collect();
-    assert_eq!(unique.len(), ids.len(), "two transactions shared an id");
+    assert_eq!(unique.len(), ids.len());
     for pair in ids.windows(2) {
         assert!(pair[0] < pair[1], "{} then {}", pair[0], pair[1]);
     }
@@ -148,7 +148,7 @@ fn session_get(
 }
 
 #[test]
-fn test_exists_checks_the_read_access_of_the_document() {
+fn test_exists_answers_like_get() {
     let _setup = crate::hook::setup_with(|cfg| {
         cfg.api.hooks.enabled = false;
         cfg.api.schema.enabled = false;

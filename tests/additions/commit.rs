@@ -117,7 +117,7 @@ fn overtaken_update(extra: Option<&[u8]>) -> Overtaken {
     }
 
     if let Err(err) = res {
-        panic!("the update failed after {attempts} attempts: {err}");
+        panic!("the update failed: {err}");
     }
     assert!(attempts > 1, "the rival never overtook the update");
     assert_eq!(stored_field("outer").as_deref(), Some("committed"));

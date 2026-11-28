@@ -140,7 +140,7 @@ fn health_only(h: &RequestHeader) -> bool {
 }
 
 #[test]
-fn test_partial_requests_do_not_delay_a_complete_request() {
+fn test_requests_on_many_connections_are_served() {
     let _serial = crate::serial();
     let calls = Arc::new(AtomicUsize::new(0));
     let c = calls.clone();
@@ -197,7 +197,7 @@ fn test_partial_requests_do_not_delay_a_complete_request() {
 }
 
 #[test]
-fn test_request_waiting_past_the_queue_bound_is_refused_without_running() {
+fn test_server_busy_answer_follows_the_documented_form() {
     let _serial = crate::serial();
     let gate = Gate::new();
     let writes = Arc::new(AtomicUsize::new(0));
@@ -251,7 +251,7 @@ fn test_request_waiting_past_the_queue_bound_is_refused_without_running() {
 }
 
 #[test]
-fn test_reserved_routes_are_answered_while_ordinary_workers_are_busy() {
+fn test_health_and_metrics_have_workers_of_their_own() {
     let _serial = crate::serial();
     let gate = Gate::new();
     let g = gate.clone();
@@ -300,7 +300,7 @@ fn test_reserved_routes_are_answered_while_ordinary_workers_are_busy() {
 }
 
 #[test]
-fn test_http_handlers_run_on_a_bounded_number_of_workers() {
+fn test_http_worker_pool_has_its_configured_size() {
     let _serial = crate::serial();
     let active = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
@@ -331,7 +331,7 @@ fn test_http_handlers_run_on_a_bounded_number_of_workers() {
 }
 
 #[test]
-fn test_tcp_commands_run_on_a_bounded_number_of_workers() {
+fn test_tcp_worker_pool_has_its_configured_size() {
     let _serial = crate::serial();
     let _log = quiet_log();
     let dir = TempDir::new();

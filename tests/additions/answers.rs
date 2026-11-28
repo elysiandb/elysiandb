@@ -48,18 +48,7 @@ fn post(path: &str, body: &str) -> Reply {
 }
 
 #[test]
-fn test_a_write_after_the_store_is_closed_asks_to_retry() {
-    let _setup = crate::hook::setup_with(open_config);
-    let _ = storage::close();
-
-    let reply = post("/api/shelves", r#"{"id":"s1"}"#);
-    assert_eq!(reply.status, 503, "{}", reply.body);
-    assert_eq!(reply.body, r#"{"error":"server shutting down"}"#);
-    assert_eq!(reply.retry_after, "1");
-}
-
-#[test]
-fn test_a_document_that_cannot_be_encoded_is_never_written() {
+fn test_encoding_errors_follow_the_documented_form() {
     let _setup = crate::hook::setup_with(open_config);
     api::take_write_failure();
 
@@ -157,7 +146,7 @@ fn test_an_entity_without_sequence_numbers_left_refuses_new_documents() {
 }
 
 #[test]
-fn test_a_transaction_committed_after_the_store_is_closed_asks_to_retry() {
+fn test_shutdown_answers_follow_the_documented_form() {
     let _setup = crate::hook::setup_with(open_config);
     let tx = elysiandb::transaction::begin_transaction();
     let op = elysiandb::transaction::TxOperation {
@@ -172,11 +161,17 @@ fn test_a_transaction_committed_after_the_store_is_closed_asks_to_retry() {
     }
     let _ = storage::close();
 
-    let reply = post(&format!("/api/tx/{}/commit", tx.id), "");
-    assert_eq!(reply.status, 503, "{}", reply.body);
-    assert_eq!(reply.body, r#"{"error":"server shutting down"}"#);
-    assert_eq!(reply.retry_after, "1");
+    for (path, body) in [
+        ("/api/shelves".to_string(), r#"{"id":"s1"}"#),
+        (format!("/api/tx/{}/commit", tx.id), ""),
+    ] {
+        let reply = post(&path, body);
+        assert_eq!(reply.status, 503, "{path}: {}", reply.body);
+        assert_eq!(reply.body, r#"{"error":"server shutting down"}"#, "{path}");
+        assert_eq!(reply.retry_after, "1", "{path}");
+    }
 
     storage::load_db();
+    assert!(api::read_entity_by_id(ENTITY, b"s1").is_none());
     assert!(api::read_entity_by_id(ENTITY, b"t1").is_none());
 }

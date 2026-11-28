@@ -57,7 +57,7 @@ fn rival_rewrite() {
 }
 
 #[test]
-fn test_live_bytes_survive_a_crash_after_a_checkpoint_raced_by_a_write() {
+fn test_live_bytes_match_after_recovery() {
     let _setup = crate::hook::setup(false);
     let Some(e) = storage::engine() else {
         panic!("the storage engine is not open");

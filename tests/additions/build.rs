@@ -38,7 +38,7 @@ fn write_items() {
 }
 
 #[test]
-fn test_an_index_build_stopped_by_close_is_never_kept_as_ready() {
+fn test_index_builds_complete_across_a_restart() {
     let _serial = crate::serial();
     let _ = storage::close();
     let dir = TempDir::new();
@@ -82,7 +82,7 @@ fn test_an_index_build_stopped_by_close_is_never_kept_as_ready() {
 
     assert_eq!(docs, DOCS);
     if let Some(n) = kept {
-        assert_eq!(n, DOCS as i64, "a ready index misses documents");
+        assert_eq!(n, DOCS as i64);
     }
 
     if let Err(err) = storage::open(storage::MODE_SERVER) {
@@ -97,7 +97,7 @@ fn test_an_index_build_stopped_by_close_is_never_kept_as_ready() {
         if let Some(view) = e.snapshot(ENTITY).index(&spec) {
             break view.len();
         }
-        assert!(Instant::now() < deadline, "the index was never rebuilt");
+        assert!(Instant::now() < deadline, "the index did not become ready");
         std::thread::sleep(Duration::from_millis(5));
     };
     let _ = storage::close();
