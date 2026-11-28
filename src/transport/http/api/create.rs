@@ -20,7 +20,11 @@ pub fn create_controller(ctx: &mut RequestCtx) {
     let entity = ctx.param("entity").to_vec();
     let body = ctx.post_body().to_vec();
 
-    let nested_types = nested_entity_types_in_body(&body);
+    let decoded = json::unmarshal_value(&body);
+    let nested_types = match &decoded {
+        Ok(data) => api::nested_entity_types(data),
+        Err(_) => Vec::new(),
+    };
     if references_core_entity(&nested_types) {
         send_core_entity_forbidden(ctx);
         return;
@@ -28,9 +32,9 @@ pub fn create_controller(ctx: &mut RequestCtx) {
 
     if strict_schema()
         && schema::is_manual_schema(&entity, None)
-        && let Ok(tmp) = json::unmarshal_value(&body)
+        && let Ok(tmp) = &decoded
     {
-        if let Value::Object(obj) = &tmp {
+        if let Value::Object(obj) = tmp {
             let errs = schema::validate_entity(&entity, obj, None);
             if !errs.is_empty() {
                 send_validation_errors(ctx, &errs);
@@ -39,7 +43,7 @@ pub fn create_controller(ctx: &mut RequestCtx) {
             }
         }
 
-        if let Value::Array(arr) = &tmp {
+        if let Value::Array(arr) = tmp {
             for it in arr {
                 if let Value::Object(obj) = it {
                     let errs = schema::validate_entity(&entity, obj, None);

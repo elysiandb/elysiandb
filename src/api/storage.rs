@@ -496,7 +496,7 @@ fn validate_write(
         if let Some(current) = &current
             && (check_inferred_schema || schema::is_manual_schema(entity, Some(current)))
         {
-            return schema::validate_entity(entity, data, Some(current));
+            return schema::validate_entity_shared(entity, data, current);
         }
     }
 
