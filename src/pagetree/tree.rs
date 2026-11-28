@@ -109,7 +109,7 @@ pub enum UpsertOut {
 
 struct Owned {
     page: Option<Arc<Page>>,
-    r: Arc<Ref>,
+    r: Option<Arc<Ref>>,
 }
 
 impl Owned {
@@ -123,17 +123,22 @@ impl Owned {
     }
 
     fn finish(mut self) -> Arc<Ref> {
-        if let Some(p) = self.page.take() {
-            self.r.mem.store(Some(p));
+        match (self.r.take(), self.page.take()) {
+            (Some(r), Some(p)) => {
+                r.mem.store(Some(p));
+                r
+            }
+            (Some(r), None) => r,
+            (None, Some(p)) => Ref::new(p),
+            (None, None) => Ref::empty(),
         }
-        self.r.clone()
     }
 }
 
 impl Drop for Owned {
     fn drop(&mut self) {
-        if let Some(p) = self.page.take() {
-            self.r.mem.store(Some(p));
+        if let (Some(r), Some(p)) = (&self.r, self.page.take()) {
+            r.mem.store(Some(p));
         }
     }
 }
@@ -223,7 +228,10 @@ impl Tree {
         if self.owns(&p) {
             drop(p);
             let page = r.mem.swap(None);
-            return Owned { page, r: r.clone() };
+            return Owned {
+                page,
+                r: Some(r.clone()),
+            };
         }
 
         let c = p.clone_owned(self.owner());
@@ -231,7 +239,7 @@ impl Tree {
 
         Owned {
             page: Some(Arc::new(c)),
-            r: Ref::empty(),
+            r: None,
         }
     }
 
