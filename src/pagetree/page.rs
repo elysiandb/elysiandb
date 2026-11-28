@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::error::Error as StdError;
 use std::fmt;
 use std::ptr;
@@ -7,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use arc_swap::{ArcSwapOption, Guard};
 
 use crate::gocompat::errors::{self, BoxError};
+use crate::sync::Mutex;
 
 pub(super) const MAX_ENTRIES: usize = 64;
 pub(super) const MIN_ENTRIES: usize = 16;
@@ -29,9 +31,24 @@ pub const ERR_CORRUPT_PAGE: CorruptPage = CorruptPage;
 
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 
+type Private = HashMap<usize, (Arc<Ref>, Arc<Page>)>;
+
 struct TokenInner {
     id: u64,
     frozen: AtomicBool,
+    private: Mutex<Private>,
+}
+
+fn publish(pages: Private) {
+    for (_, (r, p)) in pages {
+        r.mem.store(Some(p));
+    }
+}
+
+impl Drop for TokenInner {
+    fn drop(&mut self) {
+        publish(std::mem::take(self.private.get_mut()));
+    }
 }
 
 #[derive(Clone)]
@@ -42,11 +59,41 @@ impl Token {
         Token(Arc::new(TokenInner {
             id: NEXT_TOKEN.fetch_add(1, Ordering::Relaxed),
             frozen: AtomicBool::new(false),
+            private: Mutex::new(HashMap::new()),
         }))
     }
 
     pub fn freeze(&self) {
         self.0.frozen.store(true, Ordering::SeqCst);
+        self.publish();
+    }
+
+    pub(super) fn publish(&self) {
+        let pages = std::mem::take(&mut *self.0.private.lock());
+        publish(pages);
+    }
+
+    pub(super) fn keep(&self, r: &Arc<Ref>, p: Arc<Page>) {
+        self.0
+            .private
+            .lock()
+            .insert(Arc::as_ptr(r) as usize, (r.clone(), p));
+    }
+
+    pub(super) fn take(&self, r: &Arc<Ref>) -> Option<Arc<Page>> {
+        self.0
+            .private
+            .lock()
+            .remove(&(Arc::as_ptr(r) as usize))
+            .map(|(_, p)| p)
+    }
+
+    pub(super) fn peek(&self, r: &Arc<Ref>) -> Option<Arc<Page>> {
+        self.0
+            .private
+            .lock()
+            .get(&(Arc::as_ptr(r) as usize))
+            .map(|(_, p)| p.clone())
     }
 
     pub(super) fn active(&self) -> bool {

@@ -110,6 +110,7 @@ pub enum UpsertOut {
 struct Owned {
     page: Option<Arc<Page>>,
     r: Option<Arc<Ref>>,
+    tok: Option<Token>,
 }
 
 impl Owned {
@@ -123,14 +124,23 @@ impl Owned {
     }
 
     fn finish(mut self) -> Arc<Ref> {
-        match (self.r.take(), self.page.take()) {
-            (Some(r), Some(p)) => {
+        match (self.r.take(), self.page.take(), &self.tok) {
+            (Some(r), Some(p), Some(tok)) => {
+                tok.keep(&r, p);
+                r
+            }
+            (Some(r), Some(p), None) => {
                 r.mem.store(Some(p));
                 r
             }
-            (Some(r), None) => r,
-            (None, Some(p)) => Ref::new(p),
-            (None, None) => Ref::empty(),
+            (Some(r), None, _) => r,
+            (None, Some(p), Some(tok)) => {
+                let r = Ref::empty();
+                tok.keep(&r, p);
+                r
+            }
+            (None, Some(p), None) => Ref::new(p),
+            (None, None, _) => Ref::empty(),
         }
     }
 }
@@ -138,7 +148,10 @@ impl Owned {
 impl Drop for Owned {
     fn drop(&mut self) {
         if let (Some(r), Some(p)) = (&self.r, self.page.take()) {
-            r.mem.store(Some(p));
+            match &self.tok {
+                Some(tok) => tok.keep(r, p),
+                None => r.mem.store(Some(p)),
+            }
         }
     }
 }
@@ -172,6 +185,11 @@ impl Tree {
     }
 
     pub fn with_token(&self, tok: Option<&Token>) -> Tree {
+        if let Some(old) = &self.tok
+            && tok.is_none_or(|t| t.id() != old.id())
+        {
+            old.publish();
+        }
         Tree {
             root: self.root.clone(),
             ld: self.ld.clone(),
@@ -192,7 +210,7 @@ impl Tree {
             r.hot.store(true, Ordering::Relaxed);
         }
 
-        if let Some(p) = PageRef::resident(r.load()) {
+        if let Some(p) = self.in_memory(r) {
             return p;
         }
 
@@ -213,6 +231,18 @@ impl Tree {
         self.fetch(r)
     }
 
+    fn active_token(&self) -> Option<&Token> {
+        self.tok.as_ref().filter(|t| t.active())
+    }
+
+    fn in_memory(&self, r: &Arc<Ref>) -> Option<PageRef> {
+        if let Some(p) = PageRef::resident(r.load()) {
+            return Some(p);
+        }
+
+        self.tok.as_ref()?.peek(r).map(PageRef::owned)
+    }
+
     fn owner(&self) -> u64 {
         self.tok.as_ref().map_or(0, Token::id)
     }
@@ -225,12 +255,17 @@ impl Tree {
     }
 
     fn own(&self, r: &Arc<Ref>, p: PageRef) -> Owned {
+        let tok = self.active_token().cloned();
         if self.owns(&p) {
             drop(p);
-            let page = r.mem.swap(None);
+            let page = match &tok {
+                Some(t) => t.take(r).or_else(|| r.mem.swap(None)),
+                None => r.mem.swap(None),
+            };
             return Owned {
                 page,
                 r: Some(r.clone()),
+                tok,
             };
         }
 
@@ -240,12 +275,20 @@ impl Tree {
         Owned {
             page: Some(Arc::new(c)),
             r: None,
+            tok,
         }
     }
 
     fn fresh(&self, mut p: Page) -> Arc<Ref> {
         p.owner = self.owner();
-        Ref::new(Arc::new(p))
+        match self.active_token() {
+            Some(tok) => {
+                let r = Ref::empty();
+                tok.keep(&r, Arc::new(p));
+                r
+            }
+            None => Ref::new(Arc::new(p)),
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -905,6 +948,9 @@ impl Tree {
         &self,
         mut f: impl FnMut(&Arc<Ref>, &Arc<Page>) -> Result<(), BoxError>,
     ) -> Result<(), BoxError> {
+        if let Some(tok) = &self.tok {
+            tok.publish();
+        }
         match &self.root {
             None => Ok(()),
             Some(r) => for_each_dirty(r, &mut f),
@@ -966,7 +1012,7 @@ impl Tree {
             return true;
         }
 
-        let p = match PageRef::resident(r.load()) {
+        let p = match self.in_memory(r) {
             Some(p) => p,
             None => match self.ld.as_ref().and_then(|ld| ld.peek(r)) {
                 None => self.fetch(r),
