@@ -15,9 +15,14 @@ const CACHE_LOG: Logger = log::for_component("cache");
 
 pub const HASH_SIZE: usize = sha256::SIZE;
 
+enum Version {
+    Key((u64, u64, u64)),
+    Text(String),
+}
+
 struct Dependency {
     entity: Vec<u8>,
-    version: String,
+    version: Version,
 }
 
 #[derive(Clone)]
@@ -29,27 +34,53 @@ struct CacheItem {
 
 pub type VersionOf = fn(&[u8]) -> String;
 
+pub type VersionKeyOf = fn(&[u8]) -> (u64, u64, u64);
+
 static VERSION_OF: RwLock<Option<VersionOf>> = RwLock::new(None);
+
+static VERSION_KEY_OF: RwLock<Option<VersionKeyOf>> = RwLock::new(None);
 
 pub fn version_of() -> Option<VersionOf> {
     *VERSION_OF.read()
 }
 
 pub fn set_version_of(f: Option<VersionOf>) -> Option<VersionOf> {
+    *VERSION_KEY_OF.write() = None;
     std::mem::replace(&mut *VERSION_OF.write(), f)
 }
 
+pub fn set_version_key_of(f: Option<VersionKeyOf>) -> Option<VersionKeyOf> {
+    std::mem::replace(&mut *VERSION_KEY_OF.write(), f)
+}
+
+fn version_key_of() -> Option<VersionKeyOf> {
+    *VERSION_KEY_OF.read()
+}
+
 fn capture_deps<E: AsRef<[u8]>>(entities: &[E]) -> Option<Arc<[Dependency]>> {
-    let version_of = version_of()?;
     if entities.is_empty() {
+        return None;
+    }
+
+    let key_of = version_key_of();
+    let text_of = version_of();
+    if key_of.is_none() && text_of.is_none() {
         return None;
     }
 
     let deps: Vec<Dependency> = entities
         .iter()
-        .map(|entity| Dependency {
-            entity: entity.as_ref().to_vec(),
-            version: version_of(entity.as_ref()),
+        .map(|entity| {
+            let entity = entity.as_ref();
+            let version = match (key_of, text_of) {
+                (Some(key_of), _) => Version::Key(key_of(entity)),
+                (None, Some(text_of)) => Version::Text(text_of(entity)),
+                (None, None) => Version::Text(String::new()),
+            };
+            Dependency {
+                entity: entity.to_vec(),
+                version,
+            }
         })
         .collect();
 
@@ -66,11 +97,13 @@ impl CacheItem {
             return true;
         };
 
-        let Some(version_of) = version_of() else {
-            return false;
-        };
-
-        deps.iter().all(|d| version_of(&d.entity) == d.version)
+        let key_of = version_key_of();
+        let text_of = version_of();
+        deps.iter().all(|d| match (&d.version, key_of, text_of) {
+            (Version::Key(k), Some(key_of), _) => key_of(&d.entity) == *k,
+            (Version::Text(t), _, Some(text_of)) => text_of(&d.entity) == *t,
+            _ => false,
+        })
     }
 }
 
@@ -80,25 +113,74 @@ struct CacheMaps {
     ids: BTreeMap<Vec<u8>, CacheItem>,
 }
 
+const SHARDS: usize = 16;
+
 #[derive(Default)]
 struct CacheEntity {
-    maps: RwLock<CacheMaps>,
+    shards: [RwLock<CacheMaps>; SHARDS],
+}
+
+fn data_shard(key: &[u8; HASH_SIZE]) -> usize {
+    usize::from(key[0]) % SHARDS
+}
+
+fn id_shard(id: &[u8]) -> usize {
+    let h = id.iter().fold(0x811c_9dc5u32, |h, &b| {
+        (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+    });
+    h as usize % SHARDS
 }
 
 impl CacheEntity {
     fn size(&self) -> i64 {
-        let maps = self.maps.read();
-
         let mut total = 0i64;
-        for it in maps.data.values() {
-            total += len_i64(&it.v);
-        }
-
-        for it in maps.ids.values() {
-            total += len_i64(&it.v);
+        for shard in &self.shards {
+            let maps = shard.read();
+            for it in maps.data.values() {
+                total += len_i64(&it.v);
+            }
+            for it in maps.ids.values() {
+                total += len_i64(&it.v);
+            }
         }
 
         total
+    }
+
+    fn entries(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|shard| {
+                let maps = shard.read();
+                maps.data.len() + maps.ids.len()
+            })
+            .sum()
+    }
+
+    fn pop_first_data(&self) -> Option<CacheItem> {
+        let mut best: Option<(usize, [u8; HASH_SIZE])> = None;
+        for (i, shard) in self.shards.iter().enumerate() {
+            if let Some(k) = shard.read().data.keys().next()
+                && best.is_none_or(|(_, b)| *k < b)
+            {
+                best = Some((i, *k));
+            }
+        }
+        let (i, k) = best?;
+        self.shards[i].write().data.remove(&k)
+    }
+
+    fn pop_first_id(&self) -> Option<CacheItem> {
+        let mut best: Option<(usize, Vec<u8>)> = None;
+        for (i, shard) in self.shards.iter().enumerate() {
+            if let Some(k) = shard.read().ids.keys().next()
+                && best.as_ref().is_none_or(|(_, b)| k < b)
+            {
+                best = Some((i, k.clone()));
+            }
+        }
+        let (i, k) = best?;
+        self.shards[i].write().ids.remove(&k)
     }
 }
 
@@ -188,13 +270,7 @@ impl CacheStore {
     pub fn entries(&self) -> usize {
         let entities: Vec<Arc<CacheEntity>> = self.entities.read().values().cloned().collect();
 
-        let mut total = 0;
-        for e in entities {
-            let maps = e.maps.read();
-            total += maps.data.len() + maps.ids.len();
-        }
-
-        total
+        entities.iter().map(|e| e.entries()).sum()
     }
 
     fn entity(&self, entity: &[u8]) -> Option<Arc<CacheEntity>> {
@@ -202,6 +278,10 @@ impl CacheStore {
     }
 
     fn entity_or_create(&self, entity: &[u8]) -> Arc<CacheEntity> {
+        if let Some(e) = self.entities.read().get(entity) {
+            return e.clone();
+        }
+
         let mut entities = self.entities.write();
         if let Some(e) = entities.get(entity) {
             return e.clone();
@@ -220,7 +300,7 @@ impl CacheStore {
             return None;
         };
 
-        let it = e.maps.read().data.get(&key).cloned();
+        let it = e.shards[data_shard(&key)].read().data.get(&key).cloned();
 
         match it {
             Some(it) if it.fresh(now_unix_nano()) => {
@@ -266,8 +346,7 @@ impl CacheStore {
                 return;
             }
 
-            let mut maps = e.maps.write();
-            while let Some((_, it)) = maps.data.pop_first() {
+            while let Some(it) = e.pop_first_data() {
                 self.bytes.fetch_sub(len_i64(&it.v), Ordering::SeqCst);
                 if self.bytes.load(Ordering::SeqCst) <= target {
                     break;
@@ -278,7 +357,7 @@ impl CacheStore {
                 if self.bytes.load(Ordering::SeqCst) <= target {
                     break;
                 }
-                let Some((_, it)) = maps.ids.pop_first() else {
+                let Some(it) = e.pop_first_id() else {
                     break;
                 };
                 self.bytes.fetch_sub(len_i64(&it.v), Ordering::SeqCst);
@@ -320,7 +399,7 @@ impl CacheStore {
             deps,
         };
 
-        let mut maps = e.maps.write();
+        let mut maps = e.shards[data_shard(&key)].write();
         if let Some(old) = maps.data.get(&key) {
             self.bytes.fetch_sub(len_i64(&old.v), Ordering::SeqCst);
         }
@@ -332,7 +411,7 @@ impl CacheStore {
     pub fn get_by_id(&self, entity: &[u8], id: &[u8]) -> Option<Arc<[u8]>> {
         let e = self.entity(entity)?;
 
-        let it = e.maps.read().ids.get(id).cloned()?;
+        let it = e.shards[id_shard(id)].read().ids.get(id).cloned()?;
 
         if !it.fresh(now_unix_nano()) {
             return None;
@@ -367,7 +446,7 @@ impl CacheStore {
             deps,
         };
 
-        let mut maps = e.maps.write();
+        let mut maps = e.shards[id_shard(id)].write();
         if let Some(old) = maps.ids.get(id) {
             self.bytes.fetch_sub(len_i64(&old.v), Ordering::SeqCst);
         }
@@ -398,22 +477,24 @@ impl CacheStore {
         let now = now_unix_nano();
 
         for e in entities {
-            let mut maps = e.maps.write();
-            maps.data.retain(|_, it| {
-                if now > it.exp {
-                    self.bytes.fetch_sub(len_i64(&it.v), Ordering::SeqCst);
-                    return false;
-                }
-                true
-            });
+            for shard in &e.shards {
+                let mut maps = shard.write();
+                maps.data.retain(|_, it| {
+                    if now > it.exp {
+                        self.bytes.fetch_sub(len_i64(&it.v), Ordering::SeqCst);
+                        return false;
+                    }
+                    true
+                });
 
-            maps.ids.retain(|_, it| {
-                if now > it.exp {
-                    self.bytes.fetch_sub(len_i64(&it.v), Ordering::SeqCst);
-                    return false;
-                }
-                true
-            });
+                maps.ids.retain(|_, it| {
+                    if now > it.exp {
+                        self.bytes.fetch_sub(len_i64(&it.v), Ordering::SeqCst);
+                        return false;
+                    }
+                    true
+                });
+            }
         }
     }
 }

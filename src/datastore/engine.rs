@@ -1016,6 +1016,16 @@ impl Engine {
         }
     }
 
+    pub fn version_key(&self, name: &[u8]) -> (u64, u64, u64) {
+        match self.entity(name, false) {
+            None => (self.instance, 0, 0),
+            Some(ent) => {
+                let r = ent.root.load();
+                (self.instance, r.gen_, r.version)
+            }
+        }
+    }
+
     pub fn snapshot(&self, name: &[u8]) -> Snapshot {
         match self.entity(name, false) {
             None => Snapshot::new(self.arc(), None, Arc::new(self.empty_root(0, 0)), name),
