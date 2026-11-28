@@ -21,7 +21,7 @@ const SLOW_READERS: usize = 128;
 const GETS_PER_READER: usize = 16;
 const LARGE_VALUE: usize = 100_000;
 
-struct QuietLog;
+pub(crate) struct QuietLog;
 
 impl Drop for QuietLog {
     fn drop(&mut self) {
@@ -30,7 +30,7 @@ impl Drop for QuietLog {
     }
 }
 
-fn quiet_log() -> QuietLog {
+pub(crate) fn quiet_log() -> QuietLog {
     if let Err(err) = log::configure(&Options {
         level: "info".to_string(),
         ..Options::default()
@@ -42,7 +42,7 @@ fn quiet_log() -> QuietLog {
 }
 
 #[cfg(target_os = "linux")]
-fn threads() -> usize {
+pub(crate) fn threads() -> usize {
     let status = std::fs::read_to_string("/proc/self/status").expect("/proc/self/status");
     status
         .lines()
@@ -52,7 +52,7 @@ fn threads() -> usize {
 }
 
 #[cfg(target_os = "macos")]
-fn threads() -> usize {
+pub(crate) fn threads() -> usize {
     let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::zeroed();
     let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
     let n = unsafe {
@@ -93,7 +93,7 @@ fn connection_budget() -> usize {
     usize::try_from(usable).map_or(WANTED_CONNECTIONS, |n| n.min(WANTED_CONNECTIONS))
 }
 
-fn start_tcp(folder: &std::path::Path, token: Option<&str>) -> SocketAddr {
+pub(crate) fn start_tcp(folder: &std::path::Path, token: Option<&str>) -> SocketAddr {
     let mut cfg = Config::default();
     cfg.store.folder = folder.join("data").to_string_lossy().into_owned();
     cfg.store.shards = 4;
@@ -124,7 +124,7 @@ fn start_tcp(folder: &std::path::Path, token: Option<&str>) -> SocketAddr {
     }
 }
 
-fn ping(conn: &mut TcpStream) {
+pub(crate) fn ping(conn: &mut TcpStream) {
     conn.write_all(b"PING\n").expect("ping");
     let mut answer = [0u8; 5];
     conn.read_exact(&mut answer).expect("pong");

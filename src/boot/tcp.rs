@@ -15,7 +15,7 @@ use crate::gocompat::json::quote_text;
 use crate::gocompat::time::Duration;
 use crate::httpd::{
     Host, Interest, Parked, Poller, Pool, TCP_KEEPIDLE_OPTION, Wait, WakePipe, somaxconn,
-    wait_readable,
+    wait_readable, worker_limit,
 };
 use crate::kv;
 use crate::log::{self, Level, Logger, Throttle};
@@ -61,7 +61,11 @@ static NEXT_CONN: AtomicU64 = AtomicU64::new(0);
 static WORKERS: OnceLock<Pool> = OnceLock::new();
 
 fn workers() -> &'static Pool {
-    WORKERS.get_or_init(|| Pool::new("tcp-worker", WORKER_STACK))
+    WORKERS.get_or_init(|| Pool::new("tcp-worker", WORKER_STACK, worker_limit(), 0))
+}
+
+pub fn tcp_worker_threads() -> usize {
+    workers().threads()
 }
 
 #[derive(Debug)]
@@ -329,6 +333,7 @@ pub fn init_tcp() {
         local,
         poller: poller.clone(),
     });
+    workers();
     *LISTENER.lock() = Some(listening.clone());
 
     {
@@ -511,7 +516,7 @@ impl Host<Connection> for Listening {
         !self.accepting.load(Ordering::SeqCst) && CONNS.count() == 0
     }
 
-    fn expired(&self, conn: Connection) {
+    fn expired(self: &Arc<Self>, conn: Connection) {
         if !STOPPING.load(Ordering::SeqCst) {
             read_error(&conn.addr, ReadError::Timeout);
         }
@@ -524,7 +529,7 @@ impl Host<Connection> for Listening {
 
     fn ready(self: &Arc<Self>, conn: Connection) {
         let listening = self.clone();
-        workers().submit(Box::new(move || listening.serve(conn)));
+        workers().submit(Box::new(move |_| listening.serve(conn)), false, None);
     }
 }
 

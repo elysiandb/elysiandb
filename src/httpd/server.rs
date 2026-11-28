@@ -8,25 +8,35 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use super::bufio::BufReader;
-use super::conn::{ConnHandle, ConnInner, ConnWriter, HijackConn, SockReader};
+use super::conn::{
+    ConnHandle, ConnInner, ConnWriter, HijackConn, PrefixReader, ReadEnd, timeout_error,
+};
 use super::ctx::{RequestCtx, next_conn_id};
 use super::date::server_date;
-use super::header::RequestHeader;
+use super::header::{ParseError, RequestHeader};
+use super::intake::{Chunks, Stage, Verdict, with_scratch};
 use super::listener::{Wait, WakePipe, configure_accepted, wait_readable};
 use super::poller::{Host, Parked, Poller};
 use super::request::{DEFAULT_MAX_REQUEST_BODY_SIZE, HeadError, RequestError, quiet_io};
-use super::workers::pool;
+use super::workers::{Pool, RESERVE_WORKERS, Turn, pool};
 use crate::kv;
 use crate::log::{Logger, for_component};
 use crate::sync::Mutex;
 
 pub type Handler = Arc<dyn Fn(&mut RequestCtx) + Send + Sync>;
 pub type HeaderReceived = fn(&mut RequestHeader) -> RequestConfig;
+pub type Reserved = fn(&RequestHeader) -> bool;
 
 pub const DEFAULT_CONCURRENCY: usize = 256 * 1024;
 pub const MSG_TOO_MANY_CONNECTIONS: &str = "too many connections";
+pub const MSG_SERVER_BUSY: &str = r#"{"error":"server busy"}"#;
 
 const NEW_CONN_CLOSABLE_AFTER: Duration = Duration::from_secs(5);
+const WORKER_STACK_SIZE: usize = 8 << 20;
+const RECEIVE_FIRST: usize = 4 << 10;
+const RECEIVE_STEP: usize = 16 << 10;
+const CHUNKED_SLACK: usize = 64 << 10;
+const REFUSAL_WRITE_WINDOW: Duration = Duration::from_secs(1);
 
 fn http_log() -> Logger {
     for_component("http")
@@ -47,6 +57,9 @@ pub struct RequestConfig {
 pub struct ServerConfig {
     pub handler: Handler,
     pub header_received: Option<HeaderReceived>,
+    pub reserved: Option<Reserved>,
+    pub workers: usize,
+    pub queue_timeout: Duration,
     pub name: String,
     pub concurrency: usize,
     pub read_buffer_size: usize,
@@ -62,6 +75,9 @@ impl ServerConfig {
         ServerConfig {
             handler,
             header_received: None,
+            reserved: None,
+            workers: 0,
+            queue_timeout: Duration::ZERO,
             name: String::new(),
             concurrency: DEFAULT_CONCURRENCY,
             read_buffer_size: 4096,
@@ -110,6 +126,11 @@ pub(crate) struct ConnState {
     conn_id: u64,
     conn_time: Instant,
     previous_write_timeout: Duration,
+    stage: Stage,
+    end: Option<ReadEnd>,
+    reserved: bool,
+    hooked: bool,
+    parked: (Option<Instant>, Option<Instant>),
 }
 
 impl Parked for ConnState {
@@ -126,6 +147,7 @@ pub(crate) struct ServerInner {
     wake: Mutex<Option<Arc<WakePipe>>>,
     poller: Mutex<Option<Arc<Poller<ConnState>>>>,
     last_overflow_log: Mutex<Option<Instant>>,
+    own_pool: Option<Pool>,
 }
 
 #[derive(Clone)]
@@ -156,14 +178,31 @@ impl Drop for OpenGuard<'_> {
 
 enum Outcome {
     Idle(ConnState),
+    Partial(ConnState),
+    Requeue(ConnState),
     Close(ConnState),
     Detached,
 }
 
+enum Filled {
+    Go,
+    More,
+    Closed,
+}
+
 impl Server {
     pub fn new(cfg: ServerConfig) -> Server {
+        let own_pool = (cfg.workers > 0).then(|| {
+            Pool::new(
+                "http-worker",
+                WORKER_STACK_SIZE,
+                cfg.workers,
+                RESERVE_WORKERS,
+            )
+        });
         Server {
             inner: Arc::new(ServerInner {
+                own_pool,
                 cfg,
                 open: AtomicI32::new(0),
                 stopping: AtomicBool::new(false),
@@ -181,6 +220,10 @@ impl Server {
 
     pub fn open_connections(&self) -> i32 {
         self.inner.open.load(Ordering::SeqCst)
+    }
+
+    pub fn worker_threads(&self) -> usize {
+        self.inner.pool().threads()
     }
 
     pub fn serve(&self, listener: TcpListener) -> io::Result<()> {
@@ -209,16 +252,32 @@ impl Host<ConnState> for ServerInner {
         self.accept_done()
     }
 
-    fn expired(&self, st: ConnState) {
-        self.close_conn(st);
+    fn expired(self: &Arc<Self>, mut st: ConnState) {
+        if st.leftover.is_empty() {
+            self.close_conn(st);
+            return;
+        }
+        st.stage = Stage::Ready;
+        self.dispatch(st);
     }
 
     fn drained(&self, st: ConnState) {
         self.close_conn(st);
     }
 
-    fn ready(self: &Arc<Self>, st: ConnState) {
-        self.dispatch(st);
+    fn ready(self: &Arc<Self>, mut st: ConnState) {
+        match self.fill(&mut st) {
+            Filled::Go => self.dispatch(st),
+            Filled::Closed => self.close_conn(st),
+            Filled::More => {
+                if st.leftover.is_empty() {
+                    let (deadline, closable_at) = st.parked;
+                    self.register(st, deadline, closable_at);
+                } else {
+                    self.park_partial(st);
+                }
+            }
+        }
     }
 }
 
@@ -243,7 +302,163 @@ impl ServerInner {
         &self.cfg.name
     }
 
+    fn pool(&self) -> &Pool {
+        match &self.own_pool {
+            Some(p) => p,
+            None => pool(),
+        }
+    }
+
+    fn read_buffer_size(&self) -> usize {
+        self.cfg.read_buffer_size.max(16)
+    }
+
+    fn max_body(&self) -> usize {
+        if self.cfg.max_request_body_size > 0 {
+            self.cfg.max_request_body_size
+        } else {
+            DEFAULT_MAX_REQUEST_BODY_SIZE
+        }
+    }
+
+    fn start_request(&self, st: &mut ConnState) {
+        if !self.cfg.read_timeout.is_zero() {
+            st.inner
+                .set_read_deadline(Some(Instant::now() + self.cfg.read_timeout));
+        } else if !self.cfg.idle_timeout.is_zero() && st.request_num > 0 {
+            st.inner.set_read_deadline(None);
+        }
+        st.stage = Stage::Head;
+        st.reserved = false;
+        st.hooked = false;
+    }
+
+    fn fill(&self, st: &mut ConnState) -> Filled {
+        loop {
+            let limit = match st.stage {
+                Stage::Idle | Stage::Head => self.read_buffer_size(),
+                Stage::Fixed { total } => total,
+                Stage::Chunked(c) => c.limit,
+                Stage::Ready => return Filled::Go,
+            };
+            let room = limit.saturating_sub(st.leftover.len());
+            if room == 0 {
+                st.stage = Stage::Ready;
+                return Filled::Go;
+            }
+            let step = if st.leftover.capacity() == 0 {
+                RECEIVE_FIRST
+            } else {
+                RECEIVE_STEP
+            };
+            let end = match st.inner.receive_available(&mut st.leftover, room.min(step)) {
+                Ok(0) => ReadEnd::Eof,
+                Ok(n) => {
+                    if st.leftover.len() == n {
+                        st.inner.set_read_deadline(None);
+                        self.start_request(st);
+                    }
+                    if self.frame(st) == Verdict::Go {
+                        return Filled::Go;
+                    }
+                    continue;
+                }
+                Err(e) => match e.kind() {
+                    io::ErrorKind::WouldBlock => return Filled::More,
+                    io::ErrorKind::TimedOut => ReadEnd::Failed(timeout_error()),
+                    _ => ReadEnd::Failed(e),
+                },
+            };
+            if st.leftover.is_empty() {
+                return Filled::Closed;
+            }
+            st.end = Some(end);
+            st.stage = Stage::Ready;
+            return Filled::Go;
+        }
+    }
+
+    fn frame(&self, st: &mut ConnState) -> Verdict {
+        loop {
+            let verdict = match st.stage {
+                Stage::Idle | Stage::Head => match self.frame_head(st) {
+                    Some(v) => v,
+                    None => continue,
+                },
+                Stage::Fixed { total } => {
+                    if st.leftover.len() >= total {
+                        Verdict::Go
+                    } else {
+                        Verdict::More
+                    }
+                }
+                Stage::Chunked(mut c) => {
+                    let v = c.scan(&st.leftover, self.read_buffer_size());
+                    st.stage = Stage::Chunked(c);
+                    v
+                }
+                Stage::Ready => Verdict::Go,
+            };
+            if verdict == Verdict::Go {
+                st.stage = Stage::Ready;
+            }
+            return verdict;
+        }
+    }
+
+    fn frame_head(&self, st: &mut ConnState) -> Option<Verdict> {
+        let size = self.read_buffer_size();
+        let seen = st.leftover.len().min(size);
+        with_scratch(|h| {
+            let head = match h.parse(&st.leftover[..seen]) {
+                Ok(n) => n,
+                Err(ParseError::NeedMore) if seen < size => return Some(Verdict::More),
+                Err(_) => return Some(Verdict::Go),
+            };
+            let declared = h.content_length();
+            let mut max = self.max_body();
+            if let Some(hook) = self.cfg.header_received {
+                let conf = hook(h);
+                if let Some(rt) = conf.read_timeout.filter(|d| !d.is_zero()) {
+                    st.inner.set_read_deadline(Some(Instant::now() + rt));
+                }
+                if let Some(m) = conf.max_request_body_size.filter(|&m| m > 0) {
+                    max = m;
+                }
+                st.hooked = true;
+            }
+            st.reserved = self.cfg.reserved.is_some_and(|f| f(h));
+            let length = h.content_length();
+            if h.may_continue() || length != declared || length == -2 {
+                return Some(Verdict::Go);
+            }
+            if length >= 0 {
+                let Ok(length) = usize::try_from(length) else {
+                    return Some(Verdict::Go);
+                };
+                if length > max {
+                    return Some(Verdict::Go);
+                }
+                st.stage = Stage::Fixed {
+                    total: head + length,
+                };
+                return None;
+            }
+            st.stage = Stage::Chunked(Chunks {
+                pos: head,
+                body: 0,
+                max,
+                limit: head
+                    .saturating_add(max.saturating_mul(2))
+                    .saturating_add(CHUNKED_SLACK),
+                last: false,
+            });
+            None
+        })
+    }
+
     fn serve(self: &Arc<Self>, listener: TcpListener) -> io::Result<()> {
+        self.pool();
         listener.set_nonblocking(true)?;
         let wake = Arc::new(WakePipe::new()?);
         let poller = Arc::new(Poller::new()?);
@@ -355,8 +570,13 @@ impl ServerInner {
             conn_id: next_conn_id(),
             conn_time: now,
             previous_write_timeout: Duration::ZERO,
+            stage: Stage::Idle,
+            end: None,
+            reserved: false,
+            hooked: false,
+            parked: (None, None),
         };
-        self.park(st, None, now + NEW_CONN_CLOSABLE_AFTER);
+        self.register(st, None, Some(now + NEW_CONN_CLOSABLE_AFTER));
     }
 
     fn write_fast_error(&self, mut stream: &std::net::TcpStream, status: u16, msg: &str) {
@@ -377,15 +597,21 @@ impl ServerInner {
         let _ = stream.write_all(&out);
     }
 
-    fn park(self: &Arc<Self>, st: ConnState, deadline: Option<Instant>, closable_at: Instant) {
+    fn register(&self, mut st: ConnState, deadline: Option<Instant>, closable_at: Option<Instant>) {
         let poller = self.poller.lock().clone();
         let Some(poller) = poller else {
             self.close_conn(st);
             return;
         };
-        if let Err(st) = poller.register(st, deadline, Some(closable_at)) {
+        st.parked = (deadline, closable_at);
+        if let Err(st) = poller.register(st, deadline, closable_at) {
             self.close_conn(st);
         }
+    }
+
+    fn park_partial(&self, st: ConnState) {
+        let deadline = st.inner.read_deadline();
+        self.register(st, deadline, None);
     }
 
     pub(crate) fn close_conn(&self, st: ConnState) {
@@ -396,15 +622,47 @@ impl ServerInner {
 
     pub(crate) fn dispatch(self: &Arc<Self>, st: ConnState) {
         let server = self.clone();
-        pool().submit(Box::new(move || server.run_conn(st)));
+        let reserved = st.reserved;
+        let expires = if reserved || self.cfg.queue_timeout.is_zero() {
+            None
+        } else {
+            Some(Instant::now() + self.cfg.queue_timeout)
+        };
+        self.pool().submit(
+            Box::new(move |turn| server.run_conn(st, &turn)),
+            reserved,
+            expires,
+        );
     }
 
-    fn run_conn(self: &Arc<Self>, st: ConnState) {
+    fn refuse(&self, st: ConnState) {
+        let mut ctx = RequestCtx::new();
+        ctx.response.header.set("Content-Type", "application/json");
+        ctx.response.header.set("Retry-After", "1");
+        ctx.set_status_code(503);
+        ctx.set_body_string(MSG_SERVER_BUSY);
+        if !self.server_name().is_empty() {
+            ctx.response.header.set_server(self.server_name());
+        }
+        ctx.set_connection_close();
+        st.inner
+            .set_write_deadline(Some(Instant::now() + REFUSAL_WRITE_WINDOW));
+        let mut w = ConnWriter::new(st.inner.clone(), self.cfg.write_buffer_size);
+        let _ = ctx.response.write(&mut w);
+        let _ = w.flush();
+        self.close_conn(st);
+    }
+
+    fn run_conn(self: &Arc<Self>, st: ConnState, turn: &Turn) {
+        if turn.expired {
+            self.refuse(st);
+            return;
+        }
         let guard = OpenGuard {
             server: self,
             counted: Cell::new(true),
         };
-        let outcome = self.serve_conn(st, &guard);
+        let outcome = self.serve_conn(st, turn.reserve, &guard);
         guard.counted.set(false);
         match outcome {
             Outcome::Idle(st) => {
@@ -424,8 +682,10 @@ impl ServerInner {
                 } else {
                     Some(now + idle)
                 };
-                self.park(st, deadline, now);
+                self.register(st, deadline, Some(now));
             }
+            Outcome::Partial(st) => self.park_partial(st),
+            Outcome::Requeue(st) => self.dispatch(st),
             Outcome::Close(st) => self.close_conn(st),
             Outcome::Detached => {}
         }
@@ -456,7 +716,12 @@ impl ServerInner {
         let _ = w.flush();
     }
 
-    fn serve_conn(self: &Arc<Self>, mut st: ConnState, guard: &OpenGuard<'_>) -> Outcome {
+    fn serve_conn(
+        self: &Arc<Self>,
+        mut st: ConnState,
+        reserve: bool,
+        guard: &OpenGuard<'_>,
+    ) -> Outcome {
         let name = self.server_name().to_string();
         let mut ctx = RequestCtx::new();
         ctx.attach(
@@ -468,40 +733,25 @@ impl ServerInner {
             st.conn_id,
             st.conn_time,
         );
-        let read_buffer_size = self.cfg.read_buffer_size.max(16);
+        let read_buffer_size = self.read_buffer_size();
         loop {
             st.request_num += 1;
             let first_request = st.request_num == 1;
+            let hooked = st.hooked;
+            st.stage = Stage::Idle;
+            st.hooked = false;
+            st.reserved = false;
 
-            if st.leftover.is_empty() {
-                let mut b = [0u8; 1];
-                st.inner.set_read_deadline(None);
-                match st.inner.read_with_deadline(&mut b) {
-                    Ok(1) => st.leftover.push(b[0]),
-                    _ => return Outcome::Close(st),
-                }
-            }
-
-            if !self.cfg.read_timeout.is_zero() {
-                st.inner
-                    .set_read_deadline(Some(Instant::now() + self.cfg.read_timeout));
-            } else if !self.cfg.idle_timeout.is_zero() && !first_request {
-                st.inner.set_read_deadline(None);
-            }
-
-            let leftover = std::mem::take(&mut st.leftover);
-            let mut br = BufReader::with_buffer(
+            let mut br = BufReader::with_capacity(
                 read_buffer_size,
-                SockReader {
-                    inner: st.inner.clone(),
-                },
-                &leftover,
+                PrefixReader::new(
+                    std::mem::take(&mut st.leftover),
+                    st.end.take(),
+                    st.inner.clone(),
+                ),
             );
 
-            let mut max_body = self.cfg.max_request_body_size;
-            if max_body == 0 {
-                max_body = DEFAULT_MAX_REQUEST_BODY_SIZE;
-            }
+            let mut max_body = self.max_body();
             let mut write_timeout = self.cfg.write_timeout;
 
             let mut result: Result<(), RequestError> = match ctx.request.read_header(&mut br, true)
@@ -512,7 +762,7 @@ impl ServerInner {
             if result.is_ok() {
                 if let Some(hook) = self.cfg.header_received {
                     let conf = hook(&mut ctx.request.header);
-                    if let Some(rt) = conf.read_timeout.filter(|d| !d.is_zero()) {
+                    if !hooked && let Some(rt) = conf.read_timeout.filter(|d| !d.is_zero()) {
                         st.inner.set_read_deadline(Some(Instant::now() + rt));
                     }
                     max_body = match conf.max_request_body_size.filter(|&m| m > 0) {
@@ -601,6 +851,9 @@ impl ServerInner {
             }
 
             st.leftover = br.take_buffered();
+            let (rest, end) = br.get_mut().take_rest();
+            st.leftover.extend_from_slice(&rest);
+            st.end = end;
 
             if let Some(h) = hijack_handler {
                 let buffered = std::mem::take(&mut st.leftover);
@@ -621,7 +874,19 @@ impl ServerInner {
             }
 
             if st.leftover.is_empty() {
+                if st.end.is_some() {
+                    return Outcome::Close(st);
+                }
                 return Outcome::Idle(st);
+            }
+
+            self.start_request(&mut st);
+            if self.frame(&mut st) == Verdict::More && st.end.is_none() {
+                return Outcome::Partial(st);
+            }
+            st.stage = Stage::Ready;
+            if reserve && !st.reserved {
+                return Outcome::Requeue(st);
             }
         }
     }

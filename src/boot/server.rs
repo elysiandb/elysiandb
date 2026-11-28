@@ -8,7 +8,7 @@ use crate::api::{self, WriteFailure};
 use crate::datastore::{self, ERR_WRITE_FAILED};
 use crate::gocompat::json::append_string;
 use crate::httpd::{
-    Handler, RequestCtx, STATUS_INSUFFICIENT_STORAGE, STATUS_INTERNAL_SERVER_ERROR,
+    Handler, RequestCtx, RequestHeader, STATUS_INSUFFICIENT_STORAGE, STATUS_INTERNAL_SERVER_ERROR,
     STATUS_SERVICE_UNAVAILABLE, Server, ServerConfig, bind_tcp4,
 };
 use crate::httprouter::Router;
@@ -30,6 +30,8 @@ pub(crate) const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(3);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const CONCURRENCY: usize = 100_000;
 const BUFFER_SIZE: usize = 64 << 10;
+const QUEUE_TIMEOUT_MS: i64 = 0;
+const DEFAULT_QUEUE_TIMEOUT: Duration = Duration::from_millis(10_000);
 
 pub(crate) static STOPPING: AtomicBool = AtomicBool::new(false);
 pub(crate) static HTTP_SERVER: Mutex<Option<Server>> = Mutex::new(None);
@@ -143,6 +145,23 @@ fn send_refused_write(ctx: &mut RequestCtx, err: datastore::Error) {
     observe::set_rejected(ctx, &message);
 }
 
+fn queue_timeout(ms: i64) -> Duration {
+    match ms {
+        0 => DEFAULT_QUEUE_TIMEOUT,
+        ms if ms < 0 => Duration::ZERO,
+        ms => Duration::from_millis(ms as u64),
+    }
+}
+
+fn reserved_route(h: &RequestHeader) -> bool {
+    let uri = h.request_uri();
+    let path = match uri.iter().position(|&c| c == b'?') {
+        Some(i) => &uri[..i],
+        None => uri,
+    };
+    observe::excluded(path)
+}
+
 pub fn new_http_server() -> Server {
     let cfg = config();
 
@@ -150,6 +169,8 @@ pub fn new_http_server() -> Server {
         new_router(),
     )));
     sc.header_received = Some(http_api::streaming_routes);
+    sc.reserved = Some(reserved_route);
+    sc.queue_timeout = queue_timeout(QUEUE_TIMEOUT_MS);
     sc.name = "ElysianDB".to_string();
     sc.concurrency = CONCURRENCY;
     sc.read_buffer_size = BUFFER_SIZE;

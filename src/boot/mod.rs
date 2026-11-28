@@ -27,5 +27,5 @@ pub use server::{
 pub use stat::boot_stats;
 pub use tcp::{
     AddrError, CLOSED_BY_CLIENT, CONNECTION_CLOSED, LINE_TOO_LONG, READ_TIMED_OUT, init_tcp,
-    listen_tcp, resolve_tcp_addr, split_host_port, stop_tcp, tcp_listener_addr,
+    listen_tcp, resolve_tcp_addr, split_host_port, stop_tcp, tcp_listener_addr, tcp_worker_threads,
 };

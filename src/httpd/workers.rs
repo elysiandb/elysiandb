@@ -1,152 +1,187 @@
 use std::collections::VecDeque;
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
-use super::sys::MAX_WORKERS;
 use crate::globals::procs;
 use crate::sync::{Condvar, Mutex};
 
-pub(crate) type Job = Box<dyn FnOnce() + Send>;
+pub(crate) struct Turn {
+    pub(crate) expired: bool,
+    pub(crate) reserve: bool,
+}
+
+pub(crate) type Job = Box<dyn FnOnce(Turn) + Send>;
 
 const WORKER_STACK_SIZE: usize = 8 << 20;
-const MAX_IDLE: Duration = Duration::from_secs(10);
+const WORKERS_PER_PROC: usize = 4;
+const MIN_WORKERS: usize = 4;
+const MAX_WORKERS: usize = 64;
 const SPAWN_RETRY_MIN: Duration = Duration::from_millis(5);
 const SPAWN_RETRY_MAX: Duration = Duration::from_secs(1);
 
+pub const RESERVE_WORKERS: usize = 2;
+
+pub fn worker_limit() -> usize {
+    (procs() * WORKERS_PER_PROC).clamp(MIN_WORKERS, MAX_WORKERS)
+}
+
+struct Waiting {
+    job: Job,
+    expires: Option<Instant>,
+}
+
 struct State {
-    queue: VecDeque<Job>,
+    ordinary: VecDeque<Waiting>,
+    reserved: VecDeque<Job>,
     idle: usize,
-    total: usize,
+    idle_reserve: usize,
+    closed: bool,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    work: Condvar,
+    watch: Condvar,
 }
 
 pub(crate) struct Pool {
-    name: &'static str,
-    stack_size: usize,
-    state: Mutex<State>,
-    cv: Condvar,
-    max_workers: usize,
+    shared: Arc<Shared>,
+    threads: usize,
 }
 
 static POOL: OnceLock<Pool> = OnceLock::new();
 
 pub(crate) fn pool() -> &'static Pool {
-    POOL.get_or_init(|| Pool::new("http-worker", WORKER_STACK_SIZE))
+    POOL.get_or_init(|| {
+        Pool::new(
+            "http-worker",
+            WORKER_STACK_SIZE,
+            worker_limit(),
+            RESERVE_WORKERS,
+        )
+    })
 }
 
-struct Handoff {
-    pool: &'static Pool,
-    job: Option<Job>,
-}
-
-impl Drop for Handoff {
+impl Drop for Pool {
     fn drop(&mut self) {
-        if let Some(job) = self.job.take() {
-            self.pool.state.lock().queue.push_back(job);
-            self.pool.cv.notify_one();
-        }
-    }
-}
-
-struct WorkerExit(&'static Pool);
-
-impl Drop for WorkerExit {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            let mut st = self.0.state.lock();
-            st.total = st.total.saturating_sub(1);
-        }
+        self.shared.state.lock().closed = true;
+        self.shared.work.notify_all();
+        self.shared.watch.notify_all();
     }
 }
 
 impl Pool {
-    pub(crate) fn new(name: &'static str, stack_size: usize) -> Pool {
-        Pool {
-            name,
-            stack_size,
+    pub(crate) fn new(
+        name: &'static str,
+        stack_size: usize,
+        workers: usize,
+        reserve: usize,
+    ) -> Pool {
+        let shared = Arc::new(Shared {
             state: Mutex::new(State {
-                queue: VecDeque::new(),
+                ordinary: VecDeque::new(),
+                reserved: VecDeque::new(),
                 idle: 0,
-                total: 0,
+                idle_reserve: 0,
+                closed: false,
             }),
-            cv: Condvar::new(),
-            max_workers: MAX_WORKERS,
-        }
-    }
-
-    pub(crate) fn submit(&'static self, job: Job) {
-        let mut st = self.state.lock();
-        if st.idle > st.queue.len() {
-            st.queue.push_back(job);
-            drop(st);
-            self.cv.notify_one();
-            return;
-        }
-        if st.total < self.max_workers {
-            st.total += 1;
-            drop(st);
-            let mut first = Some(job);
+            work: Condvar::new(),
+            watch: Condvar::new(),
+        });
+        let mut threads = 0;
+        for (count, reserve) in [(workers.max(1), false), (reserve, true)] {
+            let mut started = 0;
             let mut delay = SPAWN_RETRY_MIN;
-            loop {
-                if self.spawn(first.take()) {
-                    return;
+            while started < count {
+                if spawn(name, stack_size, &shared, reserve) {
+                    started += 1;
+                    continue;
                 }
-                let mut st = self.state.lock();
-                if st.total > 1 {
-                    st.total -= 1;
-                    return;
+                if started > 0 {
+                    break;
                 }
-                drop(st);
                 std::thread::sleep(delay);
                 delay = (delay * 2).min(SPAWN_RETRY_MAX);
             }
+            threads += started;
         }
-        st.queue.push_back(job);
+        Pool { shared, threads }
     }
 
-    fn spawn(&'static self, first: Option<Job>) -> bool {
-        let mut handoff = Handoff {
-            pool: self,
-            job: first,
-        };
-        std::thread::Builder::new()
-            .name(self.name.to_string())
-            .stack_size(self.stack_size)
-            .spawn(move || {
-                let first = handoff.job.take();
-                drop(handoff);
-                crate::sync::run_fatal(|| self.run(first));
-            })
-            .is_ok()
+    pub(crate) fn threads(&self) -> usize {
+        self.threads
     }
 
-    fn run(&'static self, first: Option<Job>) {
-        let guard = WorkerExit(self);
-        if let Some(job) = first {
-            job();
+    pub(crate) fn submit(&self, job: Job, reserved: bool, expires: Option<Instant>) {
+        let mut st = self.shared.state.lock();
+        if reserved {
+            st.reserved.push_back(job);
+            let (reserve, ordinary) = (st.idle_reserve > 0, st.idle > 0);
+            drop(st);
+            if reserve {
+                self.shared.watch.notify_one();
+            } else if ordinary {
+                self.shared.work.notify_one();
+            }
+            return;
         }
-        loop {
-            let mut st = self.state.lock();
-            let job = loop {
-                if let Some(job) = st.queue.pop_front() {
-                    break Some(job);
+        st.ordinary.push_back(Waiting { job, expires });
+        let wake = st.idle > 0;
+        let watch = expires.is_some() && st.ordinary.len() > st.idle && st.idle_reserve > 0;
+        drop(st);
+        if wake {
+            self.shared.work.notify_one();
+        }
+        if watch {
+            self.shared.watch.notify_one();
+        }
+    }
+}
+
+fn spawn(name: &'static str, stack_size: usize, shared: &Arc<Shared>, reserve: bool) -> bool {
+    let shared = shared.clone();
+    std::thread::Builder::new()
+        .name(name.to_string())
+        .stack_size(stack_size)
+        .spawn(move || crate::sync::run_fatal(|| run(&shared, reserve)))
+        .is_ok()
+}
+
+fn run(shared: &Shared, reserve: bool) {
+    loop {
+        let mut st = shared.state.lock();
+        let (job, expired) = loop {
+            if st.closed {
+                return;
+            }
+            if let Some(job) = st.reserved.pop_front() {
+                break (job, false);
+            }
+            if !reserve {
+                if let Some(w) = st.ordinary.pop_front() {
+                    let expired = w.expires.is_some_and(|at| at <= Instant::now());
+                    break (w.job, expired);
                 }
                 st.idle += 1;
-                let (g, timed_out) = self.cv.wait_timeout(st, MAX_IDLE);
-                st = g;
+                st = shared.work.wait(st);
                 st.idle -= 1;
-                if timed_out && st.queue.is_empty() && st.total > procs() {
-                    st.total -= 1;
-                    break None;
-                }
-            };
-            drop(st);
-            match job {
-                Some(job) => job(),
-                None => {
-                    std::mem::forget(guard);
-                    return;
-                }
+                continue;
             }
-        }
+            let now = Instant::now();
+            let due = st.ordinary.front().and_then(|w| w.expires);
+            if due.is_some_and(|at| at <= now)
+                && let Some(w) = st.ordinary.pop_front()
+            {
+                break (w.job, true);
+            }
+            st.idle_reserve += 1;
+            st = match due {
+                Some(at) => shared.watch.wait_timeout(st, at - now).0,
+                None => shared.watch.wait(st),
+            };
+            st.idle_reserve -= 1;
+        };
+        drop(st);
+        job(Turn { expired, reserve });
     }
 }

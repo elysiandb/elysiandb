@@ -16,6 +16,7 @@ mod http_hook;
 mod schema;
 mod storage;
 mod tcp_routing;
+mod workers;
 
 use elysiandb::sync::{Mutex, MutexGuard};
 

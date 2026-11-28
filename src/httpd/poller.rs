@@ -28,7 +28,7 @@ pub(crate) trait Parked: Send {
 pub(crate) trait Host<T>: Send + Sync {
     fn stopping(&self) -> bool;
     fn accept_finished(&self) -> bool;
-    fn expired(&self, conn: T);
+    fn expired(self: &Arc<Self>, conn: T);
     fn drained(&self, conn: T);
     fn ready(self: &Arc<Self>, conn: T);
 }

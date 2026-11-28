@@ -36,8 +36,37 @@ impl ConnInner {
         *self.read_deadline.lock() = d;
     }
 
+    pub(crate) fn read_deadline(&self) -> Option<Instant> {
+        *self.read_deadline.lock()
+    }
+
     pub(crate) fn set_write_deadline(&self, d: Option<Instant>) {
         *self.write_deadline.lock() = d;
+    }
+
+    pub(crate) fn receive_available(&self, dst: &mut Vec<u8>, max: usize) -> io::Result<usize> {
+        dst.reserve(max);
+        loop {
+            let n = unsafe {
+                libc::recv(
+                    self.fd(),
+                    dst.spare_capacity_mut().as_mut_ptr().cast::<libc::c_void>(),
+                    max,
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if n >= 0 {
+                let n = n as usize;
+                unsafe {
+                    dst.set_len(dst.len() + n);
+                }
+                return Ok(n);
+            }
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::Interrupted {
+                return Err(e);
+            }
+        }
     }
 
     pub(crate) fn close(&self) {
@@ -180,13 +209,56 @@ impl ConnHandle {
     }
 }
 
-pub(crate) struct SockReader {
-    pub(crate) inner: Arc<ConnInner>,
+pub(crate) enum ReadEnd {
+    Eof,
+    Failed(io::Error),
 }
 
-impl Read for SockReader {
+pub(crate) struct PrefixReader {
+    prefix: Vec<u8>,
+    pos: usize,
+    end: Option<ReadEnd>,
+    inner: Arc<ConnInner>,
+}
+
+impl PrefixReader {
+    pub(crate) fn new(
+        prefix: Vec<u8>,
+        end: Option<ReadEnd>,
+        inner: Arc<ConnInner>,
+    ) -> PrefixReader {
+        PrefixReader {
+            prefix,
+            pos: 0,
+            end,
+            inner,
+        }
+    }
+
+    pub(crate) fn take_rest(&mut self) -> (Vec<u8>, Option<ReadEnd>) {
+        let rest = self.prefix.split_off(self.pos.min(self.prefix.len()));
+        self.prefix.clear();
+        self.pos = 0;
+        (rest, self.end.take())
+    }
+}
+
+impl Read for PrefixReader {
     fn read(&mut self, p: &mut [u8]) -> io::Result<usize> {
-        self.inner.read_with_deadline(p)
+        if self.pos < self.prefix.len() {
+            let n = p.len().min(self.prefix.len() - self.pos);
+            p[..n].copy_from_slice(&self.prefix[self.pos..self.pos + n]);
+            self.pos += n;
+            return Ok(n);
+        }
+        match self.end.take() {
+            Some(ReadEnd::Eof) => {
+                self.end = Some(ReadEnd::Eof);
+                Ok(0)
+            }
+            Some(ReadEnd::Failed(e)) => Err(e),
+            None => self.inner.read_with_deadline(p),
+        }
     }
 }
 
