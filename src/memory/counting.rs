@@ -1,9 +1,38 @@
 use std::alloc::{GlobalAlloc, Layout};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
 use mimalloc::MiMalloc;
 
-static ALLOCATED: AtomicI64 = AtomicI64::new(0);
+const CELLS: usize = 128;
+const UNASSIGNED: usize = usize::MAX;
+
+#[repr(align(128))]
+struct Counter(AtomicI64);
+
+static COUNTERS: [Counter; CELLS] = [const { Counter(AtomicI64::new(0)) }; CELLS];
+static NEXT_CELL: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static CELL: Cell<usize> = const { Cell::new(UNASSIGNED) };
+}
+
+fn cell_index() -> usize {
+    CELL.try_with(|c| {
+        let i = c.get();
+        if i != UNASSIGNED {
+            return i;
+        }
+        let i = NEXT_CELL.fetch_add(1, Ordering::Relaxed) % CELLS;
+        c.set(i);
+        i
+    })
+    .unwrap_or(0)
+}
+
+fn count(n: i64) {
+    COUNTERS[cell_index()].0.fetch_add(n, Ordering::Relaxed);
+}
 
 pub struct CountingAllocator;
 
@@ -11,7 +40,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let p = unsafe { MiMalloc.alloc(layout) };
         if !p.is_null() {
-            ALLOCATED.fetch_add(layout.size() as i64, Ordering::Relaxed);
+            count(layout.size() as i64);
         }
         p
     }
@@ -19,20 +48,20 @@ unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         let p = unsafe { MiMalloc.alloc_zeroed(layout) };
         if !p.is_null() {
-            ALLOCATED.fetch_add(layout.size() as i64, Ordering::Relaxed);
+            count(layout.size() as i64);
         }
         p
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         unsafe { MiMalloc.dealloc(ptr, layout) };
-        ALLOCATED.fetch_sub(layout.size() as i64, Ordering::Relaxed);
+        count(-(layout.size() as i64));
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         let p = unsafe { MiMalloc.realloc(ptr, layout, new_size) };
         if !p.is_null() {
-            ALLOCATED.fetch_add(new_size as i64 - layout.size() as i64, Ordering::Relaxed);
+            count(new_size as i64 - layout.size() as i64);
         }
         p
     }
@@ -42,7 +71,9 @@ unsafe impl GlobalAlloc for CountingAllocator {
 static GLOBAL: CountingAllocator = CountingAllocator;
 
 pub fn allocated() -> i64 {
-    ALLOCATED.load(Ordering::Relaxed)
+    COUNTERS
+        .iter()
+        .fold(0i64, |sum, c| sum.wrapping_add(c.0.load(Ordering::Relaxed)))
 }
 
 #[cfg(target_os = "linux")]
