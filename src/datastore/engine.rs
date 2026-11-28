@@ -1009,10 +1009,7 @@ impl Engine {
         }
 
         for d in drafts {
-            let released = d.publish();
-            if !released.is_empty() {
-                self.release_values(released);
-            }
+            d.publish();
         }
     }
 

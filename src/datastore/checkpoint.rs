@@ -20,7 +20,7 @@ use crate::pagetree::{Ref, Token, Tree};
 use crate::sync::MutexGuard;
 
 use super::engine::{ENGINE_LOG, Engine, MANIFEST_FILE};
-use super::entity::{Entity, Index, Indexes, Root, Slot, encode_slot};
+use super::entity::{Entity, Index, Indexes, Root, Slot, add_live, encode_slot};
 use super::indexkey::{IndexSpec, RefPath, parse_index_name, seq_key};
 use super::indexmeta::ORIGIN_QUERY;
 use super::kv::KvEntry;
@@ -888,10 +888,14 @@ impl Engine {
 
         let ents = self.all_entities();
         let mut snaps: Vec<EntitySnapshot> = Vec::with_capacity(ents.len());
+        let mut doc_live = self.live.snapshot();
         for ent in ents {
             let g = ent.apply.lock();
             let r = ent.root.load_full();
             let lag = ent.backlog.lag_names();
+            for (&seg, &n) in &g.live {
+                add_live(&mut doc_live, seg, n);
+            }
             drop(g);
             snaps.push(EntitySnapshot {
                 name: ent.name.clone(),
@@ -915,7 +919,7 @@ impl Engine {
         }
         kv.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let doc_live = self.live.snapshot();
+        doc_live.retain(|_, n| *n > 0);
 
         if let Err(err) = self.journal().flush() {
             return Err(errors::wrap(

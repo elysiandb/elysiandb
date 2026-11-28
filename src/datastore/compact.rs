@@ -348,10 +348,7 @@ impl Engine {
                 for rec in &batch {
                     d.put(rec, None, false);
                 }
-                let released = d.publish();
-                if !released.is_empty() {
-                    self.release_values(released);
-                }
+                d.publish();
             }
             drop(guard);
 

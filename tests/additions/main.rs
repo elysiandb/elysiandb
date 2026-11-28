@@ -5,6 +5,7 @@ mod adminui;
 mod boot;
 mod build;
 mod cache;
+mod checkpoint;
 mod commit;
 mod hook;
 mod http_hook;

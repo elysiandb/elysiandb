@@ -1,4 +1,6 @@
+use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -7,7 +9,7 @@ use crate::pagetree::Tree;
 use crate::sync::{Mutex, spawn};
 
 use super::engine::{ENGINE_LOG, Engine, panic_text};
-use super::entity::{Slot, decode_slot_value};
+use super::entity::{Entity, EntityState, Slot, add_live, decode_slot_value};
 use super::indexkey::key_seq;
 
 pub const RETURN_MEMORY_ABOVE: i64 = 64 << 20;
@@ -34,36 +36,27 @@ pub(crate) fn value_cache_limit(bytes: i64) -> i64 {
 }
 
 impl Engine {
-    pub(crate) fn release_values(&self, trees: Vec<Tree>) {
-        let e = self.arc();
-        let run = move || {
-            let mut freed = 0i64;
-            let outcome = catch_unwind(AssertUnwindSafe(|| {
-                for t in &trees {
-                    t.ascend_at(0, |k, v| {
-                        let s = decode_slot_value(key_seq(k), v);
-                        freed += e.cache.drop_lsn(s.lsn);
-                        e.live.add(s.loc.segment, -i64::from(s.loc.length));
-                        true
-                    });
-                }
-            }));
-            if let Err(payload) = outcome {
-                let text = panic_text(payload.as_ref());
-                ENGINE_LOG.warn(
-                    "cannot release the values of a reset entity",
-                    crate::kv!["err" => text],
-                );
-            }
-            return_memory(freed);
-        };
-
+    pub(crate) fn release_values(&self, ent: &Arc<Entity>, st: &mut EntityState, trees: Vec<Tree>) {
         if self.opts.background {
-            drop(spawn("release-values", run));
+            let e = self.arc();
+            let ent = ent.clone();
+            drop(spawn("release-values", move || {
+                let (freed, live) = released_bytes(&e, &trees);
+                let mut g = ent.apply.lock();
+                for (seg, n) in live {
+                    add_live(&mut g.live, seg, -n);
+                }
+                drop(g);
+                return_memory(freed);
+            }));
             return;
         }
 
-        run();
+        let (freed, live) = released_bytes(self, &trees);
+        for (seg, n) in live {
+            add_live(&mut st.live, seg, -n);
+        }
+        return_memory(freed);
     }
 
     pub(crate) fn warm_values(&self) {
@@ -95,6 +88,30 @@ impl Engine {
             flush(&mut batch);
         }
     }
+}
+
+fn released_bytes(e: &Engine, trees: &[Tree]) -> (i64, BTreeMap<u32, i64>) {
+    let mut freed = 0i64;
+    let mut live: BTreeMap<u32, i64> = BTreeMap::new();
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        for t in trees {
+            t.ascend_at(0, |k, v| {
+                let s = decode_slot_value(key_seq(k), v);
+                freed += e.cache.drop_lsn(s.lsn);
+                add_live(&mut live, s.loc.segment, i64::from(s.loc.length));
+                true
+            });
+        }
+    }));
+    if let Err(payload) = outcome {
+        let text = panic_text(payload.as_ref());
+        ENGINE_LOG.warn(
+            "cannot release the values of a reset entity",
+            crate::kv!["err" => text],
+        );
+    }
+
+    (freed, live)
 }
 
 pub(crate) fn return_memory(freed: i64) {
