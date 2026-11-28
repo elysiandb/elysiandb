@@ -180,29 +180,24 @@ pub(crate) struct Entity {
     pub(crate) advised: AtomicI64,
     pub(crate) backlog: IndexBacklog,
     pub(crate) priority: AtomicU32,
+    pub(crate) gate: Mutex<()>,
 }
-
-const PRIORITY_SPINS: u32 = 64;
 
 impl Entity {
     pub(crate) fn lock_for_commit(&self) -> MutexGuard<'_, EntityState> {
-        let mut spins = 0u32;
-        while self.priority.load(Ordering::Acquire) > 0 {
-            if spins < PRIORITY_SPINS {
-                std::hint::spin_loop();
-                spins += 1;
-            } else {
-                std::thread::yield_now();
-            }
+        if self.priority.load(Ordering::Acquire) > 0 {
+            drop(self.gate.lock());
         }
 
         self.apply.lock()
     }
 
     pub(crate) fn lock_first(&self) -> MutexGuard<'_, EntityState> {
+        let gate = self.gate.lock();
         self.priority.fetch_add(1, Ordering::AcqRel);
         let g = self.apply.lock();
         self.priority.fetch_sub(1, Ordering::AcqRel);
+        drop(gate);
         g
     }
 }
@@ -223,6 +218,7 @@ impl Engine {
             advised: AtomicI64::new(0),
             backlog: IndexBacklog::default(),
             priority: AtomicU32::new(0),
+            gate: Mutex::new(()),
         })
     }
 
