@@ -3,6 +3,7 @@ mod tempdir;
 
 mod adminui;
 mod boot;
+mod build;
 mod cache;
 mod commit;
 mod hook;
