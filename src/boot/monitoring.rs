@@ -90,8 +90,16 @@ pub fn warn_if_authentication_is_off_on_public_address() {
     }
 
     if metrics::authentication_off_on_public_address(cfg.security.authentication.enabled, &hosts) {
-        let http = listener(&cfg.server.http);
-        let tcp = listener(&cfg.server.tcp);
+        let http = listener(
+            cfg.server.http.enabled,
+            &cfg.server.http.host,
+            cfg.server.http.port,
+        );
+        let tcp = listener(
+            cfg.server.tcp.enabled,
+            &cfg.server.tcp.host,
+            cfg.server.tcp.port,
+        );
         BOOT_LOG.warn(
             "authentication is disabled on a non-loopback address",
             kv![

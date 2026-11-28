@@ -8,8 +8,8 @@ use crate::api::{self, WriteFailure};
 use crate::datastore::{self, ERR_WRITE_FAILED};
 use crate::gocompat::json::append_string;
 use crate::httpd::{
-    Handler, RequestCtx, RequestHeader, STATUS_INSUFFICIENT_STORAGE, STATUS_INTERNAL_SERVER_ERROR,
-    STATUS_SERVICE_UNAVAILABLE, Server, ServerConfig, bind_tcp4,
+    DEFAULT_MAX_REQUEST_BODY_SIZE, Handler, RequestCtx, RequestHeader, STATUS_INSUFFICIENT_STORAGE,
+    STATUS_INTERNAL_SERVER_ERROR, STATUS_SERVICE_UNAVAILABLE, Server, ServerConfig, bind_tcp4,
 };
 use crate::httprouter::Router;
 use crate::kv;
@@ -30,7 +30,6 @@ pub(crate) const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(3);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const CONCURRENCY: usize = 100_000;
 const BUFFER_SIZE: usize = 64 << 10;
-const QUEUE_TIMEOUT_MS: i64 = 0;
 const DEFAULT_QUEUE_TIMEOUT: Duration = Duration::from_millis(10_000);
 
 pub(crate) static STOPPING: AtomicBool = AtomicBool::new(false);
@@ -145,6 +144,17 @@ fn send_refused_write(ctx: &mut RequestCtx, err: datastore::Error) {
     observe::set_rejected(ctx, &message);
 }
 
+pub(crate) fn scaled_or(value: i64, unit: usize, fallback: usize) -> usize {
+    if value <= 0 {
+        return fallback;
+    }
+
+    usize::try_from(value)
+        .ok()
+        .and_then(|v| v.checked_mul(unit))
+        .unwrap_or(fallback)
+}
+
 fn queue_timeout(ms: i64) -> Duration {
     match ms {
         0 => DEFAULT_QUEUE_TIMEOUT,
@@ -170,11 +180,16 @@ pub fn new_http_server() -> Server {
     )));
     sc.header_received = Some(http_api::streaming_routes);
     sc.reserved = Some(reserved_route);
-    sc.queue_timeout = queue_timeout(QUEUE_TIMEOUT_MS);
+    sc.queue_timeout = queue_timeout(cfg.server.http.queue_timeout_ms);
     sc.name = "ElysianDB".to_string();
     sc.concurrency = CONCURRENCY;
-    sc.read_buffer_size = BUFFER_SIZE;
+    sc.read_buffer_size = scaled_or(cfg.server.http.max_header_kb, 1 << 10, BUFFER_SIZE);
     sc.write_buffer_size = BUFFER_SIZE;
+    sc.max_request_body_size = scaled_or(
+        cfg.server.http.max_request_body_mb,
+        1 << 20,
+        DEFAULT_MAX_REQUEST_BODY_SIZE,
+    );
     sc.read_timeout = seconds_or(cfg.server.http.read_timeout_seconds, DEFAULT_HTTP_TIMEOUT);
     sc.write_timeout = seconds_or(cfg.server.http.write_timeout_seconds, DEFAULT_HTTP_TIMEOUT);
     sc.idle_timeout = IDLE_TIMEOUT;
@@ -234,6 +249,10 @@ pub(crate) fn seconds_or(seconds: i64, fallback: Duration) -> Duration {
     }
 
     fallback
+}
+
+pub fn stopping() -> bool {
+    STOPPING.load(Ordering::SeqCst)
 }
 
 pub fn stop_http(timeout: Duration) {

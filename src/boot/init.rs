@@ -4,7 +4,7 @@ use std::time::Instant;
 use crate::api;
 use crate::backup;
 use crate::cache;
-use crate::configuration::{Config, ServerConfig};
+use crate::configuration::Config;
 use crate::globals;
 use crate::gocompat::time::Duration;
 use crate::kv;
@@ -35,8 +35,16 @@ pub fn log_configuration(path: &[u8]) {
 
     let engine = globals::engine();
     let auth_mode = metrics::auth_mode();
-    let http = listener(&cfg.server.http);
-    let tcp = listener(&cfg.server.tcp);
+    let http = listener(
+        cfg.server.http.enabled,
+        &cfg.server.http.host,
+        cfg.server.http.port,
+    );
+    let tcp = listener(
+        cfg.server.tcp.enabled,
+        &cfg.server.tcp.host,
+        cfg.server.tcp.port,
+    );
     BOOT_LOG.info(
         "configuration loaded",
         kv![
@@ -67,12 +75,12 @@ pub fn log_configuration(path: &[u8]) {
     }
 }
 
-pub(crate) fn listener(server: &ServerConfig) -> String {
-    if !server.enabled {
+pub(crate) fn listener(enabled: bool, host: &str, port: i64) -> String {
+    if !enabled {
         return "disabled".to_string();
     }
 
-    format!("{}:{}", server.host, server.port)
+    format!("{host}:{port}")
 }
 
 fn warn_about_interrupted_restore() {

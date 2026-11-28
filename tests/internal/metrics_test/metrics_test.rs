@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration as StdDuration;
 
-use elysiandb::configuration::{AuthenticationConfig, Config, ServerConfig};
+use elysiandb::configuration::{AuthenticationConfig, Config, ServerConfig, TcpServerConfig};
 use elysiandb::globals;
 use elysiandb::gocompat::errors;
 use elysiandb::gocompat::json::{self, Value};
@@ -43,11 +43,11 @@ fn setup(sources: Sources, edit: impl FnOnce(&mut Config)) -> Setup {
         port: 8089,
         ..ServerConfig::default()
     };
-    cfg.server.tcp = ServerConfig {
+    cfg.server.tcp = TcpServerConfig {
         enabled: true,
         host: "127.0.0.1".to_string(),
         port: 8088,
-        ..ServerConfig::default()
+        ..TcpServerConfig::default()
     };
     cfg.security.authentication = AuthenticationConfig {
         enabled: true,

@@ -10,6 +10,8 @@ key	api.hooks
 key	api.hooks.enabled
 key	api.hooks.requestBudgetMs
 key	api.hooks.timeoutMs
+key	api.import
+key	api.import.maxBodyMB
 key	api.index
 key	api.index.workers
 key	api.query
@@ -47,7 +49,10 @@ key	server.http.cors
 key	server.http.cors.allowedOrigins
 key	server.http.enabled
 key	server.http.host
+key	server.http.maxHeaderKB
+key	server.http.maxRequestBodyMB
 key	server.http.port
+key	server.http.queueTimeoutMs
 key	server.http.readTimeoutSeconds
 key	server.http.trustedProxies
 key	server.http.writeTimeoutSeconds
@@ -56,6 +61,7 @@ key	server.tcp.cors
 key	server.tcp.cors.allowedOrigins
 key	server.tcp.enabled
 key	server.tcp.host
+key	server.tcp.maxLineKB
 key	server.tcp.port
 key	server.tcp.readTimeoutSeconds
 key	server.tcp.trustedProxies
@@ -111,6 +117,7 @@ route	GET /monitoring/logs/download
 route	GET /monitoring/logs/level
 route	GET /monitoring/overview
 route	GET /monitoring/series
+route	GET /ready
 route	GET /stats
 route	POST /api/hook/{entity}
 route	POST /api/import

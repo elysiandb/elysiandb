@@ -24,6 +24,7 @@ pub fn register_routes(r: &mut Router) {
     };
 
     r.handle("GET", "/health", version(h(controller::health_controller)));
+    r.handle("GET", "/ready", version(h(controller::ready_controller)));
 
     r.handle("GET", "/kv/mget", version(security::authenticate_admin(h(controller::multi_get_controller))));
     r.handle("GET", "/kv/{key}", version(security::authenticate_admin(h(controller::get_key_controller))));

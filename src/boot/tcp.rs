@@ -705,7 +705,7 @@ impl Connection {
 enum ReadError {
     Eof,
     Timeout,
-    BufferFull,
+    BufferFull(usize),
     Io(io::Error),
 }
 
@@ -713,6 +713,11 @@ struct LineReader {
     buf: Vec<u8>,
     start: usize,
     end: usize,
+    limit: usize,
+}
+
+fn line_limit() -> usize {
+    super::server::scaled_or(config().server.tcp.max_line_kb, 1 << 10, BUFFER_SIZE)
 }
 
 impl LineReader {
@@ -721,6 +726,7 @@ impl LineReader {
             buf: Vec::new(),
             start: 0,
             end: 0,
+            limit: line_limit(),
         }
     }
 
@@ -739,9 +745,9 @@ impl LineReader {
                 return Ok(Some(line));
             }
 
-            if self.end - self.start == BUFFER_SIZE {
+            if self.end - self.start == self.limit {
                 self.start = self.end;
-                return Err(ReadError::BufferFull);
+                return Err(ReadError::BufferFull(self.limit));
             }
 
             if self.start > 0 {
@@ -757,7 +763,7 @@ impl LineReader {
             }
 
             if self.buf.is_empty() {
-                self.buf = vec![0u8; BUFFER_SIZE];
+                self.buf = vec![0u8; self.limit];
             }
 
             match stream.read(&mut self.buf[self.end..]) {
@@ -935,7 +941,12 @@ fn read_error(addr: &str, err: ReadError) {
     match err {
         ReadError::Eof => connection_ended("read", addr, CLOSED_BY_CLIENT),
         ReadError::Timeout => connection_ended("read", addr, READ_TIMED_OUT),
-        ReadError::BufferFull => connection_failed("read", addr, LINE_TOO_LONG),
+        ReadError::BufferFull(limit) if limit == BUFFER_SIZE => {
+            connection_failed("read", addr, LINE_TOO_LONG)
+        }
+        ReadError::BufferFull(limit) => {
+            connection_failed("read", addr, &format!("line longer than {limit} bytes"))
+        }
         ReadError::Io(e) => io_error("read", addr, &e),
     }
 }

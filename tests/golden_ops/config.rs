@@ -145,5 +145,5 @@ fn configuration_files_declare_the_frozen_keys() {
         .collect();
 
     assert_eq!(keys, frozen);
-    assert_eq!(keys.len(), 79);
+    assert_eq!(keys.len(), 85);
 }

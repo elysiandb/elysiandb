@@ -23,7 +23,7 @@ pub struct AdminUiConfig {
 }
 pub struct ServersConfig {
     http: ServerConfig = "http",
-    tcp: ServerConfig = "tcp",
+    tcp: TcpServerConfig = "tcp",
 }
 pub struct LogConfig {
     level: String = "level",
@@ -48,6 +48,19 @@ pub struct ServerConfig {
     trusted_proxies: StringList = "trustedProxies",
     read_timeout_seconds: i64 = "readTimeoutSeconds",
     write_timeout_seconds: i64 = "writeTimeoutSeconds",
+    max_request_body_mb: i64 = "maxRequestBodyMB",
+    max_header_kb: i64 = "maxHeaderKB",
+    queue_timeout_ms: i64 = "queueTimeoutMs",
+}
+pub struct TcpServerConfig {
+    enabled: bool = "enabled",
+    host: String = "host",
+    port: i64 = "port",
+    cors: CorsConfig = "cors",
+    trusted_proxies: StringList = "trustedProxies",
+    read_timeout_seconds: i64 = "readTimeoutSeconds",
+    write_timeout_seconds: i64 = "writeTimeoutSeconds",
+    max_line_kb: i64 = "maxLineKB",
 }
 pub struct CorsConfig {
     allowed_origins: StringList = "allowedOrigins",
@@ -88,6 +101,10 @@ pub struct ApiConfig {
     hooks: HooksConfig = "hooks",
     query: ApiQueryConfig = "query",
     response: ApiResponseConfig = "response",
+    import: ApiImportConfig = "import",
+}
+pub struct ApiImportConfig {
+    max_body_mb: i64 = "maxBodyMB",
 }
 pub struct ApiQueryConfig {
     workers: i64 = "workers",
@@ -179,6 +196,15 @@ go_field_names! {
         prometheus => "Prometheus",
     }
     ServerConfig {
+        enabled => "Enabled",
+        host => "Host",
+        port => "Port",
+        cors => "CORS",
+        trusted_proxies => "TrustedProxies",
+        read_timeout_seconds => "ReadTimeoutSeconds",
+        write_timeout_seconds => "WriteTimeoutSeconds",
+    }
+    TcpServerConfig {
         enabled => "Enabled",
         host => "Host",
         port => "Port",

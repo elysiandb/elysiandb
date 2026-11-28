@@ -3,7 +3,7 @@ use std::thread;
 use std::time::Duration;
 
 use elysiandb::configuration::{
-    Config, LogConfig, ServerConfig, ServersConfig, StatsConfig, StoreConfig,
+    Config, LogConfig, ServerConfig, ServersConfig, StatsConfig, StoreConfig, TcpServerConfig,
 };
 use elysiandb::globals;
 
@@ -48,11 +48,11 @@ fn set_then_get_config_same_pointer_and_values() {
                 port: 9090,
                 ..ServerConfig::default()
             },
-            tcp: ServerConfig {
+            tcp: TcpServerConfig {
                 enabled: false,
                 host: "0.0.0.0".to_string(),
                 port: 8088,
-                ..ServerConfig::default()
+                ..TcpServerConfig::default()
             },
         },
         log: LogConfig {
