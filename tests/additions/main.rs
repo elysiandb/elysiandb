@@ -4,6 +4,7 @@ mod tempdir;
 mod adminui;
 mod boot;
 mod cache;
+mod commit;
 mod hook;
 mod http_hook;
 mod schema;
