@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -169,8 +170,17 @@ pub fn open_transactions() -> (usize, Duration) {
     (txs.len(), oldest)
 }
 
+static LAST_TX_NANOS: AtomicI64 = AtomicI64::new(i64::MIN);
+
 fn generate_tx_id() -> String {
-    Time::now().format("20060102150405.000000000")
+    let mut nanos = Time::now().unix_nano();
+    let last = LAST_TX_NANOS.load(Ordering::SeqCst);
+    if nanos <= last {
+        nanos = last.wrapping_add(1);
+    }
+    LAST_TX_NANOS.store(nanos, Ordering::SeqCst);
+
+    Time::from_unix(0, nanos).format("20060102150405.000000000")
 }
 
 pub fn get_transaction(tx_id: &str) -> Result<Transaction, BoxError> {

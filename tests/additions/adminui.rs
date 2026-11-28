@@ -93,3 +93,11 @@ fn admin_ui_handler_serves_the_embedded_assets() {
         }
     }
 }
+
+#[test]
+fn test_admin_paths_outside_the_ui_folder_are_answered_without_error() {
+    for path in ["/", "/adm", "/admin/..", "/admin/../..", "/admin/../health"] {
+        let (status, _, _) = admin_get(path);
+        assert!(status == STATUS_OK || status == 404, "{path}: {status}");
+    }
+}

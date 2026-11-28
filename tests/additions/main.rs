@@ -9,6 +9,7 @@ mod boot;
 mod build;
 mod cache;
 mod checkpoint;
+mod checks;
 mod commit;
 mod hook;
 mod http_hook;

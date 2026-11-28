@@ -18,6 +18,7 @@ pub use memory::{
 };
 pub use monitoring::{
     boot_monitoring, monitoring_sources, warn_if_authentication_is_off_on_public_address,
+    warn_if_authentication_uses_an_example_token,
 };
 pub use server::{
     changes_data, http_connections, listen_tcp4, new_http_handler, new_http_server, new_router,

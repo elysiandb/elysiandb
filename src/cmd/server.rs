@@ -76,6 +76,7 @@ pub fn start_server() {
     }
 
     boot::warn_if_authentication_is_off_on_public_address();
+    boot::warn_if_authentication_uses_an_example_token();
     security::warn_if_default_admin_password();
 
     globals::set_starting(true);
