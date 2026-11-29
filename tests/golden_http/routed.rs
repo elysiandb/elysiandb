@@ -327,7 +327,8 @@ fn compare(case: &Case, norm: &mut Normalizer, raw: &[u8], closed: bool, logs: &
     }
     let text = String::from_utf8_lossy(&want).into_owned();
     if text.contains(D17_PPROF) {
-        want = text.replace(D17_PPROF, "").into_bytes();
+        let body = text.replace(D17_PPROF, "");
+        want = common::with_limit_keys(&body).into_bytes();
     }
     for (id, before, after) in DECIDED_STATUS {
         if case.id == id {

@@ -203,6 +203,9 @@ go_field_names! {
         trusted_proxies => "TrustedProxies",
         read_timeout_seconds => "ReadTimeoutSeconds",
         write_timeout_seconds => "WriteTimeoutSeconds",
+        max_request_body_mb => "MaxRequestBodyMB",
+        max_header_kb => "MaxHeaderKB",
+        queue_timeout_ms => "QueueTimeoutMs",
     }
     TcpServerConfig {
         enabled => "Enabled",
@@ -212,6 +215,7 @@ go_field_names! {
         trusted_proxies => "TrustedProxies",
         read_timeout_seconds => "ReadTimeoutSeconds",
         write_timeout_seconds => "WriteTimeoutSeconds",
+        max_line_kb => "MaxLineKB",
     }
     CorsConfig {
         allowed_origins => "AllowedOrigins",
@@ -252,6 +256,10 @@ go_field_names! {
         hooks => "Hooks",
         query => "Query",
         response => "Response",
+        import => "Import",
+    }
+    ApiImportConfig {
+        max_body_mb => "MaxBodyMB",
     }
     ApiQueryConfig {
         workers => "Workers",
