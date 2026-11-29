@@ -12,6 +12,7 @@ pub(crate) struct ConnInner {
     read_deadline: Mutex<Option<Instant>>,
     write_deadline: Mutex<Option<Instant>>,
     closed: AtomicBool,
+    nonblocking: AtomicBool,
     remote: SocketAddr,
     local: SocketAddr,
 }
@@ -23,6 +24,7 @@ impl ConnInner {
             read_deadline: Mutex::new(None),
             write_deadline: Mutex::new(None),
             closed: AtomicBool::new(false),
+            nonblocking: AtomicBool::new(false),
             remote,
             local,
         }
@@ -104,7 +106,29 @@ impl ConnInner {
         }
     }
 
+    pub(crate) fn blocking(&self) -> io::Result<()> {
+        if self.nonblocking.load(Ordering::SeqCst) {
+            self.stream.set_nonblocking(false)?;
+            self.nonblocking.store(false, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn send_available(&self, p: &[u8]) -> io::Result<usize> {
+        if !self.nonblocking.load(Ordering::SeqCst) {
+            self.stream.set_nonblocking(true)?;
+            self.nonblocking.store(true, Ordering::SeqCst);
+        }
+        loop {
+            match (&self.stream).write(p) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                r => return r,
+            }
+        }
+    }
+
     pub(crate) fn read_with_deadline(&self, p: &mut [u8]) -> io::Result<usize> {
+        self.blocking()?;
         let deadline = *self.read_deadline.lock();
         let left = ConnInner::remaining(deadline)?;
         self.stream.set_read_timeout(left)?;
@@ -125,6 +149,7 @@ impl ConnInner {
     }
 
     pub(crate) fn write_with_deadline(&self, p: &[u8]) -> io::Result<usize> {
+        self.blocking()?;
         let deadline = *self.write_deadline.lock();
         let left = ConnInner::remaining(deadline)?;
         self.stream.set_write_timeout(left)?;
@@ -313,6 +338,74 @@ impl Write for ConnWriter {
             return Ok(());
         }
         let res = self.send(&self.buf);
+        self.buf.clear();
+        res
+    }
+}
+
+pub(crate) struct TryWriter<'a> {
+    inner: &'a ConnInner,
+    buf: Vec<u8>,
+    cap: usize,
+    pending: Vec<u8>,
+}
+
+impl<'a> TryWriter<'a> {
+    pub(crate) fn new(inner: &'a ConnInner, cap: usize) -> TryWriter<'a> {
+        TryWriter {
+            inner,
+            buf: Vec::new(),
+            cap: cap.max(512),
+            pending: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, p: &[u8]) -> io::Result<()> {
+        if !self.pending.is_empty() {
+            self.pending.extend_from_slice(p);
+            return Ok(());
+        }
+        let mut rest = p;
+        while !rest.is_empty() {
+            match self.inner.send_available(rest) {
+                Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+                Ok(n) => rest = rest.get(n..).unwrap_or_default(),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    self.pending.extend_from_slice(rest);
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn into_pending(mut self) -> io::Result<Vec<u8>> {
+        self.flush()?;
+        Ok(std::mem::take(&mut self.pending))
+    }
+}
+
+impl Write for TryWriter<'_> {
+    fn write(&mut self, p: &[u8]) -> io::Result<usize> {
+        if self.buf.len() + p.len() > self.cap {
+            self.flush()?;
+        }
+        if p.len() >= self.cap {
+            self.push(p)?;
+        } else {
+            self.buf.extend_from_slice(p);
+        }
+        Ok(p.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let buf = std::mem::take(&mut self.buf);
+        let res = self.push(&buf);
+        self.buf = buf;
         self.buf.clear();
         res
     }

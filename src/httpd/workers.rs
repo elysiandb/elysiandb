@@ -4,10 +4,11 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::globals::procs;
-use crate::log::{self, Logger};
+use crate::log::{self, Logger, Throttle};
 use crate::sync::{Condvar, Mutex, panic_message};
 
 const POOL_LOG: Logger = log::for_component("workers");
+static PANIC_THROTTLE: Throttle = Throttle::new(Duration::from_secs(60));
 
 pub(crate) struct Turn {
     pub(crate) expired: bool,
@@ -200,10 +201,16 @@ fn run(shared: &Shared, slot: Option<usize>) {
             reserve: slot.is_none(),
         };
         if let Err(payload) = catch_unwind(AssertUnwindSafe(|| job(turn))) {
-            POOL_LOG.error(
-                "a task stopped on a panic, the worker goes on",
-                crate::kv!["panic" => panic_message(payload.as_ref())],
-            );
+            let (suppressed, ok) = PANIC_THROTTLE.allow("panic");
+            if ok {
+                POOL_LOG.error(
+                    "a task stopped on a panic, the worker goes on",
+                    &log::with_suppressed(
+                        crate::kv!["panic" => panic_message(payload.as_ref())],
+                        suppressed,
+                    ),
+                );
+            }
         }
     }
 }

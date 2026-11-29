@@ -11,6 +11,7 @@ mod cache;
 mod cached;
 mod checkpoint;
 mod checks;
+mod clients;
 mod commit;
 mod hook;
 mod http_hook;

@@ -20,7 +20,7 @@ use crate::gocompat::utf8;
 pub use actor::actor;
 pub use authentication::{
     authenticate, authenticate_admin, authenticate_credentials, authentication_is_enabled,
-    basic_authentication_is_enabled, credentials_are_required, register,
+    basic_authentication_is_enabled, credentials_are_required, mark_authenticated, register,
     token_authentication_is_enabled, user_authentication_is_enabled,
 };
 pub use basic_user::{

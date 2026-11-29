@@ -64,7 +64,15 @@ pub fn authenticate_credentials(credentials: &[u8], source: LoginSource) -> bool
     !user_authentication_is_enabled() || user.is_some_and(|u| u.role.is_admin())
 }
 
+pub fn mark_authenticated(next: Handler) -> Handler {
+    Arc::new(move |ctx: &mut RequestCtx| {
+        ctx.set_authenticated();
+        next(ctx);
+    })
+}
+
 pub fn authenticate(next: Handler) -> Handler {
+    let next = mark_authenticated(next);
     Arc::new(move |ctx: &mut RequestCtx| {
         if !authentication_is_enabled() {
             next(ctx);

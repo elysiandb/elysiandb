@@ -4,6 +4,7 @@ use crate::httpd::{Handler, RequestCtx, STATUS_FORBIDDEN, STATUS_UNAUTHORIZED};
 use crate::security::{self, ROLE_KEY, SESSION_COOKIE_NAME, USERNAME_KEY};
 
 pub fn admin_auth(next: Handler) -> Handler {
+    let next = security::mark_authenticated(next);
     Arc::new(move |ctx: &mut RequestCtx| {
         if !security::authentication_is_enabled() {
             next(ctx);
