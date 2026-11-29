@@ -71,6 +71,7 @@ impl Token {
     }
 
     pub(super) fn keep(&self, r: &Arc<Ref>, p: Arc<Page>) {
+        assert_eq!(r.id(), 0, "pagetree: a written page is kept by a batch");
         self.0
             .private
             .lock()
@@ -201,6 +202,11 @@ impl Ref {
     }
 
     pub(super) fn set(&self, p: Arc<Page>) {
+        assert_eq!(
+            self.id(),
+            0,
+            "pagetree: a written page is replaced by a batch"
+        );
         let prev = self.mem.write().replace(p);
         drop(prev);
     }

@@ -240,14 +240,23 @@ impl Tree {
 
     fn own(&self, r: &Arc<Ref>, p: PageRef) -> Owned {
         let tok = self.active_token().cloned();
-        if self.owns(&p) {
-            drop(p);
-            let page = match &tok {
+        let owner = self.owner();
+        if self.owns(&p) && r.id() == 0 {
+            let taken = match &tok {
                 Some(t) => t.take(r).or_else(|| r.take()),
                 None => r.take(),
             };
-            let owner = self.owner();
-            let page = page.map(|p| {
+            let read = p.into_arc();
+            if r.id() != 0 {
+                let base = taken.unwrap_or(read);
+                return Owned {
+                    page: Some(Arc::new(base.clone_owned(owner))),
+                    r: None,
+                    tok,
+                };
+            }
+            drop(read);
+            let page = taken.map(|p| {
                 if Arc::strong_count(&p) == 1 {
                     p
                 } else {
@@ -261,7 +270,7 @@ impl Tree {
             };
         }
 
-        let c = p.clone_owned(self.owner());
+        let c = p.clone_owned(owner);
         drop(p);
 
         Owned {
