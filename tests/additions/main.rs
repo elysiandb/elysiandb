@@ -18,6 +18,7 @@ mod limits;
 mod pages;
 mod ready;
 mod schema;
+mod segments;
 mod storage;
 mod streams;
 mod tcp_routing;

@@ -259,6 +259,7 @@ pub(crate) struct Draft<'a> {
     pub(crate) floors: Vec<Arc<FieldStamps>>,
     pub(crate) deferred: bool,
     pub(crate) ops: BTreeMap<Vec<u8>, Vec<IndexOp>>,
+    pub(crate) live: BTreeMap<u32, i64>,
 }
 
 impl<'a> Draft<'a> {
@@ -284,6 +285,7 @@ impl<'a> Draft<'a> {
             floors: Vec::new(),
             deferred,
             ops: BTreeMap::new(),
+            live: BTreeMap::new(),
         }
     }
 
@@ -332,7 +334,14 @@ impl<'a> Draft<'a> {
             .lagging
             .store(self.r.lagging, Ordering::SeqCst);
 
+        let live = std::mem::take(&mut self.live);
+        for (&seg, &n) in live.iter().filter(|(_, n)| **n > 0) {
+            add_live(&mut self.st.live, seg, n);
+        }
         let replaced = self.ent.root.swap(Arc::new(self.r.clone()));
+        for (&seg, &n) in live.iter().filter(|(_, n)| **n < 0) {
+            add_live(&mut self.st.live, seg, n);
+        }
         self.apply_stamps();
 
         let released = std::mem::take(&mut self.released);
@@ -386,17 +395,13 @@ impl<'a> Draft<'a> {
             None => Arc::from(rec.value.as_slice()),
         };
         self.e.cache.put(rec.lsn, bytes);
-        add_live(
-            &mut self.st.live,
-            rec.loc.segment,
-            i64::from(rec.loc.length),
-        );
+        add_live(&mut self.live, rec.loc.segment, i64::from(rec.loc.length));
 
         match &old {
             Some(o) => {
                 s.seq = o.seq;
                 self.e.cache.drop_lsn(o.lsn);
-                add_live(&mut self.st.live, o.loc.segment, -i64::from(o.loc.length));
+                add_live(&mut self.live, o.loc.segment, -i64::from(o.loc.length));
             }
             None => {
                 s.seq = self.r.next_seq;
@@ -468,11 +473,7 @@ impl<'a> Draft<'a> {
         self.ent.changes.add(self.r.version, rec.lsn, old.seq);
         self.r.version = rec.lsn;
         self.e.cache.drop_lsn(old.lsn);
-        add_live(
-            &mut self.st.live,
-            old.loc.segment,
-            -i64::from(old.loc.length),
-        );
+        add_live(&mut self.live, old.loc.segment, -i64::from(old.loc.length));
 
         let known = old_doc.is_some();
         self.stamp_change(old_doc.as_deref(), None, known);
