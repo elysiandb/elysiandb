@@ -77,7 +77,7 @@ All of this ships as a single binary or Docker image.
 await fetch("http://localhost:8089/api/articles", {
   method: "POST",
   headers: { "Content-Type": "application/json" },
-  body: JSON.stringify({ title: "Hello", tags: ["go", "kv"], published: true })
+  body: JSON.stringify({ title: "Hello", tags: ["rust", "kv"], published: true })
 });
 
 const res = await fetch("http://localhost:8089/api/articles?limit=20&offset=0&sort[title]=asc");
