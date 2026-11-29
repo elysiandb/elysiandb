@@ -83,12 +83,11 @@ pub(crate) fn listener(enabled: bool, host: &str, port: i64) -> String {
     format!("{host}:{port}")
 }
 
-fn warn_about_interrupted_restore() {
-    backup::remove_abandoned_uploads();
+pub fn refuse_after_interrupted_restore() {
     if backup::restore_was_interrupted() {
-        BOOT_LOG.error(
-            "a restore was interrupted before its end: the data is incomplete, run the restore again",
-            kv![],
+        log::fatal(
+            "a restore was interrupted, run `elysiandb restore` again before starting",
+            kv!["component" => "boot"],
         );
     }
 }
@@ -96,7 +95,7 @@ fn warn_about_interrupted_restore() {
 pub fn init_db() {
     api::index::register();
     let cfg = config();
-    warn_about_interrupted_restore();
+    backup::remove_abandoned_uploads();
 
     if cfg.api.cache.enabled {
         cache::init_cache(Duration(

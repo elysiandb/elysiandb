@@ -475,7 +475,7 @@ Two backups of the same data hold the same files; only `created_at` in the manif
 { "status": "restore completed", "entities": { "book": 2, "empty": 0 }, "schemas": 3, "kv_keys": 12, "kv_keys_expired": 0 }
 ```
 
-If the data cannot be written once the restore has started (a full disk), the answer is `500` and the instance is left partly restored: run the restore again. A restore stopped by a crash leaves a mark in the data folder: the next start logs an `ERROR` that the data is partial, until a restore completes.
+If the data cannot be written once the restore has started (a full disk), the answer is `500` and the instance is left partly restored: run the restore again. A restore stopped by a crash leaves a mark in the data folder, and a panic during a restore stops the process with the same mark. Until `elysiandb restore` completes, every command that opens the storage, the server included, refuses to run: it logs the `ERROR` `` a restore was interrupted, run `elysiandb restore` again before starting `` and exits with code 1. `elysiandb help` and `elysiandb backup --url` still run. A `POST /api/restore` that failed can be run again while the server runs; after a restart, only `elysiandb restore <file>` repairs the data, so keep the archive as a file.
 
 Stop the clients that write to ElysianDB during a restore: their writes would be lost or mixed with the restored data.
 
@@ -524,7 +524,7 @@ To go back to 0.2.4:
 
 #### Behavior changes since 0.2.4
 
-All of them but the last one fix defects of 0.2.4:
+All of them but the last two fix defects of 0.2.4:
 
 * Documents written at the same time on one entity are no longer missing from lists, counts and sorted lists, and a write made while a sort index is built is no longer missing from it.
 * Sorts give ties in insertion order and put documents without the sorted field last, in both directions. Values of different types are ordered like the Query API sorts them: numbers, dates, strings, booleans, then other values.
@@ -542,6 +542,7 @@ All of them but the last one fix defects of 0.2.4:
 * Under overload, heavy requests beyond `api.query.maxQueued`, or waiting longer than `api.query.queueTimeoutMs`, are answered `503` `{"error":"server busy"}` with `Retry-After: 1` instead of waiting; set both to `-1` to wait as 0.2.4 did. The work of a request whose client left is stopped (`api.query.cancelOnDisconnect`). With an explicit `store.memory.limitMB`, a request that the memory budget cannot hold gets the same answer.
 * A write is answered only once the log has accepted it: on a full disk, it is refused with `507` instead of being acknowledged with a change that a crash would lose (see Degraded cases).
 * `store.crashRecovery.enabled` defaults to `true` when absent from the configuration.
+* After an interrupted restore, every command that opens the storage, the server included, refuses to run until `elysiandb restore` completes.
 
 ### Upgrading from 0.2.1
 
@@ -2696,7 +2697,7 @@ The archive is checked first; an invalid archive is refused and the data is left
 elysiandb restore /backups/elysiandb-backup-20261101T091400Z.tar.gz --force
 ```
 
-Run it while ElysianDB is stopped.
+Run it while ElysianDB is stopped. After an interrupted restore, it is the only command that opens the storage and still runs.
 
 ---
 

@@ -158,6 +158,9 @@ fn run() {
 
     let args = flags.args().to_vec();
     cmd::set_flag_args(args.clone());
+    if cmd::opens_storage(&args) {
+        boot::refuse_after_interrupted_restore();
+    }
 
     if args.is_empty() || args[0] == cmd::SERVER_COMMAND.as_bytes() {
         boot::apply_memory_limit();

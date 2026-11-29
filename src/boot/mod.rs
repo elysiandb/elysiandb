@@ -11,7 +11,9 @@ mod tcp;
 pub use acl::boot_acl;
 pub use cache::boot_api_cache_cleaner;
 pub use hook::boot_hooks;
-pub use init::{init_bulk_tool, init_db, init_tool, log_configuration};
+pub use init::{
+    init_bulk_tool, init_db, init_tool, log_configuration, refuse_after_interrupted_restore,
+};
 pub use memory::{
     CGROUP_LIMIT_FILES, apply_memory_limit, budget_within_container, container_memory_limit,
     container_memory_limit_from, memory_budget,
