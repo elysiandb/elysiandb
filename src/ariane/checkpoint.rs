@@ -20,7 +20,7 @@ use crate::pagetree::{Ref, Token, Tree};
 use crate::sync::MutexGuard;
 
 use super::engine::{ENGINE_LOG, Engine, MANIFEST_FILE};
-use super::entity::{Entity, Index, Indexes, Root, Slot, encode_slot};
+use super::entity::{Entity, Index, Indexes, Root, Slot, add_live, encode_slot};
 use super::indexkey::{IndexSpec, RefPath, parse_index_name, seq_key};
 use super::indexmeta::ORIGIN_QUERY;
 use super::kv::KvEntry;
@@ -888,10 +888,14 @@ impl Engine {
 
         let ents = self.all_entities();
         let mut snaps: Vec<EntitySnapshot> = Vec::with_capacity(ents.len());
+        let mut doc_live = self.live.snapshot();
         for ent in ents {
-            let g = ent.apply.lock();
+            let g = ent.lock_first();
             let r = ent.root.load_full();
             let lag = ent.backlog.lag_names();
+            for (&seg, &n) in &g.live {
+                add_live(&mut doc_live, seg, n);
+            }
             drop(g);
             snaps.push(EntitySnapshot {
                 name: ent.name.clone(),
@@ -915,7 +919,7 @@ impl Engine {
         }
         kv.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let doc_live = self.live.snapshot();
+        doc_live.retain(|_, n| *n > 0);
 
         if let Err(err) = self.journal().flush() {
             return Err(errors::wrap(
@@ -1081,7 +1085,10 @@ impl Engine {
             };
         }
         self.retire_dead_segments(retain, &live);
-        self.guarded("page cleaning", || self.clean_pages(&snaps, &mut ck));
+        let mut relocated = 0usize;
+        self.guarded("page cleaning", || {
+            relocated = self.clean_pages(&snaps, &mut ck);
+        });
         self.pages.sweep();
 
         ENGINE_LOG.debug(
@@ -1090,6 +1097,7 @@ impl Engine {
                 "lsn" => lsn,
                 "entities" => snaps.len(),
                 "kv_keys" => kv.len(),
+                "relocated" => relocated,
                 "duration_ms" => log::since(start),
             ],
         );
@@ -1166,13 +1174,13 @@ impl Engine {
         self.pages.stats()
     }
 
-    fn clean_pages(&self, snaps: &[EntitySnapshot], ck: &mut MutexGuard<'_, CkptState>) {
+    fn clean_pages(&self, snaps: &[EntitySnapshot], ck: &mut MutexGuard<'_, CkptState>) -> usize {
         if ck.page_removal.is_empty()
             && ck
                 .last_page_walk
                 .is_some_and(|t| t.elapsed() < PAGE_WALK_EVERY)
         {
-            return;
+            return 0;
         }
         ck.last_page_walk = Some(Instant::now());
 
@@ -1250,14 +1258,15 @@ impl Engine {
         }
 
         if victims.is_empty() {
-            return;
+            return 0;
         }
 
         let set: BTreeSet<u32> = victims.into_iter().collect();
-        self.relocate_pages(&|id| set.contains(&split_page_id(id).0));
+        self.relocate_pages(&|id| set.contains(&split_page_id(id).0))
     }
 
-    fn relocate_pages(&self, victim: &dyn Fn(u64) -> bool) {
+    fn relocate_pages(&self, victim: &dyn Fn(u64) -> bool) -> usize {
+        let mut relocated = 0usize;
         for ent in self.all_entities() {
             let cur = ent.root.load_full();
             cur.slots.preload(victim);
@@ -1268,10 +1277,15 @@ impl Engine {
                 }
             }
 
-            while self.relocate_batch(&ent, victim) >= RELOCATE_BATCH
-                && !self.closed.load(Ordering::SeqCst)
-            {}
+            loop {
+                let moved = self.relocate_batch(&ent, victim);
+                relocated += moved;
+                if moved < RELOCATE_BATCH || self.closed.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
         }
+        relocated
     }
 
     fn relocate_batch(&self, ent: &Arc<Entity>, victim: &dyn Fn(u64) -> bool) -> usize {

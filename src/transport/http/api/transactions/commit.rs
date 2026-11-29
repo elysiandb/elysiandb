@@ -29,6 +29,7 @@ pub fn commit_transaction_controller(ctx: &mut RequestCtx) {
     }
 
     if let Err(err) = err {
+        api::note_write_failure(&err);
         ctx.set_status_code(STATUS_BAD_REQUEST);
         ctx.set_body(error_body(&err));
 

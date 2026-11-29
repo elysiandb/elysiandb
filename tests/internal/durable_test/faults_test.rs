@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
-use elysiandb::datastore::{self, Engine, Options};
+use elysiandb::ariane::{self, Engine, Options};
 use elysiandb::durable::{self, DirEntry, File, Fs, FsError, OpenFlags, filepath};
 use elysiandb::gocompat::json::Value;
 use elysiandb::journal;
@@ -321,7 +321,7 @@ fn crash_mixed(
 ) -> (MemFs, MixedLedger) {
     let fs = new_mem_fs();
     fs.set_crash_at(crash_at);
-    let e = match datastore::open(mixed_options(dir, &fs, mode)) {
+    let e = match ariane::open(mixed_options(dir, &fs, mode)) {
         Ok(e) => e,
         Err(err) => {
             if crash_at > 0 {
@@ -344,7 +344,7 @@ fn crash_mixed(
 }
 
 fn reopen_mixed(label: &str, dir: &Path, image: &MemFs, mode: journal::Mode, l: &MixedLedger) {
-    let e = datastore::open(mixed_options(dir, image, mode))
+    let e = ariane::open(mixed_options(dir, image, mode))
         .unwrap_or_else(|err| panic!("{label}: cannot start: {err}"));
 
     check_mixed(label, &e, l);
@@ -362,7 +362,7 @@ fn reopen_mixed(label: &str, dir: &Path, image: &MemFs, mode: journal::Mode, l: 
     e.close()
         .unwrap_or_else(|err| panic!("{label}: cannot close after recovery: {err}"));
 
-    let e = datastore::open(mixed_options(dir, image, mode))
+    let e = ariane::open(mixed_options(dir, image, mode))
         .unwrap_or_else(|err| panic!("{label}: cannot start twice: {err}"));
     check_mixed(&format!("{label} (second start)"), &e, l);
     assert!(
@@ -428,7 +428,7 @@ fn concurrent_writers_share_their_syncs() {
     fs.set_delay(Duration::from_micros(200));
     let tmp = TempDir::new();
     let shared: Arc<dyn Fs> = Arc::new(fs.clone());
-    let e = datastore::open(Options {
+    let e = ariane::open(Options {
         folder: tmp.path().to_path_buf(),
         shards: 4,
         durability: journal::Mode::Sync,
@@ -470,7 +470,7 @@ fn concurrent_writers_share_their_syncs() {
 
 fn log_image(dir: &Path) -> (MemFs, MixedLedger) {
     let fs = new_mem_fs();
-    let e = datastore::open(mixed_options(dir, &fs, journal::Mode::Sync))
+    let e = ariane::open(mixed_options(dir, &fs, journal::Mode::Sync))
         .unwrap_or_else(|err| panic!("{err}"));
 
     let mut l = MixedLedger::default();
@@ -531,7 +531,7 @@ fn a_torn_log_is_never_read_as_valid() {
                 n.synced = n.data.clone();
             });
 
-            let e = datastore::open(mixed_options(dir, &image, journal::Mode::Sync))
+            let e = ariane::open(mixed_options(dir, &image, journal::Mode::Sync))
                 .unwrap_or_else(|err| panic!("{damage} at {c}: cannot start: {err}"));
 
             let snap = e.snapshot(b"a");
@@ -575,7 +575,7 @@ fn a_torn_log_is_never_read_as_valid() {
             .unwrap_or_else(|err| panic!("{damage} at {c}: cannot write: {err}"));
             e.abandon();
 
-            let e = datastore::open(mixed_options(dir, &image, journal::Mode::Sync))
+            let e = ariane::open(mixed_options(dir, &image, journal::Mode::Sync))
                 .unwrap_or_else(|err| panic!("{damage} at {c}: cannot start again: {err}"));
             assert!(
                 e.snapshot(b"a").get(b"again").is_some(),
@@ -598,7 +598,7 @@ fn damage_before_the_end_of_the_log_sets_the_rest_aside() {
     let fs = new_mem_fs();
     let mut o = mixed_options(dir, &fs, journal::Mode::Sync);
     o.segment_size = 2 << 10;
-    let e = datastore::open(o).unwrap_or_else(|err| panic!("{err}"));
+    let e = ariane::open(o).unwrap_or_else(|err| panic!("{err}"));
 
     for i in 0..80 {
         let id = format!("d{i:02}");
@@ -629,7 +629,7 @@ fn damage_before_the_end_of_the_log_sets_the_rest_aside() {
         corrupt(n, mid)
     });
 
-    let e = datastore::open(mixed_options(dir, &image, journal::Mode::Sync))
+    let e = ariane::open(mixed_options(dir, &image, journal::Mode::Sync))
         .unwrap_or_else(|err| panic!("a damaged log must not prevent a start: {err}"));
 
     let n = e.snapshot(b"a").len();
@@ -680,14 +680,14 @@ fn an_interrupted_checkpoint_and_a_partial_page_are_ignored() {
         let _ = f.close();
     }
 
-    let e = datastore::open(mixed_options(dir, &image, journal::Mode::Sync))
+    let e = ariane::open(mixed_options(dir, &image, journal::Mode::Sync))
         .unwrap_or_else(|err| panic!("{err}"));
 
     check_mixed("interrupted checkpoint", &e, &l);
     e.checkpoint().unwrap_or_else(|err| panic!("{err}"));
     e.close().unwrap_or_else(|err| panic!("{err}"));
 
-    let e = datastore::open(mixed_options(dir, &image, journal::Mode::Sync))
+    let e = ariane::open(mixed_options(dir, &image, journal::Mode::Sync))
         .unwrap_or_else(|err| panic!("{err}"));
     check_mixed("after the next checkpoint", &e, &l);
     e.abandon();
@@ -700,7 +700,7 @@ fn a_full_disk_refuses_writes_and_comes_back() {
     let tmp = TempDir::new();
     let dir = tmp.path();
     let fs = new_mem_fs();
-    let e = datastore::open(mixed_options(dir, &fs, journal::Mode::Sync))
+    let e = ariane::open(mixed_options(dir, &fs, journal::Mode::Sync))
         .unwrap_or_else(|err| panic!("{err}"));
 
     let put = |id: &str| -> TxResult {
@@ -715,7 +715,7 @@ fn a_full_disk_refuses_writes_and_comes_back() {
     };
     let disk_full = |res: TxResult| match res {
         Ok(()) => false,
-        Err(err) => datastore::is_error(err.as_ref(), datastore::ERR_DISK_FULL),
+        Err(err) => ariane::is_error(err.as_ref(), ariane::ERR_DISK_FULL),
     };
 
     put("first").unwrap_or_else(|err| panic!("{err}"));
@@ -771,7 +771,7 @@ fn a_full_disk_refuses_writes_and_comes_back() {
     e.abandon();
 
     let image = fs.after_power_loss();
-    let e = datastore::open(mixed_options(dir, &image, journal::Mode::Sync))
+    let e = ariane::open(mixed_options(dir, &image, journal::Mode::Sync))
         .unwrap_or_else(|err| panic!("{err}"));
 
     let snap = e.snapshot(b"a");
@@ -841,7 +841,7 @@ fn a_migration_interrupted_at_any_step_completes_at_the_next_start() {
     let tmp = TempDir::new();
     let reference = filepath::join(tmp.path(), "reference");
     copy_tree(&fixture, &reference);
-    let e = datastore::open(plain_options(&reference, None)).unwrap_or_else(|err| panic!("{err}"));
+    let e = ariane::open(plain_options(&reference, None)).unwrap_or_else(|err| panic!("{err}"));
     let want = snapshot_state(&e);
     assert!(!want.is_empty(), "the fixture holds nothing");
     e.close().unwrap_or_else(|err| panic!("{err}"));
@@ -851,7 +851,7 @@ fn a_migration_interrupted_at_any_step_completes_at_the_next_start() {
     let os: Arc<dyn Fs> = Arc::new(durable::OsFs);
     let counter = FailingFs::new(os.clone(), FsError::errno(libc::EIO));
     counter.0.left.store(1 << 40, Ordering::SeqCst);
-    let e = datastore::open(plain_options(&probe, Some(Arc::new(counter.clone()))))
+    let e = ariane::open(plain_options(&probe, Some(Arc::new(counter.clone()))))
         .unwrap_or_else(|err| panic!("{err}"));
     let total = counter.0.counted.load(Ordering::SeqCst);
     e.abandon();
@@ -868,11 +868,11 @@ fn a_migration_interrupted_at_any_step_completes_at_the_next_start() {
 
         let faulty = FailingFs::new(os.clone(), FsError::errno(libc::EIO));
         faulty.0.left.store(at, Ordering::SeqCst);
-        if let Ok(e) = datastore::open(plain_options(&folder, Some(Arc::new(faulty)))) {
+        if let Ok(e) = ariane::open(plain_options(&folder, Some(Arc::new(faulty)))) {
             e.abandon();
         }
 
-        let e = datastore::open(plain_options(&folder, None)).unwrap_or_else(|err| {
+        let e = ariane::open(plain_options(&folder, None)).unwrap_or_else(|err| {
             panic!("stopped at step {at} of {total}: the next start fails: {err}")
         });
 

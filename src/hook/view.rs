@@ -14,7 +14,7 @@ use talos::value::{Value, float_to_value};
 
 use crate::acl::{self, ReadMode};
 use crate::api::{self, Guard, GuardError};
-use crate::datastore::{Engine, Snapshot, StopToken, decode_map};
+use crate::ariane::{Engine, Snapshot, StopToken, decode_map};
 use crate::docpath;
 use crate::engine;
 use crate::gocompat::json::{self, Map};

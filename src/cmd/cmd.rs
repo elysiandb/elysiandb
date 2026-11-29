@@ -94,6 +94,20 @@ pub fn get_handlers() -> BTreeMap<&'static str, Handler> {
     ])
 }
 
+pub fn opens_storage<S: AsRef<[u8]>>(args: &[S]) -> bool {
+    let Some(first) = args.first().map(AsRef::as_ref) else {
+        return true;
+    };
+    if first == HELP_COMMAND.as_bytes() || first == RESTORE_COMMAND.as_bytes() {
+        return false;
+    }
+    if super::backup_remote::runs_without_storage(args) {
+        return false;
+    }
+
+    std::str::from_utf8(first).is_ok_and(|name| get_handlers().contains_key(name))
+}
+
 pub fn print_help() {
     for (name, help) in get_available_commands() {
         printf(format!("  {BOLD}{name}{RESET}  {help}\n"));

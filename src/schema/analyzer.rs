@@ -359,16 +359,70 @@ fn display_type(t: &str) -> &str {
     t
 }
 
+struct SharedSchema {
+    entity: Vec<u8>,
+    data: Arc<Map>,
+    parsed: Arc<Entity>,
+}
+
+thread_local! {
+    static SHARED_SCHEMA: std::cell::RefCell<Option<SharedSchema>> = const { std::cell::RefCell::new(None) };
+}
+
+fn shared_schema(entity: &[u8], schema_data: &Arc<Map>) -> Arc<Entity> {
+    let hit = SHARED_SCHEMA.with(|c| {
+        c.borrow().as_ref().and_then(|s| {
+            (s.entity == entity && Arc::ptr_eq(&s.data, schema_data)).then(|| s.parsed.clone())
+        })
+    });
+    if let Some(parsed) = hit {
+        return parsed;
+    }
+
+    let parsed = Arc::new(parse_schema(entity, schema_data));
+    SHARED_SCHEMA.with(|c| {
+        *c.borrow_mut() = Some(SharedSchema {
+            entity: entity.to_vec(),
+            data: schema_data.clone(),
+            parsed: parsed.clone(),
+        });
+    });
+
+    parsed
+}
+
+pub fn validate_entity_shared(
+    entity: &[u8],
+    data: &Map,
+    schema_data: &Arc<Map>,
+) -> Vec<ValidationError> {
+    if LOAD_SCHEMA_FOR_ENTITY.read().is_some() {
+        return validate_entity(entity, data, Some(schema_data));
+    }
+
+    let s = shared_schema(entity, schema_data);
+    validate_with(entity, data, Some(schema_data), &s)
+}
+
 pub fn validate_entity(
     entity: &[u8],
     data: &Map,
     schema_data: Option<&Map>,
 ) -> Vec<ValidationError> {
-    let mut errors = Vec::new();
     let Some(s) = load_schema_for_entity(entity, schema_data) else {
-        return errors;
+        return Vec::new();
     };
 
+    validate_with(entity, data, schema_data, &s)
+}
+
+fn validate_with(
+    entity: &[u8],
+    data: &Map,
+    schema_data: Option<&Map>,
+    s: &Entity,
+) -> Vec<ValidationError> {
+    let mut errors = Vec::new();
     let is_strict = strict_setting() && is_manual_schema(entity, schema_data);
 
     if is_strict {

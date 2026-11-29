@@ -182,6 +182,7 @@ pub fn route(ctx: &RequestCtx) -> String {
 
 pub fn excluded(path: &[u8]) -> bool {
     path == b"/health"
+        || path == b"/ready"
         || path == b"/metrics"
         || path == b"/admin"
         || path.starts_with(b"/admin/")

@@ -1,5 +1,5 @@
 use crate::tempdir::TempDir;
-use elysiandb::datastore::{
+use elysiandb::ariane::{
     self, INDEX_BITMAP, INDEX_COMPOSITE, INDEX_FILTER, INDEX_REFS, INDEX_SORT, IndexSpec, Options,
 };
 use elysiandb::durable::filepath;
@@ -54,12 +54,12 @@ fn deep_documents_are_indexed_without_recursion() {
         IndexSpec::new(INDEX_FILTER, "x"),
         IndexSpec::new(INDEX_SORT, "x"),
         IndexSpec::new(INDEX_REFS, ""),
-        datastore::search_spec(),
+        ariane::search_spec(),
         IndexSpec::new(INDEX_BITMAP, "x"),
         IndexSpec::new(INDEX_COMPOSITE, "x,x"),
     ];
 
-    let e = datastore::open(opts.clone()).unwrap_or_else(|err| panic!("{err}"));
+    let e = ariane::open(opts.clone()).unwrap_or_else(|err| panic!("{err}"));
     for spec in &specs {
         e.ensure_index(b"deep", spec);
     }
@@ -92,7 +92,7 @@ fn deep_documents_are_indexed_without_recursion() {
     e.checkpoint().unwrap_or_else(|err| panic!("{err}"));
     e.close().unwrap_or_else(|err| panic!("{err}"));
 
-    let e = datastore::open(opts).unwrap_or_else(|err| panic!("{err}"));
+    let e = ariane::open(opts).unwrap_or_else(|err| panic!("{err}"));
     let got = e
         .snapshot(b"deep")
         .get(b"d1")

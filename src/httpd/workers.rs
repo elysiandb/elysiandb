@@ -1,151 +1,215 @@
 use std::collections::VecDeque;
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
-use super::sys::MAX_WORKERS;
 use crate::globals::procs;
-use crate::sync::{Condvar, Mutex};
+use crate::log::{self, Logger, Throttle};
+use crate::sync::{Condvar, Mutex, panic_message};
 
-pub(crate) type Job = Box<dyn FnOnce() + Send>;
+const POOL_LOG: Logger = log::for_component("workers");
+static PANIC_THROTTLE: Throttle = Throttle::new(Duration::from_secs(60));
+
+pub(crate) struct Turn {
+    pub(crate) expired: bool,
+    pub(crate) reserve: bool,
+}
+
+pub(crate) type Job = Box<dyn FnOnce(Turn) + Send>;
 
 const WORKER_STACK_SIZE: usize = 8 << 20;
-const MAX_IDLE: Duration = Duration::from_secs(10);
+const WORKERS_PER_PROC: usize = 2;
+const MIN_WORKERS: usize = 16;
+const MAX_WORKERS: usize = 32;
 const SPAWN_RETRY_MIN: Duration = Duration::from_millis(5);
 const SPAWN_RETRY_MAX: Duration = Duration::from_secs(1);
 
+pub const RESERVE_WORKERS: usize = 2;
+pub const RESERVED_QUEUE: usize = 64;
+
+pub fn worker_limit() -> usize {
+    (procs() * WORKERS_PER_PROC).clamp(MIN_WORKERS, MAX_WORKERS)
+}
+
+struct Waiting {
+    job: Job,
+    expires: Option<Instant>,
+}
+
 struct State {
-    queue: VecDeque<Job>,
-    idle: usize,
-    total: usize,
+    ordinary: VecDeque<Waiting>,
+    reserved: VecDeque<Job>,
+    idle: Vec<usize>,
+    idle_reserve: usize,
+    closed: bool,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    wake: Vec<Condvar>,
+    watch: Condvar,
 }
 
 pub(crate) struct Pool {
-    name: &'static str,
-    stack_size: usize,
-    state: Mutex<State>,
-    cv: Condvar,
-    max_workers: usize,
+    shared: Arc<Shared>,
+    threads: usize,
 }
 
 static POOL: OnceLock<Pool> = OnceLock::new();
 
 pub(crate) fn pool() -> &'static Pool {
-    POOL.get_or_init(|| Pool::new("http-worker", WORKER_STACK_SIZE))
+    POOL.get_or_init(|| Pool::new("worker", WORKER_STACK_SIZE, worker_limit(), RESERVE_WORKERS))
 }
 
-struct Handoff {
-    pool: &'static Pool,
-    job: Option<Job>,
-}
-
-impl Drop for Handoff {
+impl Drop for Pool {
     fn drop(&mut self) {
-        if let Some(job) = self.job.take() {
-            self.pool.state.lock().queue.push_back(job);
-            self.pool.cv.notify_one();
+        self.shared.state.lock().closed = true;
+        for cv in &self.shared.wake {
+            cv.notify_all();
         }
-    }
-}
-
-struct WorkerExit(&'static Pool);
-
-impl Drop for WorkerExit {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            let mut st = self.0.state.lock();
-            st.total = st.total.saturating_sub(1);
-        }
+        self.shared.watch.notify_all();
     }
 }
 
 impl Pool {
-    pub(crate) fn new(name: &'static str, stack_size: usize) -> Pool {
-        Pool {
-            name,
-            stack_size,
+    pub(crate) fn new(
+        name: &'static str,
+        stack_size: usize,
+        workers: usize,
+        reserve: usize,
+    ) -> Pool {
+        let workers = workers.max(1);
+        let shared = Arc::new(Shared {
             state: Mutex::new(State {
-                queue: VecDeque::new(),
-                idle: 0,
-                total: 0,
+                ordinary: VecDeque::new(),
+                reserved: VecDeque::new(),
+                idle: Vec::with_capacity(workers),
+                idle_reserve: 0,
+                closed: false,
             }),
-            cv: Condvar::new(),
-            max_workers: MAX_WORKERS,
-        }
-    }
-
-    pub(crate) fn submit(&'static self, job: Job) {
-        let mut st = self.state.lock();
-        if st.idle > st.queue.len() {
-            st.queue.push_back(job);
-            drop(st);
-            self.cv.notify_one();
-            return;
-        }
-        if st.total < self.max_workers {
-            st.total += 1;
-            drop(st);
-            let mut first = Some(job);
-            let mut delay = SPAWN_RETRY_MIN;
+            wake: (0..workers).map(|_| Condvar::new()).collect(),
+            watch: Condvar::new(),
+        });
+        let mut threads = 0;
+        let slots: Vec<Option<usize>> = (0..workers)
+            .map(Some)
+            .chain((0..reserve).map(|_| None))
+            .collect();
+        let mut delay = SPAWN_RETRY_MIN;
+        let mut started_ordinary = false;
+        for slot in slots {
             loop {
-                if self.spawn(first.take()) {
-                    return;
+                if spawn(name, stack_size, &shared, slot) {
+                    threads += 1;
+                    started_ordinary |= slot.is_some();
+                    break;
                 }
-                let mut st = self.state.lock();
-                if st.total > 1 {
-                    st.total -= 1;
-                    return;
+                if slot.is_none() || started_ordinary {
+                    break;
                 }
-                drop(st);
                 std::thread::sleep(delay);
                 delay = (delay * 2).min(SPAWN_RETRY_MAX);
             }
         }
-        st.queue.push_back(job);
+        Pool { shared, threads }
     }
 
-    fn spawn(&'static self, first: Option<Job>) -> bool {
-        let mut handoff = Handoff {
-            pool: self,
-            job: first,
-        };
-        std::thread::Builder::new()
-            .name(self.name.to_string())
-            .stack_size(self.stack_size)
-            .spawn(move || {
-                let first = handoff.job.take();
-                drop(handoff);
-                crate::sync::run_fatal(|| self.run(first));
-            })
-            .is_ok()
+    pub(crate) fn threads(&self) -> usize {
+        self.threads
     }
 
-    fn run(&'static self, first: Option<Job>) {
-        let guard = WorkerExit(self);
-        if let Some(job) = first {
-            job();
-        }
-        loop {
-            let mut st = self.state.lock();
-            let job = loop {
-                if let Some(job) = st.queue.pop_front() {
-                    break Some(job);
-                }
-                st.idle += 1;
-                let (g, timed_out) = self.cv.wait_timeout(st, MAX_IDLE);
-                st = g;
-                st.idle -= 1;
-                if timed_out && st.queue.is_empty() && st.total > procs() {
-                    st.total -= 1;
-                    break None;
-                }
+    pub(crate) fn submit(&self, job: Job, reserved: bool, expires: Option<Instant>) {
+        let mut st = self.shared.state.lock();
+        if reserved && st.reserved.len() < RESERVED_QUEUE {
+            st.reserved.push_back(job);
+            let reserve = st.idle_reserve > 0;
+            let worker = if st.reserved.len() > st.idle_reserve {
+                st.idle.pop()
+            } else {
+                None
             };
             drop(st);
-            match job {
-                Some(job) => job(),
-                None => {
-                    std::mem::forget(guard);
-                    return;
+            if reserve {
+                self.shared.watch.notify_one();
+            }
+            if let Some(i) = worker {
+                self.shared.wake[i].notify_one();
+            }
+            return;
+        }
+        st.ordinary.push_back(Waiting { job, expires });
+        let watch = expires.is_some() && st.ordinary.len() > st.idle.len() && st.idle_reserve > 0;
+        let worker = st.idle.pop();
+        drop(st);
+        if let Some(i) = worker {
+            self.shared.wake[i].notify_one();
+        }
+        if watch {
+            self.shared.watch.notify_one();
+        }
+    }
+}
+
+fn spawn(name: &'static str, stack_size: usize, shared: &Arc<Shared>, slot: Option<usize>) -> bool {
+    let shared = shared.clone();
+    std::thread::Builder::new()
+        .name(name.to_string())
+        .stack_size(stack_size)
+        .spawn(move || crate::sync::run_fatal(|| run(&shared, slot)))
+        .is_ok()
+}
+
+fn run(shared: &Shared, slot: Option<usize>) {
+    loop {
+        let mut st = shared.state.lock();
+        let (job, expired) = loop {
+            if st.closed {
+                return;
+            }
+            if let Some(job) = st.reserved.pop_front() {
+                break (job, false);
+            }
+            if let Some(i) = slot {
+                if let Some(w) = st.ordinary.pop_front() {
+                    let expired = w.expires.is_some_and(|at| at <= Instant::now());
+                    break (w.job, expired);
                 }
+                st.idle.push(i);
+                st = shared.wake[i].wait(st);
+                if let Some(pos) = st.idle.iter().rposition(|&x| x == i) {
+                    st.idle.remove(pos);
+                }
+                continue;
+            }
+            let now = Instant::now();
+            let due = st.ordinary.front().and_then(|w| w.expires);
+            if due.is_some_and(|at| at <= now)
+                && let Some(w) = st.ordinary.pop_front()
+            {
+                break (w.job, true);
+            }
+            st.idle_reserve += 1;
+            st = match due {
+                Some(at) => shared.watch.wait_timeout(st, at - now).0,
+                None => shared.watch.wait(st),
+            };
+            st.idle_reserve -= 1;
+        };
+        drop(st);
+        let turn = Turn {
+            expired,
+            reserve: slot.is_none(),
+        };
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| job(turn))) {
+            let (suppressed, ok) = PANIC_THROTTLE.allow("panic");
+            if ok {
+                POOL_LOG.error(
+                    "a task stopped on a panic, the worker goes on",
+                    &log::with_suppressed(
+                        crate::kv!["panic" => panic_message(payload.as_ref())],
+                        suppressed,
+                    ),
+                );
             }
         }
     }

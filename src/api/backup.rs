@@ -1,6 +1,6 @@
 use std::sync::mpsc;
 
-use crate::datastore::{Doc, Snapshot, decode_map};
+use crate::ariane::{Doc, Snapshot, decode_map};
 use crate::gocompat::errors::BoxError;
 use crate::gocompat::json::{self, Map, Value};
 use crate::sync::{Condvar, Mutex};

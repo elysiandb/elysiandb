@@ -409,8 +409,12 @@ fn metrics_golden_matches_go() {
     ] {
         let golden = String::from_utf8(common::read_golden(&format!("ops/metrics/{name}.json")))
             .expect("UTF-8 golden");
-        let text = golden.strip_suffix('\n').expect("trailing newline");
-        assert_eq!(got, go_side(text), "{name}.json");
+        let unset = globals::config().is_some_and(|c| c.store.crash_recovery.enabled.is_none());
+        let text = common::with_crash_recovery_shown(
+            golden.strip_suffix('\n').expect("trailing newline"),
+            unset,
+        );
+        assert_eq!(got, go_side(&text), "{name}.json");
         files_checked += 1;
     }
     assert_eq!(files_checked, 4);
@@ -533,9 +537,13 @@ fn monitoring_endpoints_serve_the_go_metrics() {
     ] {
         let golden = String::from_utf8(common::read_golden(&format!("ops/metrics/{name}.json")))
             .expect("UTF-8 golden");
-        let text = golden.strip_suffix('\n').expect("trailing newline");
+        let unset = globals::config().is_some_and(|c| c.store.crash_recovery.enabled.is_none());
+        let text = common::with_crash_recovery_shown(
+            golden.strip_suffix('\n').expect("trailing newline"),
+            unset,
+        );
         let ctx = get(h, &format!("/monitoring/{name}"));
-        assert_eq!(json_body(&ctx), go_side(text), "GET /monitoring/{name}");
+        assert_eq!(json_body(&ctx), go_side(&text), "GET /monitoring/{name}");
         files_checked += 1;
     }
     assert_eq!(files_checked, 2);

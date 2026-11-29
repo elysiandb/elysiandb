@@ -10,12 +10,12 @@ use std::time::{Duration, Instant};
 use elysiandb::acl;
 use elysiandb::archive::gzip;
 use elysiandb::archive::tar;
+use elysiandb::ariane::Tx;
 use elysiandb::backup::{self, KvEntry};
 use elysiandb::boot;
 use elysiandb::cache;
 use elysiandb::cmd;
 use elysiandb::configuration::{Config, CrashRecoveryConfig};
-use elysiandb::datastore::Tx;
 use elysiandb::globals;
 use elysiandb::gocompat::json::{self, Decoder, Map, Value};
 use elysiandb::gocompat::time::{Duration as GoDuration, Time};
@@ -54,7 +54,7 @@ fn start_live_server(configure: Configure<'_>) -> LiveServer {
     let dir = TempDir::new();
     let mut cfg = default_api_config(&dir.folder());
     cfg.store.crash_recovery = CrashRecoveryConfig::default();
-    cfg.store.crash_recovery.enabled = true;
+    cfg.store.crash_recovery.enabled = Some(true);
     cfg.store.crash_recovery.max_log_mb = 100;
     cfg.api.schema = Default::default();
     if let Some(f) = configure {

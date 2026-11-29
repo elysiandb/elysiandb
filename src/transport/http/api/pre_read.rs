@@ -8,7 +8,7 @@ use talos::host::{DocMap, DocValue, MapRef};
 
 use crate::acl::{self, ReadMode};
 use crate::api::{self, SeqFilter};
-use crate::datastore::Doc;
+use crate::ariane::Doc;
 use crate::globals;
 use crate::gocompat::errors::{self, BoxError};
 use crate::gocompat::json::{self, Map, Value};

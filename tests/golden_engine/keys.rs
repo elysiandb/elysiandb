@@ -1,9 +1,7 @@
 use std::sync::Arc;
 
 use crate::common;
-use elysiandb::datastore::{
-    self, INDEX_COMPOSITE, INDEX_FILTER, INDEX_REFS, INDEX_SORT, IndexSpec,
-};
+use elysiandb::ariane::{self, INDEX_COMPOSITE, INDEX_FILTER, INDEX_REFS, INDEX_SORT, IndexSpec};
 use elysiandb::docpath::{self, SortValue};
 use elysiandb::gocompat::base64::STD_ENCODING;
 use elysiandb::gocompat::json::{self, Map, Value};
@@ -126,14 +124,13 @@ fn row_for(i: usize, doc: Option<&Value>) -> Value {
     for f in FIELDS {
         let field = f.as_bytes();
         let mut entry = Map::new();
-        let filter = datastore::filter_keys(doc, field);
+        let filter = ariane::filter_keys(doc, field);
         if !filter.is_empty() {
             entry.insert("filter".into(), hex_list(&filter));
         }
         let mut unique = Map::new();
         for kind in [INDEX_FILTER, INDEX_SORT, INDEX_REFS] {
-            let u =
-                datastore::unique_keys(datastore::extract_keys(&IndexSpec::new(kind, field), doc));
+            let u = ariane::unique_keys(ariane::extract_keys(&IndexSpec::new(kind, field), doc));
             if !u.is_empty() {
                 unique.insert(
                     String::from_utf8(vec![kind.0]).unwrap_or_default(),
@@ -144,13 +141,13 @@ fn row_for(i: usize, doc: Option<&Value>) -> Value {
         if !unique.is_empty() {
             entry.insert("unique".into(), Value::Object(unique));
         }
-        entry.insert("sort".into(), hex_value(&datastore::sort_key(doc, field)));
+        entry.insert("sort".into(), hex_value(&ariane::sort_key(doc, field)));
         entry.insert("sort_value".into(), sort_value_kind(doc, field));
         fields.insert(f.to_string(), Value::Object(entry));
     }
 
-    let refs = datastore::ref_keys(doc);
-    let mut pairs: Vec<(String, String)> = datastore::document_refs(doc)
+    let refs = ariane::ref_keys(doc);
+    let mut pairs: Vec<(String, String)> = ariane::document_refs(doc)
         .into_iter()
         .map(|r| (common::hex(&r.path), common::hex(&r.target)))
         .collect();
@@ -170,7 +167,7 @@ fn row_for(i: usize, doc: Option<&Value>) -> Value {
         .iter()
         .map(|c| {
             let (keys, irregular) =
-                datastore::composite_keys(&IndexSpec::new(INDEX_COMPOSITE, c.as_bytes()), doc);
+                ariane::composite_keys(&IndexSpec::new(INDEX_COMPOSITE, c.as_bytes()), doc);
             obj(vec![
                 ("spec", Value::String((*c).into())),
                 ("keys", hex_list(&keys)),
@@ -179,7 +176,7 @@ fn row_for(i: usize, doc: Option<&Value>) -> Value {
         })
         .collect();
 
-    let grams = datastore::search_grams(doc);
+    let grams = ariane::search_grams(doc);
     let grams = if grams.is_empty() {
         Value::Null
     } else {
@@ -191,7 +188,7 @@ fn row_for(i: usize, doc: Option<&Value>) -> Value {
         )
     };
 
-    let trigrams: Vec<Vec<u8>> = datastore::document_trigrams(doc).into_iter().collect();
+    let trigrams: Vec<Vec<u8>> = ariane::document_trigrams(doc).into_iter().collect();
 
     let mut elements = Map::new();
     if let Some(Value::Object(m)) = doc {
@@ -203,7 +200,7 @@ fn row_for(i: usize, doc: Option<&Value>) -> Value {
                     Value::Array(
                         items
                             .iter()
-                            .map(|item| hex_value(&datastore::element_string(item)))
+                            .map(|item| hex_value(&ariane::element_string(item)))
                             .collect(),
                     )
                 };
@@ -234,7 +231,7 @@ fn golden_index_keys() {
 
     let mut checked = 0;
     for (i, want) in rows.iter().enumerate() {
-        let doc: Option<Arc<Value>> = datastore::decode_doc(&corpus[i]);
+        let doc: Option<Arc<Value>> = ariane::decode_doc(&corpus[i]);
         let got = row_for(i, doc.as_deref());
 
         let mut want = want.clone();

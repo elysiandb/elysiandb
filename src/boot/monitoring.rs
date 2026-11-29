@@ -65,6 +65,19 @@ pub fn boot_monitoring() {
     metrics::start();
 }
 
+const EXAMPLE_TOKENS: [&str; 3] = ["your_secure_token_here", "your_token", "my-secret-token"];
+
+pub fn warn_if_authentication_uses_an_example_token() {
+    let cfg = config();
+    let auth = &cfg.security.authentication;
+    if auth.enabled && auth.mode == "token" && EXAMPLE_TOKENS.contains(&auth.token.as_str()) {
+        BOOT_LOG.warn(
+            "authentication uses the token of an example configuration",
+            kv!["hint" => "set security.authentication.token to a secret value of your own"],
+        );
+    }
+}
+
 pub fn warn_if_authentication_is_off_on_public_address() {
     let cfg = config();
 
@@ -77,8 +90,16 @@ pub fn warn_if_authentication_is_off_on_public_address() {
     }
 
     if metrics::authentication_off_on_public_address(cfg.security.authentication.enabled, &hosts) {
-        let http = listener(&cfg.server.http);
-        let tcp = listener(&cfg.server.tcp);
+        let http = listener(
+            cfg.server.http.enabled,
+            &cfg.server.http.host,
+            cfg.server.http.port,
+        );
+        let tcp = listener(
+            cfg.server.tcp.enabled,
+            &cfg.server.tcp.host,
+            cfg.server.tcp.port,
+        );
         BOOT_LOG.warn(
             "authentication is disabled on a non-loopback address",
             kv![

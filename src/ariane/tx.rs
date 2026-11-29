@@ -11,9 +11,12 @@ use crate::log;
 use crate::sync::MutexGuard;
 
 use super::engine::{ENGINE_LOG, Engine, Error, WRITE_FAILURES};
-use super::entity::{DocRef, Entity, EntityState, decode_doc, decode_map};
+use super::entity::{DocRef, Entity, EntityState, Prepared, decode_doc, decode_map};
+use super::indexkey::{RefPath, document_refs};
 
-pub const MAX_COMMIT_ATTEMPTS: usize = 64;
+const OPTIMISTIC_ATTEMPTS: usize = 8;
+const SEQ_RESERVE: u64 = 1 << 16;
+const MAX_SEQ: u64 = u32::MAX as u64 - SEQ_RESERVE;
 pub const FAILED_WRITE_WAIT: Duration = Duration::from_secs(2);
 const RETRY_FIRST: Duration = Duration::from_millis(20);
 const RETRY_MAX: Duration = Duration::from_secs(1);
@@ -24,6 +27,8 @@ struct TxOp {
     id: Vec<u8>,
     value: Vec<u8>,
     doc: DocRef,
+    refs: Option<Arc<[RefPath]>>,
+    bytes: Option<Arc<[u8]>>,
 }
 
 struct Decoded {
@@ -41,6 +46,8 @@ pub struct Tx<'e> {
     resets: BTreeSet<Vec<u8>>,
     clear: bool,
     decoded: HashMap<Vec<u8>, Decoded>,
+    failure: Option<BoxError>,
+    ensured: BTreeSet<Vec<u8>>,
 }
 
 fn doc_key(entity: &[u8], id: &[u8]) -> Vec<u8> {
@@ -84,6 +91,8 @@ impl Engine {
             resets: BTreeSet::new(),
             clear: false,
             decoded: HashMap::new(),
+            failure: None,
+            ensured: BTreeSet::new(),
         }
     }
 
@@ -111,23 +120,133 @@ impl Engine {
         loop {
             let mut tx = self.new_tx();
             f(&mut tx)?;
+            if let Some(err) = tx.failure.take() {
+                return Err(err);
+            }
 
             match self.commit(&mut tx) {
-                Err(err)
-                    if attempt < MAX_COMMIT_ATTEMPTS
-                        && super::engine::is_error(err.as_ref(), Error::Conflict) =>
-                {
+                Err(err) if super::engine::is_error(err.as_ref(), Error::Conflict) => {
                     self.stats.conflicts.fetch_add(1, Ordering::SeqCst);
+                    if attempt + 1 >= OPTIMISTIC_ATTEMPTS {
+                        let mut names = self.written_entities(&tx);
+                        names.extend(tx.read_entities());
+                        return self.update_locked(names, &mut f);
+                    }
                     if attempt > 4 {
                         std::thread::sleep(Duration::from_micros(attempt as u64 * 50));
                     }
                     attempt += 1;
-                    continue;
                 }
                 Err(err) => return Err(err),
                 Ok(ticket) => return self.wait_durable(&ticket),
             }
         }
+    }
+
+    fn update_locked<F>(&self, mut names: BTreeSet<Vec<u8>>, f: &mut F) -> Result<(), BoxError>
+    where
+        F: FnMut(&mut Tx<'_>) -> Result<(), BoxError>,
+    {
+        let mut created: BTreeSet<Vec<u8>> = BTreeSet::new();
+        loop {
+            let ents: Vec<Arc<Entity>> = names
+                .iter()
+                .filter_map(|n| self.entity(n, created.contains(n)))
+                .collect();
+            let guards: Vec<MutexGuard<'_, EntityState>> =
+                ents.iter().map(|ent| ent.lock_for_commit()).collect();
+
+            let mut tx = self.new_tx();
+            f(&mut tx)?;
+            if let Some(err) = tx.failure.take() {
+                return Err(err);
+            }
+
+            let written = self.written_entities(&tx);
+            let held = |n: &Vec<u8>| ents.iter().any(|ent| ent.name == *n);
+            let mut missing: Vec<Vec<u8>> = written.iter().filter(|n| !held(n)).cloned().collect();
+            created.extend(missing.iter().cloned());
+            for n in tx.read_entities() {
+                if !held(&n) && self.entity(&n, false).is_some() {
+                    missing.push(n);
+                }
+            }
+
+            if !missing.is_empty() {
+                drop(guards);
+                names.extend(missing);
+                continue;
+            }
+
+            if tx.ops.is_empty() {
+                return Ok(());
+            }
+
+            if let Some(err) = self.write_refusal()
+                && (tx.adds_data() || self.journal().failure().is_some())
+            {
+                return Err(self.refuse(err));
+            }
+
+            let sorted: Vec<Vec<u8>> = written.into_iter().collect();
+            match self.commit_held(&mut tx, &sorted, &ents, guards) {
+                Err(err) if super::engine::is_error(err.as_ref(), Error::Conflict) => {
+                    self.stats.conflicts.fetch_add(1, Ordering::SeqCst);
+                }
+                Err(err) => return Err(err),
+                Ok(ticket) => return self.wait_durable(&ticket),
+            }
+        }
+    }
+
+    fn has_room(&self, tx: &Tx<'_>) -> bool {
+        let mut puts: BTreeMap<&[u8], Vec<&[u8]>> = BTreeMap::new();
+        for op in &tx.ops {
+            if op.kind == journal::KIND_DOC_PUT {
+                puts.entry(op.entity.as_slice()).or_default().push(&op.id);
+            }
+        }
+
+        for (entity, ids) in puts {
+            let root = match self.entity(entity, false) {
+                Some(ent) if !tx.clear && !tx.resets.contains(entity) => ent.root.load_full(),
+                _ => continue,
+            };
+            let next = u64::from(root.next_seq);
+            if next + ids.len() as u64 <= MAX_SEQ {
+                continue;
+            }
+
+            let fresh: BTreeSet<&[u8]> = ids
+                .into_iter()
+                .filter(|id| root.slot_by_id(id).is_none())
+                .collect();
+            if next + fresh.len() as u64 > MAX_SEQ {
+                return false;
+            }
+        }
+
+        true
+    }
+
+    fn written_entities(&self, tx: &Tx<'_>) -> BTreeSet<Vec<u8>> {
+        let mut names: BTreeSet<Vec<u8>> = BTreeSet::new();
+        for op in &tx.ops {
+            if !op.entity.is_empty()
+                && op.kind != journal::KIND_ENTITY_CREATE
+                && op.kind != journal::KIND_ENTITY_DROP
+            {
+                names.insert(op.entity.clone());
+            }
+        }
+
+        if tx.clear {
+            for name in self.catalog.read().entities.keys() {
+                names.insert(name.clone());
+            }
+        }
+
+        names
     }
 
     pub(crate) fn wait_durable(&self, ticket: &Ticket) -> Result<(), BoxError> {
@@ -180,23 +299,7 @@ impl Engine {
             return Err(self.refuse(err));
         }
 
-        let mut names: BTreeSet<Vec<u8>> = BTreeSet::new();
-        for op in &tx.ops {
-            if !op.entity.is_empty()
-                && op.kind != journal::KIND_ENTITY_CREATE
-                && op.kind != journal::KIND_ENTITY_DROP
-            {
-                names.insert(op.entity.clone());
-            }
-        }
-
-        if tx.clear {
-            for name in self.catalog.read().entities.keys() {
-                names.insert(name.clone());
-            }
-        }
-
-        let sorted: Vec<Vec<u8>> = names.into_iter().collect();
+        let sorted: Vec<Vec<u8>> = self.written_entities(tx).into_iter().collect();
 
         if self.opts.background && tx.ops.len() >= super::backlog::BULK_BATCH_RECORDS {
             self.read_ahead(tx);
@@ -205,12 +308,23 @@ impl Engine {
         let ents: Vec<Arc<Entity>> = sorted.iter().map(|n| self.entity_or_create(n)).collect();
         let mut guards: Vec<MutexGuard<'_, EntityState>> = Vec::with_capacity(ents.len());
         for ent in &ents {
-            guards.push(ent.apply.lock());
+            guards.push(ent.lock_for_commit());
         }
 
+        self.commit_held(tx, &sorted, &ents, guards)
+    }
+
+    fn commit_held(
+        &self,
+        tx: &mut Tx<'_>,
+        sorted: &[Vec<u8>],
+        ents: &[Arc<Entity>],
+        mut guards: Vec<MutexGuard<'_, EntityState>>,
+    ) -> Result<Ticket, BoxError> {
         let type_ops = tx.clear
             || tx.ops.iter().any(|op| {
-                op.kind == journal::KIND_ENTITY_CREATE || op.kind == journal::KIND_ENTITY_DROP
+                op.kind == journal::KIND_ENTITY_DROP
+                    || (op.kind == journal::KIND_ENTITY_CREATE && !self.type_exists(&op.entity))
             });
 
         let types_guard = if type_ops {
@@ -242,6 +356,11 @@ impl Engine {
             }
         }
 
+        if !self.has_room(tx) {
+            unlock(types_guard, guards);
+            return Err(Box::new(Error::EntityFull));
+        }
+
         let mut gens: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
         let gen_of = |name: &[u8], gens: &mut BTreeMap<Vec<u8>, u64>| -> u64 {
             if let Some(&g) = gens.get(name) {
@@ -253,8 +372,8 @@ impl Engine {
         };
 
         let mut recs: Vec<Record> = Vec::with_capacity(tx.ops.len());
-        let mut docs: Vec<DocRef> = Vec::with_capacity(tx.ops.len());
-        let mut types = self.types();
+        let mut docs: Vec<Prepared> = Vec::with_capacity(tx.ops.len());
+        let mut types = if type_ops { self.types() } else { Vec::new() };
 
         for op in &tx.ops {
             match op.kind {
@@ -267,7 +386,11 @@ impl Engine {
                         r#gen: gen_of(&op.entity, &mut gens),
                         ..Record::default()
                     });
-                    docs.push(op.doc.clone());
+                    docs.push(Prepared {
+                        doc: op.doc.clone(),
+                        refs: op.refs.clone(),
+                        bytes: op.bytes.clone(),
+                    });
                 }
                 journal::KIND_DOC_DELETE => {
                     recs.push(Record {
@@ -277,7 +400,7 @@ impl Engine {
                         r#gen: gen_of(&op.entity, &mut gens),
                         ..Record::default()
                     });
-                    docs.push(None);
+                    docs.push(Prepared::default());
                 }
                 journal::KIND_ENTITY_RESET => {
                     let g = gen_of(&op.entity, &mut gens).wrapping_add(1);
@@ -288,10 +411,10 @@ impl Engine {
                         r#gen: g,
                         ..Record::default()
                     });
-                    docs.push(None);
+                    docs.push(Prepared::default());
                 }
                 journal::KIND_ENTITY_CREATE => {
-                    if types.contains(&op.entity) {
+                    if !type_ops || types.contains(&op.entity) {
                         continue;
                     }
                     types.push(op.entity.clone());
@@ -300,7 +423,7 @@ impl Engine {
                         entity: op.entity.clone(),
                         ..Record::default()
                     });
-                    docs.push(None);
+                    docs.push(Prepared::default());
                 }
                 journal::KIND_ENTITY_DROP => {
                     if !types.contains(&op.entity) {
@@ -312,15 +435,15 @@ impl Engine {
                         entity: op.entity.clone(),
                         ..Record::default()
                     });
-                    docs.push(None);
+                    docs.push(Prepared::default());
                 }
                 journal::KIND_CLEAR_ALL => {
                     recs.push(Record {
                         kind: journal::KIND_KV_RESET,
                         ..Record::default()
                     });
-                    docs.push(None);
-                    for name in &sorted {
+                    docs.push(Prepared::default());
+                    for name in sorted {
                         let g = gen_of(name, &mut gens).wrapping_add(1);
                         gens.insert(name.clone(), g);
                         recs.push(Record {
@@ -329,7 +452,7 @@ impl Engine {
                             r#gen: g,
                             ..Record::default()
                         });
-                        docs.push(None);
+                        docs.push(Prepared::default());
                     }
                     for t in &types {
                         recs.push(Record {
@@ -337,7 +460,7 @@ impl Engine {
                             entity: t.clone(),
                             ..Record::default()
                         });
-                        docs.push(None);
+                        docs.push(Prepared::default());
                     }
                     types.clear();
                 }
@@ -364,16 +487,17 @@ impl Engine {
             }
         };
 
-        {
+        let replaced = {
             let mut held: Vec<(&Arc<Entity>, &mut EntityState)> = ents
                 .iter()
                 .zip(guards.iter_mut())
                 .map(|(ent, g)| (ent, &mut **g))
                 .collect();
-            self.apply_batch(&recs, Some(&docs), false, &mut held, kv_guards.as_mut());
-        }
+            self.apply_batch(&recs, Some(&docs), false, &mut held, kv_guards.as_mut())
+        };
         unlock(types_guard, guards);
         drop(kv_guards);
+        drop(replaced);
 
         Ok(ticket)
     }
@@ -483,12 +607,16 @@ impl<'e> Tx<'e> {
     }
 
     fn put_value(&mut self, entity: &[u8], id: &[u8], value: Vec<u8>, doc: DocRef) {
+        let refs = doc.as_deref().map(|d| Arc::from(document_refs(Some(d))));
+        let bytes = Some(Arc::from(value.as_slice()));
         self.record(TxOp {
             kind: journal::KIND_DOC_PUT,
             entity: entity.to_vec(),
             id: id.to_vec(),
             value,
             doc,
+            refs,
+            bytes,
         });
     }
 
@@ -499,6 +627,8 @@ impl<'e> Tx<'e> {
             id: id.to_vec(),
             value: Vec::new(),
             doc: None,
+            refs: None,
+            bytes: None,
         });
     }
 
@@ -518,37 +648,51 @@ impl<'e> Tx<'e> {
             id: Vec::new(),
             value: Vec::new(),
             doc: None,
+            refs: None,
+            bytes: None,
         });
         self.resets.insert(entity.to_vec());
     }
 
     pub fn ensure_type(&mut self, entity: &[u8]) {
+        if self.ensured.contains(entity) {
+            return;
+        }
+        self.ensured.insert(entity.to_vec());
         self.ops.push(TxOp {
             kind: journal::KIND_ENTITY_CREATE,
             entity: entity.to_vec(),
             id: Vec::new(),
             value: Vec::new(),
             doc: None,
+            refs: None,
+            bytes: None,
         });
     }
 
     pub fn drop_type(&mut self, entity: &[u8]) {
+        self.ensured.remove(entity);
         self.ops.push(TxOp {
             kind: journal::KIND_ENTITY_DROP,
             entity: entity.to_vec(),
             id: Vec::new(),
             value: Vec::new(),
             doc: None,
+            refs: None,
+            bytes: None,
         });
     }
 
     pub fn clear_all(&mut self) {
+        self.ensured.clear();
         self.ops.push(TxOp {
             kind: journal::KIND_CLEAR_ALL,
             entity: Vec::new(),
             id: Vec::new(),
             value: Vec::new(),
             doc: None,
+            refs: None,
+            bytes: None,
         });
         self.overlay.clear();
         self.clear = true;
@@ -571,6 +715,19 @@ impl<'e> Tx<'e> {
 
     pub fn is_empty(&self) -> bool {
         self.ops.is_empty()
+    }
+
+    pub fn fail(&mut self, err: BoxError) {
+        if self.failure.is_none() {
+            self.failure = Some(err);
+        }
+    }
+
+    fn read_entities(&self) -> BTreeSet<Vec<u8>> {
+        self.reads
+            .keys()
+            .map(|k| split_doc_key(k).0.to_vec())
+            .collect()
     }
 
     fn adds_data(&self) -> bool {

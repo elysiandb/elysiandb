@@ -9,7 +9,7 @@ mod model_test;
 use std::path::Path;
 use std::sync::Arc;
 
-use elysiandb::datastore::{self, Engine, Options};
+use elysiandb::ariane::{self, Engine, Options};
 use elysiandb::gocompat::json::{Map, Value};
 use elysiandb::journal;
 
@@ -24,7 +24,7 @@ pub fn options(dir: &Path) -> Options {
 }
 
 pub fn open(opts: &Options) -> Arc<Engine> {
-    datastore::open(opts.clone()).unwrap_or_else(|e| panic!("{e}"))
+    ariane::open(opts.clone()).unwrap_or_else(|e| panic!("{e}"))
 }
 
 pub fn doc(pairs: Vec<(&str, Value)>) -> Map {

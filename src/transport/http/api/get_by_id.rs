@@ -42,6 +42,12 @@ pub fn get_by_id_controller(ctx: &mut RequestCtx) {
         return;
     }
 
+    let stamp = if cacheable {
+        cache::stamp(&[entity.as_slice()])
+    } else {
+        cache::Stamp::default()
+    };
+
     let Some(mut data) = engine::read_entity_by_id(&entity, &id) else {
         ctx.set_status_code(STATUS_NOT_FOUND);
         ctx.response.header.set("X-Elysian-Cache", "MISS");
@@ -98,7 +104,7 @@ pub fn get_by_id_controller(ctx: &mut RequestCtx) {
     };
 
     if cacheable && let Some(store) = cache::cache_store() {
-        store.set_by_id_with_deps(&entity, &id, response.clone(), &[entity.as_slice()]);
+        store.set_by_id_with_stamp(&entity, &id, response.clone(), &stamp);
     }
 
     ctx.response.header.set("Content-Type", "application/json");

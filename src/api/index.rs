@@ -1,8 +1,8 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 
+use crate::ariane::{Engine, INDEX_SORT, IndexSpec, parse_index_name};
 use crate::cache;
-use crate::datastore::{Engine, INDEX_SORT, IndexSpec, parse_index_name};
 use crate::globals;
 use crate::gocompat::strconv;
 use crate::storage;
@@ -15,6 +15,11 @@ pub fn register() {
     hooks.api_key_resolver = Some(Arc::new(resolve_api_key));
     storage::set_hooks(hooks);
     cache::set_version_of(Some(entity_version));
+    cache::set_version_key_of(Some(entity_version_key));
+}
+
+pub fn entity_version_key(entity: &[u8]) -> (u64, u64, u64) {
+    db().map_or((0, 0, 0), |e| e.version_key(entity))
 }
 
 pub fn entity_version(entity: &[u8]) -> String {

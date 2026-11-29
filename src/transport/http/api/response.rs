@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use crate::acl::{self, ReadMode};
 use crate::api::{self, ListResult};
+use crate::ariane::Doc;
 use crate::cache;
 use crate::crypto::rand;
-use crate::datastore::Doc;
 use crate::durable::FsError;
 use crate::globals;
 use crate::gocompat::errors::BoxError;
@@ -58,17 +58,26 @@ pub fn cache_deps(entity: &[u8], includes: &[u8]) -> Vec<Vec<u8>> {
     api::cache_dependencies(entity, includes, security::user_authentication_is_enabled())
 }
 
+pub fn cache_stamp(entity: &[u8], includes: &[u8]) -> cache::Stamp {
+    cache::stamp(&cache_deps(entity, includes))
+}
+
 pub(crate) fn cache_enabled() -> bool {
     globals::config().is_some_and(|cfg| cfg.api.cache.enabled)
 }
 
-pub(crate) fn store_in_cache(entity: &[u8], hash: Option<&[u8]>, body: &[u8], deps: &[Vec<u8>]) {
+pub(crate) fn store_in_cache(
+    entity: &[u8],
+    hash: Option<&[u8]>,
+    body: &[u8],
+    stamp: &cache::Stamp,
+) {
     if !cache_enabled() {
         return;
     }
 
     if let (Some(hash), Some(store)) = (hash, cache::cache_store()) {
-        store.set_with_deps(entity, hash, body.to_vec(), deps);
+        store.set_with_stamp(entity, hash, body.to_vec(), stamp);
     }
 }
 
@@ -77,7 +86,7 @@ pub fn write_count(
     count: usize,
     cache_entity: &[u8],
     hash: Option<&[u8]>,
-    deps: &[Vec<u8>],
+    stamp: &cache::Stamp,
 ) {
     let response = format!(r#"{{"count":{count}}}"#).into_bytes();
 
@@ -86,7 +95,7 @@ pub fn write_count(
     ctx.set_status_code(STATUS_OK);
     ctx.set_body(&response);
 
-    store_in_cache(cache_entity, hash, &response, deps);
+    store_in_cache(cache_entity, hash, &response, stamp);
 }
 
 type DocumentParts = (Vec<Arc<[u8]>>, usize);
@@ -109,7 +118,7 @@ pub fn write_documents(
     cache_entity: &[u8],
     hash: Option<&[u8]>,
     cache_header: bool,
-    deps: &[Vec<u8>],
+    stamp: &cache::Stamp,
 ) -> Result<(), BoxError> {
     let (parts, size) = document_bytes(docs)?;
 
@@ -157,7 +166,7 @@ pub fn write_documents(
 
     ctx.set_body(&body);
     if cacheable && let (Some(hash), Some(store)) = (hash, store) {
-        store.set_with_deps(cache_entity, hash, body, deps);
+        store.set_with_stamp(cache_entity, hash, body, stamp);
     }
 
     Ok(())

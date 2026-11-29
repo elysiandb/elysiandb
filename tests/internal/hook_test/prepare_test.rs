@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use elysiandb::api;
-use elysiandb::datastore::{IndexState, ORIGIN_HOOK};
+use elysiandb::ariane::{IndexState, ORIGIN_HOOK};
 use elysiandb::gocompat::time::Duration as GoDuration;
 use elysiandb::hook::{self, Hook};
 use elysiandb::storage;

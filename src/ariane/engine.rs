@@ -19,7 +19,7 @@ use crate::sync::{Condvar, Mutex, MutexGuard, RwLock, Ticker, WaitGroup, spawn};
 
 use super::cache::ValueCache;
 use super::checkpoint::{CheckpointState, CkptState};
-use super::entity::{DocRef, Draft, Entity, EntityState, Index, Root, Slot, decode_slot_value};
+use super::entity::{Draft, Entity, EntityState, Index, Prepared, Root, Slot, decode_slot_value};
 use super::indexkey::{IndexSpec, RefPath, key_seq, seq_key};
 use super::kv::{KvStore, ShardGuards};
 use super::migrate::MigrationReport;
@@ -33,6 +33,7 @@ pub enum Error {
     DiskFull,
     WriteFailed,
     Aborted,
+    EntityFull,
 }
 
 impl fmt::Display for Error {
@@ -44,6 +45,7 @@ impl fmt::Display for Error {
             Error::DiskFull => "disk full",
             Error::WriteFailed => "storage write failed",
             Error::Aborted => "datastore: aborted",
+            Error::EntityFull => "entity cannot hold more documents",
         })
     }
 }
@@ -55,6 +57,7 @@ pub const ERR_CLOSED: Error = Error::Closed;
 pub const ERR_CONFLICT: Error = Error::Conflict;
 pub const ERR_DISK_FULL: Error = Error::DiskFull;
 pub const ERR_WRITE_FAILED: Error = Error::WriteFailed;
+pub const ERR_ENTITY_FULL: Error = Error::EntityFull;
 
 pub fn is_error(err: &(dyn std::error::Error + 'static), target: Error) -> bool {
     errors::is(err, &target)
@@ -728,6 +731,10 @@ impl Engine {
         }
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
     fn mark_closed(&self) -> bool {
         let _g = self.close_mu.lock();
         self.closed
@@ -912,11 +919,11 @@ impl Engine {
     pub(crate) fn apply_batch(
         &self,
         recs: &[Record],
-        docs: Option<&[DocRef]>,
+        docs: Option<&[Prepared]>,
         replay: bool,
         held: &mut [(&Arc<Entity>, &mut EntityState)],
         kv_held: Option<&mut ShardGuards<'_>>,
-    ) {
+    ) -> Vec<Arc<Root>> {
         let mut names: Vec<&[u8]> = Vec::new();
         for rec in recs {
             match rec.kind {
@@ -954,7 +961,7 @@ impl Engine {
 
         let mut kv_held = kv_held;
         for (i, rec) in recs.iter().enumerate() {
-            let doc = docs.and_then(|d| d[i].clone());
+            let prepared = docs.map(|d| d[i].clone()).unwrap_or_default();
 
             match rec.kind {
                 journal::KIND_DOC_PUT
@@ -982,7 +989,9 @@ impl Engine {
 
                     let d = &mut drafts[pos];
                     match rec.kind {
-                        journal::KIND_DOC_PUT | journal::KIND_DOC_MOVE => d.put(rec, doc, replay),
+                        journal::KIND_DOC_PUT | journal::KIND_DOC_MOVE => {
+                            d.put(rec, prepared, replay)
+                        }
                         journal::KIND_DOC_DELETE => d.del(rec, replay),
                         _ => d.reset(rec),
                     }
@@ -1008,10 +1017,15 @@ impl Engine {
             }
         }
 
-        for d in drafts {
-            let released = d.publish();
-            if !released.is_empty() {
-                self.release_values(released);
+        drafts.into_iter().map(Draft::publish).collect()
+    }
+
+    pub fn version_key(&self, name: &[u8]) -> (u64, u64, u64) {
+        match self.entity(name, false) {
+            None => (self.instance, 0, 0),
+            Some(ent) => {
+                let r = ent.root.load();
+                (self.instance, r.gen_, r.version)
             }
         }
     }

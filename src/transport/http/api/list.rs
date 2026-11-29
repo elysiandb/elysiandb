@@ -12,7 +12,7 @@ use crate::transport::http::observe;
 
 use super::guard::{guard_stopped, list_entities, request_guard, send_guard_error};
 use super::pre_read::{Documents, lazy_pre_read_page};
-use super::response::{cache_deps, cache_enabled, count_planned, write_count, write_documents};
+use super::response::{cache_enabled, cache_stamp, count_planned, write_count, write_documents};
 
 pub(crate) fn hook_entity(entity: &[u8]) -> Option<&str> {
     std::str::from_utf8(entity).ok()
@@ -89,6 +89,13 @@ pub fn list_controller(ctx: &mut RequestCtx) {
         }
     }
     let hash = hash.as_ref().map(|h| h.as_slice());
+    let stamp = match hash {
+        Some(_) => cache_stamp(
+            &entity,
+            &api::merge_includes(&includes_param, &api::extract_auto_includes(&filters)),
+        ),
+        None => cache::Stamp::default(),
+    };
 
     let hooks_enabled = hooks_enabled();
     let pre_read_hooks = hooks_enabled && entity_has_pre_read_hooks(&entity);
@@ -126,7 +133,7 @@ pub fn list_controller(ctx: &mut RequestCtx) {
                 mode,
                 &current_user,
             );
-            write_count(ctx, count, &entity, hash, &cache_deps(&entity, &includes));
+            write_count(ctx, count, &entity, hash, &stamp);
             return;
         }
 
@@ -152,14 +159,7 @@ pub fn list_controller(ctx: &mut RequestCtx) {
                 return;
             }
 
-            if let Err(err) = write_documents(
-                ctx,
-                &res.docs,
-                &entity,
-                hash,
-                true,
-                &cache_deps(&entity, b""),
-            ) {
+            if let Err(err) = write_documents(ctx, &res.docs, &entity, hash, true, &stamp) {
                 observe::set_error(ctx, &err);
                 send_processing_error(ctx);
             }
@@ -177,7 +177,7 @@ pub fn list_controller(ctx: &mut RequestCtx) {
             |item: &crate::gocompat::json::Map| api::stored_filters_match_entity(item, &filters);
         let matches = |item: &crate::gocompat::json::Map| api::filters_match_entity(item, &filters);
         let candidates = api::stored_candidates(snap.as_ref(), Some(&filters), None, &includes);
-        let each = |f: &mut dyn FnMut(crate::datastore::Doc) -> bool| {
+        let each = |f: &mut dyn FnMut(crate::ariane::Doc) -> bool| {
             api::plan(ListQuery {
                 entity: &entity,
                 sort_field: &sort_field,
@@ -230,11 +230,10 @@ pub fn list_controller(ctx: &mut RequestCtx) {
         return;
     }
 
-    let includes = api::merge_includes(&includes_param, &api::extract_auto_includes(&filters));
     if count_only_param {
         let count = data.len();
         data.release();
-        write_count(ctx, count, &entity, hash, &cache_deps(&entity, &includes));
+        write_count(ctx, count, &entity, hash, &stamp);
         return;
     }
 
@@ -274,7 +273,7 @@ pub fn list_controller(ctx: &mut RequestCtx) {
     if cache_enabled()
         && let (Some(hash), Some(store)) = (hash, cache::cache_store())
     {
-        store.set_with_deps(&entity, hash, response, &cache_deps(&entity, &includes));
+        store.set_with_stamp(&entity, hash, response, &stamp);
     }
 }
 

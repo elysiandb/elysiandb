@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::backup::{self, ArchiveError, IncompleteRestoreError};
 use crate::durable::FsError;
+use crate::globals;
 use crate::gocompat::errors::BoxError;
 use crate::gocompat::json;
 use crate::gocompat::strconv;
@@ -19,6 +20,7 @@ use crate::log;
 use crate::transport::http::observe;
 
 const RESTORE_PATH: &[u8] = b"/api/restore";
+const IMPORT_PATH: &[u8] = b"/api/import";
 const BACKUP_PATH: &[u8] = b"/api/backup";
 pub const HIDDEN_BODY_HEADER: &str = "X-Elysian-Internal-Body-Length";
 const RESTORE_READ_IDLE: Duration = Duration::from_secs(5 * 60);
@@ -37,11 +39,27 @@ fn is_route(uri: &[u8], route: &[u8]) -> bool {
     uri.len() == route.len() || uri[route.len()] == b'?'
 }
 
+fn import_body_limit() -> Option<usize> {
+    let mb = globals::config()?.api.import.max_body_mb;
+    if mb <= 0 {
+        return None;
+    }
+
+    usize::try_from(mb).ok()?.checked_mul(1 << 20)
+}
+
 pub fn streaming_routes(h: &mut RequestHeader) -> RequestConfig {
     let uri = h.request_uri().to_vec();
     if h.is_get() && is_route(&uri, BACKUP_PATH) {
         return RequestConfig {
             write_timeout: Some(BACKUP_WRITE_WINDOW),
+            ..RequestConfig::default()
+        };
+    }
+
+    if h.is_post() && is_route(&uri, IMPORT_PATH) {
+        return RequestConfig {
+            max_request_body_size: import_body_limit(),
             ..RequestConfig::default()
         };
     }

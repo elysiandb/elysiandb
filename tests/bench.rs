@@ -47,7 +47,7 @@ fn config(folder: &str) -> Config {
             folder: folder.to_string(),
             shards: 64,
             crash_recovery: CrashRecoveryConfig {
-                enabled: std::env::var("ELYSIAN_BENCH_RECOVERY").as_deref() != Ok("0"),
+                enabled: Some(std::env::var("ELYSIAN_BENCH_RECOVERY").as_deref() != Ok("0")),
                 max_log_mb: 100,
             },
             ..StoreConfig::default()

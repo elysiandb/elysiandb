@@ -1,4 +1,4 @@
-use elysiandb::datastore;
+use elysiandb::ariane;
 
 use super::corpus::{Engine, shutdown_engine};
 use super::fixture::FixtureRequest;
@@ -53,7 +53,7 @@ fn folders_of_the_previous_format_are_upgraded() {
             shutdown_engine();
 
             let manifest =
-                std::fs::read_to_string(folder.join(datastore::MANIFEST_FILE)).unwrap_or_default();
+                std::fs::read_to_string(folder.join(ariane::MANIFEST_FILE)).unwrap_or_default();
             if !manifest.contains(r#""format": 2"#) {
                 panic!(
                     "{variant} round {round}: the manifest is upgraded to format 2, got {manifest}"
@@ -61,7 +61,7 @@ fn folders_of_the_previous_format_are_upgraded() {
             }
 
             let kept = matching(
-                &folder.join(datastore::LEGACY_CHECKPOINTS),
+                &folder.join(ariane::LEGACY_CHECKPOINTS),
                 "checkpoint-",
                 ".ckpt",
             );

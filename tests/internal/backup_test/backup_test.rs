@@ -43,7 +43,7 @@ impl Folders {
         let mut cfg = Config::default();
         cfg.store.folder = folder.to_string_lossy().into_owned();
         cfg.store.shards = 4;
-        cfg.store.crash_recovery.enabled = true;
+        cfg.store.crash_recovery.enabled = Some(true);
         cfg.store.crash_recovery.max_log_mb = 10;
         cfg.api.schema.enabled = true;
         cfg.api.schema.strict = true;

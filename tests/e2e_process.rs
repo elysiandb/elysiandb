@@ -436,27 +436,69 @@ fn an_interrupted_restore_is_reported_and_can_be_run_again() {
 
     let interrupted = mark.exists();
 
-    let s = start(&folder, "");
-    if interrupted && !s.log.string().contains("a restore was interrupted") {
-        panic!("an interrupted restore is reported:\n{}", s.log.string());
+    if interrupted {
+        let config = write_config(&folder, free_port(), "");
+        let refused = run_command(&config, &[]);
+        if refused.0 != Some(1) || !refused.1.contains(INTERRUPTED_RESTORE) {
+            panic!("the start after an interrupted restore is refused: {refused:?}");
+        }
+        if !mark.exists() {
+            panic!("a refused start keeps the mark");
+        }
+
+        let file = dir.path().join("archive.tar.gz");
+        write_private(&file, &archive);
+        let file = file.to_string_lossy().into_owned();
+        let restored = run_command(&config, &["restore", &file, "--force"]);
+        if restored.0 != Some(0) {
+            panic!("restore: {restored:?}");
+        }
+        if mark.exists() {
+            panic!("a finished restore leaves no mark");
+        }
     }
 
+    let s = start(&folder, "");
     let left = uploads_left(&folder);
     if !left.is_empty() {
         panic!("abandoned uploads are removed: {left:?}");
     }
 
-    let resp = s
-        .client
-        .send("POST", "/api/restore", Some("application/gzip"), &archive)
-        .unwrap_or_else(|e| panic!("{e}"));
-    let report = resp.text();
-    if resp.status != 200 || !report.contains(r#""many":10000"#) {
-        panic!("restore: {} {} {report}", resp.status, resp.reason);
-    }
-
-    if mark.exists() {
-        panic!("a finished restore leaves no mark");
+    if interrupted {
+        let (status, body) = s.fetch("GET", "/api/many/count", "", "count");
+        let body = String::from_utf8_lossy(&body).into_owned();
+        if status != 200 || !body.contains(r#""count":10000"#) {
+            panic!("count after the restore: {status} {body}");
+        }
+    } else {
+        let resp = s
+            .client
+            .send("POST", "/api/restore", Some("application/gzip"), &archive)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let report = resp.text();
+        if resp.status != 200 || !report.contains(r#""many":10000"#) {
+            panic!("restore: {} {} {report}", resp.status, resp.reason);
+        }
+        if mark.exists() {
+            panic!("a finished restore leaves no mark");
+        }
     }
     s.terminate();
+}
+
+const INTERRUPTED_RESTORE: &str =
+    "a restore was interrupted, run `elysiandb restore` again before starting";
+
+fn run_command(config: &Path, args: &[&str]) -> (Option<i32>, String) {
+    let out = std::process::Command::new(binary())
+        .arg("--config")
+        .arg(config)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .env("ELYSIANDB_ADMIN_PASSWORD", "process-test-password")
+        .output()
+        .unwrap_or_else(|e| panic!("{e}"));
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    (out.status.code(), text)
 }

@@ -18,9 +18,9 @@ pub use cmd::{
     BACKUP_COMMAND, CHANGE_PASSWORD_COMMAND, CREATE_USER_COMMAND, DELETE_USER_COMMAND,
     END_OF_INPUT, EXPORT_LEGACY_COMMAND, ExitHook, HELP_COMMAND, Handler, Input, Output,
     PrintfHook, RESET_COMMAND, RESTORE_COMMAND, ReadPasswordHook, SERVER_COMMAND, exit, flag_args,
-    get_available_commands, get_handlers, print, print_help, printf, println, read_password,
-    set_exit, set_flag_args, set_os_args, set_printf, set_read_password, set_stdin, set_stdout,
-    terminal_password, write_stderr,
+    get_available_commands, get_handlers, opens_storage, print, print_help, printf, println,
+    read_password, set_exit, set_flag_args, set_os_args, set_printf, set_read_password, set_stdin,
+    set_stdout, terminal_password, write_stderr,
 };
 pub use create_user::create_user;
 pub use delete_user::delete_user;

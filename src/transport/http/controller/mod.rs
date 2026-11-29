@@ -11,7 +11,7 @@ mod stats;
 pub use delete_key::delete_key_controller;
 pub use get_config::get_config_controller;
 pub use get_key::{GetEntry, get_key_controller};
-pub use health::health_controller;
+pub use health::{health_controller, ready_controller};
 pub use multi_get::{MultiGetEntry, multi_get_controller};
 pub use put_key::put_key_controller;
 pub use reset::reset_controller;

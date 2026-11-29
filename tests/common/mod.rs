@@ -57,3 +57,74 @@ pub fn str_field<'a>(row: &'a Value, key: &str) -> &'a str {
         .and_then(Value::as_str)
         .unwrap_or_else(|| panic!("missing string field {key} in {row:?}"))
 }
+
+fn insert_after(text: &str, open: &str, field: &str, close: &str, add: &str) -> String {
+    assert_eq!(text.matches(open).count(), 1, "one {open} in {text}");
+    let start = text.find(open).unwrap_or_else(|| unreachable!()) + open.len();
+    let at = start
+        + text[start..]
+            .find(field)
+            .unwrap_or_else(|| panic!("no {field} after {open} in {text}"));
+    let end = at
+        + text[at..]
+            .find(close)
+            .unwrap_or_else(|| panic!("no end of {field} in {text}"));
+    format!("{}{add}{}", &text[..end], &text[end..])
+}
+
+pub fn with_limit_keys(go: &str) -> String {
+    let out = insert_after(
+        go,
+        "\"HTTP\":{",
+        "\"WriteTimeoutSeconds\":",
+        "}",
+        ",\"MaxRequestBodyMB\":0,\"MaxHeaderKB\":0,\"QueueTimeoutMs\":0",
+    );
+    let out = insert_after(
+        &out,
+        "\"TCP\":{",
+        "\"WriteTimeoutSeconds\":",
+        "}",
+        ",\"MaxLineKB\":0",
+    );
+    insert_after(
+        &out,
+        "\"Response\":{",
+        "\"SpoolMB\":",
+        "}",
+        "},\"Import\":{\"MaxBodyMB\":0",
+    )
+}
+
+fn sets_crash_recovery(yaml: &[u8]) -> bool {
+    let mut probe = elysiandb::configuration::Config::default();
+    if elysiandb::yaml::unmarshal(yaml, &mut probe).is_err() {
+        return false;
+    }
+    probe.store.crash_recovery.enabled.is_some()
+}
+
+pub fn with_crash_recovery_default(go: &str, yaml: Option<&[u8]>) -> String {
+    if yaml.is_some_and(sets_crash_recovery) {
+        return go.to_string();
+    }
+    let off = "\"CrashRecovery\":{\"Enabled\":false";
+    assert_eq!(
+        go.matches(off).count(),
+        1,
+        "one unset crash recovery in {go}"
+    );
+    go.replacen(off, "\"CrashRecovery\":{\"Enabled\":true", 1)
+}
+
+pub fn crash_recovery_unset(yaml: &[u8]) -> bool {
+    !sets_crash_recovery(yaml)
+}
+
+pub fn with_crash_recovery_shown(go: &str, unset: bool) -> String {
+    if !unset {
+        return go.to_string();
+    }
+    go.replace("\"crash_recovery\":false", "\"crash_recovery\":true")
+        .replace("crash_recovery=false", "crash_recovery=true")
+}

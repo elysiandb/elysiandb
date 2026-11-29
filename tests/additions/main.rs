@@ -2,13 +2,30 @@
 mod tempdir;
 
 mod adminui;
+mod allocation;
+mod answers;
+mod batch;
 mod boot;
+mod build;
 mod cache;
+mod cached;
+mod checkpoint;
+mod checks;
+mod clients;
+mod commit;
 mod hook;
 mod http_hook;
+mod limits;
+mod pages;
+mod ready;
+mod restore;
 mod schema;
+mod segments;
 mod storage;
+mod streams;
 mod tcp_routing;
+mod workers;
+mod writes;
 
 use elysiandb::sync::{Mutex, MutexGuard};
 

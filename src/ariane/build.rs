@@ -244,12 +244,17 @@ impl Engine {
             search_job.map(|_| BTreeMap::new());
 
         let mut docs = 0usize;
+        let mut interrupted = false;
         let view =
             super::engine::Snapshot::new(self.arc(), Some(ent.clone()), snap.clone(), &ent.name);
         view.scan_values(|d, raw| {
             let seq = d.seq();
             let doc: DocRef = match raw {
                 Ok(b) => decode_doc(b),
+                Err(err) if super::engine::is_error(err.as_ref(), Error::Closed) => {
+                    interrupted = true;
+                    return false;
+                }
                 Err(_) => None,
             };
             let doc = doc.as_deref();
@@ -303,6 +308,11 @@ impl Engine {
             docs += 1;
             true
         });
+
+        if interrupted {
+            self.abandon_pass(ent, pass, &jobs);
+            return false;
+        }
 
         let mut trees: Vec<Tree> = Vec::with_capacity(jobs.len());
         for (i, list) in keys.iter_mut().enumerate() {

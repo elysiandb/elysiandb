@@ -3,7 +3,7 @@ use std::sync::{Arc, Weak};
 
 use talos::ast::{Expression, Node, Property, walk_nodes};
 
-use crate::datastore::{Engine, INDEX_BITMAP, INDEX_FILTER, IndexSpec, ORIGIN_HOOK};
+use crate::ariane::{Engine, INDEX_BITMAP, INDEX_FILTER, IndexSpec, ORIGIN_HOOK};
 use crate::engine;
 use crate::query::Filters;
 use crate::storage;

@@ -1,5 +1,5 @@
 use crate::acl;
-use crate::api::{self, ByteFields, WriteSimulation, encode_document};
+use crate::api::{self, ByteFields, encode_document};
 use crate::cache;
 use crate::engine;
 use crate::globals;
@@ -20,7 +20,11 @@ pub fn create_controller(ctx: &mut RequestCtx) {
     let entity = ctx.param("entity").to_vec();
     let body = ctx.post_body().to_vec();
 
-    let nested_types = nested_entity_types_in_body(&body);
+    let decoded = json::unmarshal_value(&body);
+    let nested_types = match &decoded {
+        Ok(data) => api::nested_entity_types(data),
+        Err(_) => Vec::new(),
+    };
     if references_core_entity(&nested_types) {
         send_core_entity_forbidden(ctx);
         return;
@@ -28,9 +32,9 @@ pub fn create_controller(ctx: &mut RequestCtx) {
 
     if strict_schema()
         && schema::is_manual_schema(&entity, None)
-        && let Ok(tmp) = json::unmarshal_value(&body)
+        && let Ok(tmp) = &decoded
     {
-        if let Value::Object(obj) = &tmp {
+        if let Value::Object(obj) = tmp {
             let errs = schema::validate_entity(&entity, obj, None);
             if !errs.is_empty() {
                 send_validation_errors(ctx, &errs);
@@ -39,7 +43,7 @@ pub fn create_controller(ctx: &mut RequestCtx) {
             }
         }
 
-        if let Value::Array(arr) = &tmp {
+        if let Value::Array(arr) = tmp {
             for it in arr {
                 if let Value::Object(obj) = it {
                     let errs = schema::validate_entity(&entity, obj, None);
@@ -159,10 +163,7 @@ fn handle_entity_list(ctx: &mut RequestCtx, entity: &[u8], body: &[u8]) -> bool 
         fields.apply(item);
     }
 
-    let (mut validation_errors, valid) = simulate_list_write(entity, &list);
-    if valid {
-        validation_errors = engine::write_list_of_entities_bytes(entity, &mut list, &fields);
-    }
+    let validation_errors = engine::write_list_of_entities_bytes(entity, &mut list, &fields);
 
     if has_validation_errors(&validation_errors) {
         send_list_validation_errors(ctx, &validation_errors);
@@ -183,21 +184,6 @@ fn handle_entity_list(ctx: &mut RequestCtx, entity: &[u8], body: &[u8]) -> bool 
     ctx.set_body(response);
 
     true
-}
-
-fn simulate_list_write(entity: &[u8], list: &[Map]) -> (Vec<Vec<ValidationError>>, bool) {
-    let mut simulation = WriteSimulation::new(
-        Box::new(engine::get_entity_schema),
-        Box::new(engine::read_entity_by_id),
-    );
-
-    let validation_errors: Vec<Vec<ValidationError>> = list
-        .iter()
-        .map(|item| simulation.write(entity, item))
-        .collect();
-
-    let valid = !has_validation_errors(&validation_errors);
-    (validation_errors, valid)
 }
 
 fn has_validation_errors(validation_errors: &[Vec<ValidationError>]) -> bool {

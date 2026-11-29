@@ -38,9 +38,9 @@ pub use composite::{
     IRREGULAR_KEY, add_irregular, composite_keys, composite_prefix, composite_spec, irregular_count,
 };
 pub use engine::{
-    Doc, ERR_CLOSED, ERR_CONFLICT, ERR_DISK_FULL, ERR_LOCKED, ERR_WRITE_FAILED, Engine, Error,
-    FreeSpaceProbe, IndexView, KvExpiredHook, LOCK_FILE, LOG_FOLDER, MANIFEST_FILE, NotAnObject,
-    Options, Snapshot, StopToken, is_error, open, prefix_end,
+    Doc, ERR_CLOSED, ERR_CONFLICT, ERR_DISK_FULL, ERR_ENTITY_FULL, ERR_LOCKED, ERR_WRITE_FAILED,
+    Engine, Error, FreeSpaceProbe, IndexView, KvExpiredHook, LOCK_FILE, LOG_FOLDER, MANIFEST_FILE,
+    NotAnObject, Options, Snapshot, StopToken, is_error, open, prefix_end,
 };
 pub use entity::{Slot, decode_doc, decode_map, decode_slot_value, encode_slot};
 pub use indexkey::{

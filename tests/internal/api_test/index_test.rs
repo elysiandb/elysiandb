@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use elysiandb::api::{self, ListQuery};
-use elysiandb::datastore::Doc;
+use elysiandb::ariane::Doc;
 use elysiandb::globals;
 use elysiandb::gocompat::json::{Map, Value};
 use elysiandb::gocompat::rand::{self, Rand};

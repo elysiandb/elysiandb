@@ -6,8 +6,8 @@ use std::net::{
     IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs,
 };
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
 use std::time::{Duration as StdDuration, Instant};
 
 use crate::globals;
@@ -35,7 +35,6 @@ const SOCKET_BUFFER: libc::c_int = 256 << 10;
 const KEEP_ALIVE_IDLE: libc::c_int = 120;
 const KEEP_ALIVE_INTERVAL: libc::c_int = 15;
 const KEEP_ALIVE_COUNT: libc::c_int = 9;
-const WORKER_STACK: usize = 512 << 10;
 
 pub const LINE_TOO_LONG: &str = "line longer than 131072 bytes";
 pub const CLOSED_BY_CLIENT: &str = "connection closed by the client";
@@ -58,10 +57,12 @@ static LISTENER: Mutex<Option<Arc<Listening>>> = Mutex::new(None);
 static CONNS: WaitGroup = WaitGroup::new();
 static OPEN: Mutex<Option<HashMap<u64, Arc<TcpStream>>>> = Mutex::new(None);
 static NEXT_CONN: AtomicU64 = AtomicU64::new(0);
-static WORKERS: OnceLock<Pool> = OnceLock::new();
-
 fn workers() -> &'static Pool {
-    WORKERS.get_or_init(|| Pool::new("tcp-worker", WORKER_STACK))
+    crate::httpd::pool()
+}
+
+pub fn tcp_worker_threads() -> usize {
+    workers().threads()
 }
 
 #[derive(Debug)]
@@ -329,6 +330,7 @@ pub fn init_tcp() {
         local,
         poller: poller.clone(),
     });
+    workers();
     *LISTENER.lock() = Some(listening.clone());
 
     {
@@ -495,7 +497,11 @@ impl Listening {
     }
 
     fn serve(&self, mut conn: Connection) {
-        match conn.advance() {
+        let next = {
+            let _settle = Settle(conn.id);
+            conn.advance()
+        };
+        match next {
             Next::Wait => self.park(conn),
             Next::Close => conn.finish(),
         }
@@ -511,7 +517,7 @@ impl Host<Connection> for Listening {
         !self.accepting.load(Ordering::SeqCst) && CONNS.count() == 0
     }
 
-    fn expired(&self, conn: Connection) {
+    fn expired(self: &Arc<Self>, conn: Connection) {
         if !STOPPING.load(Ordering::SeqCst) {
             read_error(&conn.addr, ReadError::Timeout);
         }
@@ -524,7 +530,19 @@ impl Host<Connection> for Listening {
 
     fn ready(self: &Arc<Self>, conn: Connection) {
         let listening = self.clone();
-        workers().submit(Box::new(move || listening.serve(conn)));
+        workers().submit(Box::new(move |_| listening.serve(conn)), false, None);
+    }
+}
+
+struct Settle(u64);
+
+impl Drop for Settle {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            unregister(self.0);
+            metrics::tcp_connection_closed();
+            CONNS.done();
+        }
     }
 }
 
@@ -700,7 +718,7 @@ impl Connection {
 enum ReadError {
     Eof,
     Timeout,
-    BufferFull,
+    BufferFull(usize),
     Io(io::Error),
 }
 
@@ -708,6 +726,11 @@ struct LineReader {
     buf: Vec<u8>,
     start: usize,
     end: usize,
+    limit: usize,
+}
+
+fn line_limit() -> usize {
+    super::server::scaled_or(config().server.tcp.max_line_kb, 1 << 10, BUFFER_SIZE)
 }
 
 impl LineReader {
@@ -716,6 +739,7 @@ impl LineReader {
             buf: Vec::new(),
             start: 0,
             end: 0,
+            limit: line_limit(),
         }
     }
 
@@ -734,9 +758,9 @@ impl LineReader {
                 return Ok(Some(line));
             }
 
-            if self.end - self.start == BUFFER_SIZE {
+            if self.end - self.start == self.limit {
                 self.start = self.end;
-                return Err(ReadError::BufferFull);
+                return Err(ReadError::BufferFull(self.limit));
             }
 
             if self.start > 0 {
@@ -752,7 +776,7 @@ impl LineReader {
             }
 
             if self.buf.is_empty() {
-                self.buf = vec![0u8; BUFFER_SIZE];
+                self.buf = vec![0u8; self.limit];
             }
 
             match stream.read(&mut self.buf[self.end..]) {
@@ -930,7 +954,12 @@ fn read_error(addr: &str, err: ReadError) {
     match err {
         ReadError::Eof => connection_ended("read", addr, CLOSED_BY_CLIENT),
         ReadError::Timeout => connection_ended("read", addr, READ_TIMED_OUT),
-        ReadError::BufferFull => connection_failed("read", addr, LINE_TOO_LONG),
+        ReadError::BufferFull(limit) if limit == BUFFER_SIZE => {
+            connection_failed("read", addr, LINE_TOO_LONG)
+        }
+        ReadError::BufferFull(limit) => {
+            connection_failed("read", addr, &format!("line longer than {limit} bytes"))
+        }
         ReadError::Io(e) => io_error("read", addr, &e),
     }
 }

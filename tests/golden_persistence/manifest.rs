@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use elysiandb::datastore::{
+use elysiandb::ariane::{
     self, MANIFEST_FORMAT, MANIFEST_FORMAT_PAGES, Manifest, ManifestEntity, ManifestIndex,
     PageRoot, RefPath,
 };
@@ -145,7 +145,7 @@ fn manifest_parsing_matches_go() {
     for row in rows {
         let name = string(row, "name");
         let input = common::unhex(string(row, "hex"));
-        let got = datastore::parse_manifest(&input);
+        let got = ariane::parse_manifest(&input);
         if let Some(Value::String(accepted)) = row.get("accepted") {
             let m = got.unwrap_or_else(|e| panic!("{name}: {e}"));
             let again = json::marshal(&m).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -202,7 +202,7 @@ fn manifest_parsing_matches_go() {
         ),
     ];
     for (input, want) in exact {
-        let err = datastore::parse_manifest(input).expect_err("rejected");
+        let err = ariane::parse_manifest(input).expect_err("rejected");
         assert_eq!(err.to_string(), want);
     }
 }

@@ -1,5 +1,5 @@
 use elysiandb::api;
-use elysiandb::datastore::element_string;
+use elysiandb::ariane::element_string;
 use elysiandb::docpath;
 use elysiandb::gocompat::json::Value;
 use elysiandb::gocompat::strconv::{self, ErrorKind};

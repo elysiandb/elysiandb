@@ -25,7 +25,7 @@ use super::list::{
     hook_request, hooks_enabled,
 };
 use super::pre_read::{Documents, lazy_pre_read_page};
-use super::response::{cache_deps, cache_enabled, count_planned, write_count, write_documents};
+use super::response::{cache_enabled, cache_stamp, count_planned, write_count, write_documents};
 
 json_struct! {
     #[derive(Default)]
@@ -238,6 +238,10 @@ pub fn query_controller(ctx: &mut RequestCtx) {
         }
     }
     let hash = hash.as_ref().map(|h| h.as_slice());
+    let stamp = match hash {
+        Some(_) => cache_stamp(&entity, b""),
+        None => cache::Stamp::default(),
+    };
 
     let filter = match parse_filter_node(payload.filters.as_ref()) {
         Ok(filter) => filter,
@@ -279,7 +283,7 @@ pub fn query_controller(ctx: &mut RequestCtx) {
             }
             let paged = q.offset > 0 || q.limit > 0 || !q.ordered_sorts().is_empty();
             let count = count_planned(&res, paged, mode, &current_user);
-            write_count(ctx, count, &entity, hash, &cache_deps(&entity, b""));
+            write_count(ctx, count, &entity, hash, &stamp);
             return;
         }
 
@@ -290,14 +294,7 @@ pub fn query_controller(ctx: &mut RequestCtx) {
                 return;
             }
 
-            if let Err(err) = write_documents(
-                ctx,
-                &res.docs,
-                &entity,
-                hash,
-                false,
-                &cache_deps(&entity, b""),
-            ) {
+            if let Err(err) = write_documents(ctx, &res.docs, &entity, hash, false, &stamp) {
                 observe::set_error(ctx, &err);
                 ctx.set_status_code(STATUS_INTERNAL_SERVER_ERROR);
             }
@@ -322,7 +319,7 @@ pub fn query_controller(ctx: &mut RequestCtx) {
             |item: &Map| api::apply_stored_query_filter(vec![item.clone()], &q.filter).len() == 1;
         let matches = |item: &Map| api::query_filter_matches_entity(&q.filter, item);
         let candidates = api::stored_candidates(snap.as_ref(), None, Some(&q.filter), b"");
-        let each = |f: &mut dyn FnMut(crate::datastore::Doc) -> bool| {
+        let each = |f: &mut dyn FnMut(crate::ariane::Doc) -> bool| {
             let _ = api::stream_query_guarded(&all, Some(&guard), snap.clone(), f);
         };
         let data = lazy_pre_read_page(
@@ -345,7 +342,10 @@ pub fn query_controller(ctx: &mut RequestCtx) {
             &hooks,
             post_read_hooks,
             &fields,
-            hash,
+            Cached {
+                hash,
+                stamp: &stamp,
+            },
         );
         return;
     }
@@ -367,7 +367,23 @@ pub fn query_controller(ctx: &mut RequestCtx) {
         data = data.pre_read(&hooks, hook_name);
     }
 
-    finish_query(ctx, &payload, data, &hooks, post_read_hooks, &fields, hash);
+    finish_query(
+        ctx,
+        &payload,
+        data,
+        &hooks,
+        post_read_hooks,
+        &fields,
+        Cached {
+            hash,
+            stamp: &stamp,
+        },
+    );
+}
+
+struct Cached<'a> {
+    hash: Option<&'a [u8]>,
+    stamp: &'a cache::Stamp,
 }
 
 fn finish_query(
@@ -377,8 +393,9 @@ fn finish_query(
     hooks: &Request,
     post_read_hooks: bool,
     fields: &[Vec<u8>],
-    hash: Option<&[u8]>,
+    cached: Cached<'_>,
 ) {
+    let Cached { hash, stamp } = cached;
     let guard = request_guard(ctx);
     if guard_stopped(ctx, &guard) {
         data.release();
@@ -389,7 +406,7 @@ fn finish_query(
     if payload.count_only {
         let count = data.len();
         data.release();
-        write_count(ctx, count, entity, hash, &cache_deps(entity, b""));
+        write_count(ctx, count, entity, hash, stamp);
         return;
     }
 
@@ -424,7 +441,7 @@ fn finish_query(
     if cache_enabled()
         && let (Some(hash), Some(store)) = (hash, cache::cache_store())
     {
-        store.set_with_deps(entity, hash, response_body, &cache_deps(entity, b""));
+        store.set_with_stamp(entity, hash, response_body, stamp);
     }
 }
 

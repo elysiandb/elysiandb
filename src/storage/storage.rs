@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwapOption;
 
+use crate::ariane::{self, Engine};
 use crate::configuration::Config;
-use crate::datastore::{self, Engine};
 use crate::globals;
 use crate::gocompat::errors::{self, BoxError};
 use crate::gocompat::json::Map;
@@ -49,9 +49,10 @@ pub struct Hooks {
     pub value_cache_bytes: Option<CacheBytes>,
     pub page_cache_bytes: Option<CacheBytes>,
     pub dirty_flush_bytes: Option<CacheBytes>,
-    pub free_space_probe: Option<datastore::FreeSpaceProbe>,
+    pub free_space_probe: Option<ariane::FreeSpaceProbe>,
     pub api_key_resolver: Option<ApiKeyResolver>,
     pub get_json_by_key: Option<GetJsonByKey>,
+    pub fs: Option<Arc<dyn crate::durable::Fs>>,
 }
 
 static HOOKS: RwLock<Hooks> = RwLock::new(Hooks {
@@ -61,6 +62,7 @@ static HOOKS: RwLock<Hooks> = RwLock::new(Hooks {
     free_space_probe: None,
     api_key_resolver: None,
     get_json_by_key: None,
+    fs: None,
 });
 
 pub fn hooks() -> Hooks {
@@ -87,9 +89,9 @@ fn seconds(n: i64) -> Duration {
     Duration::from_nanos(ns as u64)
 }
 
-pub fn options(cfg: &Config, mode: OpenMode) -> datastore::Options {
+pub fn options(cfg: &Config, mode: OpenMode) -> ariane::Options {
     let mut durability = journal::Mode::Background;
-    if cfg.store.crash_recovery.enabled {
+    if cfg.store.crash_recovery.recovers() {
         durability = journal::Mode::Write;
     }
 
@@ -104,7 +106,7 @@ pub fn options(cfg: &Config, mode: OpenMode) -> datastore::Options {
     let dirty_flush_bytes = dirty_flush_bytes(cfg);
     let min_free_bytes = min_free_bytes(cfg);
 
-    datastore::Options {
+    ariane::Options {
         folder: PathBuf::from(&cfg.store.folder),
         shards: cfg.store.shards,
         durability,
@@ -121,14 +123,15 @@ pub fn options(cfg: &Config, mode: OpenMode) -> datastore::Options {
         dirty_flush_bytes,
         index_workers: cfg.api.index.workers,
         background: mode == OpenMode::Server,
-        legacy_recovery: cfg.store.crash_recovery.enabled,
+        legacy_recovery: cfg.store.crash_recovery.replays_legacy_logs(),
         on_kv_expired: Some(Arc::new(|n: usize| {
             metrics::kv_expired(i64::try_from(n).unwrap_or(i64::MAX))
         })),
         on_write_error: Some(Arc::new(report_write_error)),
         min_free_bytes,
         free_space: HOOKS.read().free_space_probe.clone(),
-        ..datastore::Options::default()
+        fs: HOOKS.read().fs.clone(),
+        ..ariane::Options::default()
     }
 }
 
@@ -146,7 +149,7 @@ fn min_free_bytes(cfg: &Config) -> i64 {
     cfg.store.min_free_disk_mb << 20
 }
 
-pub fn write_refusal() -> Option<datastore::Error> {
+pub fn write_refusal() -> Option<ariane::Error> {
     if let Some(e) = CURRENT.load_full() {
         return e.write_refusal();
     }
@@ -250,7 +253,7 @@ pub fn open(mode: OpenMode) -> Result<(), BoxError> {
         CURRENT.store(None);
     }
 
-    let e = datastore::open(options(&current_config(), mode))?;
+    let e = ariane::open(options(&current_config(), mode))?;
 
     CURRENT.store(Some(e.clone()));
 

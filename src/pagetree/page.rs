@@ -1,12 +1,22 @@
+use std::collections::HashMap;
 use std::error::Error as StdError;
 use std::fmt;
-use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use arc_swap::{ArcSwapOption, Guard};
-
 use crate::gocompat::errors::{self, BoxError};
+use crate::log::{self, Logger};
+use crate::sync::{Mutex, RwLock};
+
+const PAGES_LOG: Logger = log::for_component("storage");
+
+fn written_page(msg: &str) {
+    if std::thread::panicking() {
+        PAGES_LOG.error(msg, &[]);
+        return;
+    }
+    std::panic::panic_any(msg.to_string());
+}
 
 pub(super) const MAX_ENTRIES: usize = 64;
 pub(super) const MIN_ENTRIES: usize = 16;
@@ -29,9 +39,24 @@ pub const ERR_CORRUPT_PAGE: CorruptPage = CorruptPage;
 
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 
+type Private = HashMap<usize, (Arc<Ref>, Arc<Page>)>;
+
 struct TokenInner {
     id: u64,
     frozen: AtomicBool,
+    private: Mutex<Private>,
+}
+
+fn publish(pages: Private) {
+    for (_, (r, p)) in pages {
+        r.set(p);
+    }
+}
+
+impl Drop for TokenInner {
+    fn drop(&mut self) {
+        publish(std::mem::take(self.private.get_mut()));
+    }
 }
 
 #[derive(Clone)]
@@ -42,11 +67,45 @@ impl Token {
         Token(Arc::new(TokenInner {
             id: NEXT_TOKEN.fetch_add(1, Ordering::Relaxed),
             frozen: AtomicBool::new(false),
+            private: Mutex::new(HashMap::new()),
         }))
     }
 
     pub fn freeze(&self) {
         self.0.frozen.store(true, Ordering::SeqCst);
+        self.publish();
+    }
+
+    pub(super) fn publish(&self) {
+        let pages = std::mem::take(&mut *self.0.private.lock());
+        publish(pages);
+    }
+
+    pub(super) fn keep(&self, r: &Arc<Ref>, p: Arc<Page>) {
+        if r.id() != 0 {
+            written_page("pagetree: a written page is kept by a batch");
+            return;
+        }
+        self.0
+            .private
+            .lock()
+            .insert(Arc::as_ptr(r) as usize, (r.clone(), p));
+    }
+
+    pub(super) fn take(&self, r: &Arc<Ref>) -> Option<Arc<Page>> {
+        self.0
+            .private
+            .lock()
+            .remove(&(Arc::as_ptr(r) as usize))
+            .map(|(_, p)| p)
+    }
+
+    pub(super) fn peek(&self, r: &Arc<Ref>) -> Option<Arc<Page>> {
+        self.0
+            .private
+            .lock()
+            .get(&(Arc::as_ptr(r) as usize))
+            .map(|(_, p)| p.clone())
     }
 
     pub(super) fn active(&self) -> bool {
@@ -77,7 +136,7 @@ pub struct Ref {
     id: AtomicU64,
     size: AtomicU32,
     pub(super) hot: AtomicBool,
-    pub(super) mem: ArcSwapOption<Page>,
+    mem: RwLock<Option<Arc<Page>>>,
 }
 
 impl Ref {
@@ -90,7 +149,7 @@ impl Ref {
             id: AtomicU64::new(0),
             size: AtomicU32::new(0),
             hot: AtomicBool::new(false),
-            mem: ArcSwapOption::new(Some(p)),
+            mem: RwLock::new(Some(p)),
         })
     }
 
@@ -99,7 +158,7 @@ impl Ref {
             id: AtomicU64::new(id),
             size: AtomicU32::new(size),
             hot: AtomicBool::new(false),
-            mem: ArcSwapOption::empty(),
+            mem: RwLock::new(None),
         })
     }
 
@@ -116,7 +175,7 @@ impl Ref {
     }
 
     pub fn resident(&self) -> Option<Arc<Page>> {
-        self.mem.load_full()
+        self.mem.read().clone()
     }
 
     pub fn persisted(&self, id: u64, size: u32) {
@@ -125,12 +184,13 @@ impl Ref {
     }
 
     pub fn attach(&self, p: Arc<Page>) -> Arc<Page> {
-        let prev = self
-            .mem
-            .compare_and_swap(ptr::null::<Page>(), Some(p.clone()));
-        match &*prev {
-            None => p,
+        let mut g = self.mem.write();
+        match &*g {
             Some(cur) => cur.clone(),
+            None => {
+                *g = Some(p.clone());
+                p
+            }
         }
     }
 
@@ -139,20 +199,33 @@ impl Ref {
             return false;
         }
 
-        self.mem.swap(None).is_some()
+        let old = self.mem.write().take();
+        old.is_some()
     }
 
     pub fn replace(&self, old: &Arc<Page>, next: Arc<Page>) -> bool {
-        let current = Arc::as_ptr(old);
-        let prev = self.mem.compare_and_swap(current, Some(next));
-        match &*prev {
-            Some(p) => ptr::eq(Arc::as_ptr(p), current),
-            None => false,
-        }
+        let prev = {
+            let mut g = self.mem.write();
+            match &*g {
+                Some(p) if Arc::ptr_eq(p, old) => g.replace(next),
+                _ => return false,
+            }
+        };
+        drop(prev);
+        true
     }
 
-    pub(super) fn load(&self) -> Guard<Option<Arc<Page>>> {
-        self.mem.load()
+    pub(super) fn set(&self, p: Arc<Page>) {
+        if self.id() != 0 {
+            written_page("pagetree: a written page is replaced by a batch");
+            return;
+        }
+        let prev = self.mem.write().replace(p);
+        drop(prev);
+    }
+
+    pub(super) fn take(&self) -> Option<Arc<Page>> {
+        self.mem.write().take()
     }
 }
 
@@ -161,7 +234,7 @@ impl fmt::Debug for Ref {
         f.debug_struct("Ref")
             .field("id", &self.id())
             .field("size", &self.size())
-            .field("resident", &self.mem.load().is_some())
+            .field("resident", &self.mem.read().is_some())
             .finish()
     }
 }

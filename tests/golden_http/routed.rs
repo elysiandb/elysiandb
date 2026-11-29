@@ -91,6 +91,12 @@ const D17_REMOVED: [&str; 2] = ["gc_pause_p99_ms", "gc_cycles_rps"];
 
 const D17_PPROF: &str = ",\"Pprof\":{\"Enabled\":false}";
 
+const DECIDED_STATUS: [(&str, &str, &str); 1] = [(
+    "095-admin-dotdot-panic",
+    "HTTP/1.1 500 Internal Server Error\r\n",
+    "HTTP/1.1 404 Not Found\r\n",
+)];
+
 static INDEX: Once = Once::new();
 
 static FREE_SPACE: AtomicI64 = AtomicI64::new(1 << 40);
@@ -321,7 +327,15 @@ fn compare(case: &Case, norm: &mut Normalizer, raw: &[u8], closed: bool, logs: &
     }
     let text = String::from_utf8_lossy(&want).into_owned();
     if text.contains(D17_PPROF) {
-        want = text.replace(D17_PPROF, "").into_bytes();
+        let body = text.replace(D17_PPROF, "");
+        want = common::with_limit_keys(&body).into_bytes();
+    }
+    for (id, before, after) in DECIDED_STATUS {
+        if case.id == id {
+            want = String::from_utf8_lossy(&want)
+                .replacen(before, after, 1)
+                .into_bytes();
+        }
     }
     let got = norm.normalize(raw, case.head, &case.compare);
     assert_eq!(

@@ -41,6 +41,7 @@ pub struct RequestCtx {
     wall_time: SystemTime,
     hijack_handler: Option<HijackHandler>,
     hijack_no_response: bool,
+    authenticated: bool,
 }
 
 impl Default for RequestCtx {
@@ -76,6 +77,7 @@ impl RequestCtx {
             wall_time: SystemTime::now(),
             hijack_handler: None,
             hijack_no_response: false,
+            authenticated: false,
         }
     }
 
@@ -114,6 +116,15 @@ impl RequestCtx {
         self.user_values.clear();
         self.hijack_handler = None;
         self.hijack_no_response = false;
+        self.authenticated = false;
+    }
+
+    pub fn set_authenticated(&mut self) {
+        self.authenticated = true;
+    }
+
+    pub fn authenticated(&self) -> bool {
+        self.authenticated
     }
 
     pub fn set_user_value<T: Any + Send>(&mut self, key: impl Into<String>, value: T) {

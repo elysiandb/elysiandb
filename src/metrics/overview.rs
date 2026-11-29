@@ -292,7 +292,7 @@ pub fn current_instance() -> Instance {
         ("cache", cfg.api.cache.enabled),
         ("hooks", cfg.api.hooks.enabled),
         ("schema", cfg.api.schema.enabled),
-        ("crash_recovery", cfg.store.crash_recovery.enabled),
+        ("crash_recovery", cfg.store.crash_recovery.recovers()),
         ("admin_ui", cfg.admin_ui.enabled),
         ("stats", cfg.stats.enabled),
         ("prometheus", cfg.monitoring.prometheus.enabled),

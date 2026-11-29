@@ -1,5 +1,5 @@
 use crate::common;
-use elysiandb::datastore::{self, Slot, SortInput};
+use elysiandb::ariane::{self, Slot, SortInput};
 use elysiandb::gocompat::json::Value;
 use elysiandb::gocompat::time::Time;
 use elysiandb::journal::Location;
@@ -53,23 +53,23 @@ fn golden_primitives() {
             "AppendNumber" => {
                 let bits = u64::from_str_radix(s(row, "in"), 16).unwrap_or_default();
                 let mut out = Vec::new();
-                datastore::append_number(&mut out, f64::from_bits(bits));
+                ariane::append_number(&mut out, f64::from_bits(bits));
                 assert_eq!(common::hex(&out), s(row, "out"), "{row:?}");
             }
             "AppendTime" => {
                 let input = row.get("in").unwrap_or_else(|| panic!("{row:?}"));
                 let t = Time::from_unix(i(input, "unix"), i(input, "nanos"));
                 let mut out = Vec::new();
-                datastore::append_time(&mut out, &t);
+                ariane::append_time(&mut out, &t);
                 assert_eq!(common::hex(&out), s(row, "out"), "{row:?}");
             }
             "AppendEscaped" | "AppendTerminated" | "CompositePrefix" => {
                 let input = common::unhex(s(row, "in"));
                 let mut out = Vec::new();
                 match f {
-                    "AppendEscaped" => datastore::append_escaped(&mut out, &input),
-                    "AppendTerminated" => datastore::append_terminated(&mut out, &input),
-                    _ => out = datastore::composite_prefix(&input),
+                    "AppendEscaped" => ariane::append_escaped(&mut out, &input),
+                    "AppendTerminated" => ariane::append_terminated(&mut out, &input),
+                    _ => out = ariane::composite_prefix(&input),
                 }
                 assert_eq!(common::hex(&out), s(row, "out"), "{row:?}");
             }
@@ -89,13 +89,13 @@ fn golden_primitives() {
                     other => panic!("unknown SortValueKey input {other}"),
                 };
                 assert_eq!(
-                    common::hex(&datastore::sort_value_key(input)),
+                    common::hex(&ariane::sort_value_key(input)),
                     s(row, "out"),
                     "{row:?}"
                 );
             }
             "prefixEnd" => {
-                let got = datastore::prefix_end(&common::unhex(s(row, "in")));
+                let got = ariane::prefix_end(&common::unhex(s(row, "in")));
                 match row.get("out") {
                     Some(Value::Null) => assert!(got.is_none(), "{row:?}"),
                     Some(Value::String(w)) => {
@@ -106,42 +106,37 @@ fn golden_primitives() {
             }
             "seqKey" => {
                 let seq = i(row, "in") as u32;
-                assert_eq!(common::hex(&datastore::seq_key(seq)), s(row, "out"));
+                assert_eq!(common::hex(&ariane::seq_key(seq)), s(row, "out"));
             }
             "postingKey" => {
                 let input = row.get("in").unwrap_or_else(|| panic!("{row:?}"));
-                let k = datastore::posting_key(i(input, "gram") as u32, i(input, "chunk") as u32);
+                let k = ariane::posting_key(i(input, "gram") as u32, i(input, "chunk") as u32);
                 assert_eq!(common::hex(&k), s(row, "out"), "{row:?}");
             }
             "bitmapKey" => {
                 let input = row.get("in").unwrap_or_else(|| panic!("{row:?}"));
-                let k =
-                    datastore::bitmap_key(s(input, "value").as_bytes(), i(input, "chunk") as u32);
+                let k = ariane::bitmap_key(s(input, "value").as_bytes(), i(input, "chunk") as u32);
                 assert_eq!(common::hex(&k), s(row, "out"), "{row:?}");
             }
             "encodeSlot" => {
                 let input = row.get("in").unwrap_or_else(|| panic!("{row:?}"));
                 let sl = slot_of(input);
                 let mut enc = Vec::new();
-                datastore::encode_slot(&mut enc, &sl);
+                ariane::encode_slot(&mut enc, &sl);
                 assert_eq!(common::hex(&enc), s(row, "out"), "{row:?}");
-                let d = datastore::decode_slot_value(sl.seq, &enc);
+                let d = ariane::decode_slot_value(sl.seq, &enc);
                 let want = slot_of(row.get("decoded").unwrap_or_else(|| panic!("{row:?}")));
                 assert_eq!(slot_json(&d), slot_json(&want), "{row:?}");
             }
             "decodeSlotValue" => {
-                let d = datastore::decode_slot_value(9, &common::unhex(s(row, "in")));
+                let d = ariane::decode_slot_value(9, &common::unhex(s(row, "in")));
                 let want = slot_of(row.get("decoded").unwrap_or_else(|| panic!("{row:?}")));
                 assert_eq!(slot_json(&d), slot_json(&want), "{row:?}");
             }
             "addIrregular" => {
-                tree = datastore::add_irregular(tree, i(row, "in"));
-                let got = tree.get(datastore::IRREGULAR_KEY);
-                assert_eq!(
-                    datastore::irregular_count(&tree),
-                    i(row, "count"),
-                    "{row:?}"
-                );
+                tree = ariane::add_irregular(tree, i(row, "in"));
+                let got = tree.get(ariane::IRREGULAR_KEY);
+                assert_eq!(ariane::irregular_count(&tree), i(row, "count"), "{row:?}");
                 assert_eq!(
                     got.is_some(),
                     row.get("present").and_then(Value::as_bool).unwrap_or(false),

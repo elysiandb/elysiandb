@@ -533,7 +533,7 @@ fn status_line(raw: &[u8]) -> String {
 }
 
 #[test]
-fn test_import_with_a_null_document_stops_like_go() {
+fn test_import_with_a_null_document_imports_nothing() {
     let requests = [
         request("POST", b"/api/b", r#"{"id":"b1"}"#),
         request("POST", b"/api/import", r#"{"a":[{"id":"x"}],"b":[null]}"#),
@@ -548,28 +548,22 @@ fn test_import_with_a_null_document_stops_like_go() {
     assert_eq!(status_line(&replies[0]), "HTTP/1.1 200 OK");
 
     let import = String::from_utf8_lossy(&replies[1]).into_owned();
-    assert_eq!(
-        status_line(&replies[1]),
-        "HTTP/1.1 500 Internal Server Error"
-    );
+    assert_eq!(status_line(&replies[1]), "HTTP/1.1 400 Bad Request");
     assert!(
         import.contains("\r\nContent-Type: application/json\r\n"),
         "{import}"
     );
-    assert!(import.contains("\r\nContent-Length: 0\r\n"), "{import}");
-    assert!(!import.contains("X-Elysian-Version"), "{import}");
-    assert!(body_of(&replies[1]).is_empty(), "{import}");
-    assert!(
-        logs.contains("msg=\"handler panic\"")
-            && logs.contains("panic=\"cannot write a null document\""),
-        "{logs}"
-    );
-
     assert_eq!(
-        String::from_utf8_lossy(&body_of(&replies[2])),
-        r#"[{"id":"x"}]"#
+        String::from_utf8_lossy(&body_of(&replies[1])),
+        r#"{"error":"cannot write a null document"}"#
     );
-    assert_eq!(String::from_utf8_lossy(&body_of(&replies[3])), "[]");
+    assert!(!logs.contains("msg=\"handler panic\""), "{logs}");
+
+    assert_eq!(String::from_utf8_lossy(&body_of(&replies[2])), "[]");
+    assert_eq!(
+        String::from_utf8_lossy(&body_of(&replies[3])),
+        r#"[{"id":"b1"}]"#
+    );
     assert_eq!(status_line(&replies[4]), "HTTP/1.1 200 OK");
     assert_eq!(
         String::from_utf8_lossy(&body_of(&replies[5])),

@@ -7,8 +7,6 @@ use super::poller::Interest;
 
 pub(crate) const TCP_KEEPIDLE_OPTION: libc::c_int = libc::TCP_KEEPALIVE;
 
-pub(crate) const MAX_WORKERS: usize = 4096;
-
 pub(crate) fn somaxconn() -> libc::c_int {
     let mut value: libc::c_int = 0;
     let mut len: libc::size_t = std::mem::size_of::<libc::c_int>();

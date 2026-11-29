@@ -4,8 +4,6 @@ use std::panic::panic_any;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use arc_swap::Guard;
-
 use super::page::{MAX_BYTES, MAX_ENTRIES, MIN_ENTRIES, Page, Ref, Token};
 use crate::gocompat::errors::{self, BoxError};
 
@@ -17,22 +15,11 @@ pub trait Loader: Send + Sync {
     }
 }
 
-pub struct PageRef(Guard<Option<Arc<Page>>>);
+pub struct PageRef(Arc<Page>);
 
 impl PageRef {
-    fn resident(g: Guard<Option<Arc<Page>>>) -> Option<PageRef> {
-        if g.is_some() { Some(PageRef(g)) } else { None }
-    }
-
-    fn owned(p: Arc<Page>) -> PageRef {
-        PageRef(Guard::from_inner(Some(p)))
-    }
-
     pub fn into_arc(self) -> Arc<Page> {
-        match Guard::into_inner(self.0) {
-            Some(p) => p,
-            None => unreachable!(),
-        }
+        self.0
     }
 }
 
@@ -40,10 +27,7 @@ impl Deref for PageRef {
     type Target = Page;
 
     fn deref(&self) -> &Page {
-        match &*self.0 {
-            Some(p) => p,
-            None => unreachable!(),
-        }
+        &self.0
     }
 }
 
@@ -109,7 +93,8 @@ pub enum UpsertOut {
 
 struct Owned {
     page: Option<Arc<Page>>,
-    r: Arc<Ref>,
+    r: Option<Arc<Ref>>,
+    tok: Option<Token>,
 }
 
 impl Owned {
@@ -123,17 +108,34 @@ impl Owned {
     }
 
     fn finish(mut self) -> Arc<Ref> {
-        if let Some(p) = self.page.take() {
-            self.r.mem.store(Some(p));
+        match (self.r.take(), self.page.take(), &self.tok) {
+            (Some(r), Some(p), Some(tok)) => {
+                tok.keep(&r, p);
+                r
+            }
+            (Some(r), Some(p), None) => {
+                r.set(p);
+                r
+            }
+            (Some(r), None, _) => r,
+            (None, Some(p), Some(tok)) => {
+                let r = Ref::empty();
+                tok.keep(&r, p);
+                r
+            }
+            (None, Some(p), None) => Ref::new(p),
+            (None, None, _) => Ref::empty(),
         }
-        self.r.clone()
     }
 }
 
 impl Drop for Owned {
     fn drop(&mut self) {
-        if let Some(p) = self.page.take() {
-            self.r.mem.store(Some(p));
+        if let (Some(r), Some(p)) = (&self.r, self.page.take()) {
+            match &self.tok {
+                Some(tok) => tok.keep(r, p),
+                None => r.set(p),
+            }
         }
     }
 }
@@ -167,6 +169,11 @@ impl Tree {
     }
 
     pub fn with_token(&self, tok: Option<&Token>) -> Tree {
+        if let Some(old) = &self.tok
+            && tok.is_none_or(|t| t.id() != old.id())
+        {
+            old.publish();
+        }
         Tree {
             root: self.root.clone(),
             ld: self.ld.clone(),
@@ -187,7 +194,7 @@ impl Tree {
             r.hot.store(true, Ordering::Relaxed);
         }
 
-        if let Some(p) = PageRef::resident(r.load()) {
+        if let Some(p) = self.in_memory(r) {
             return p;
         }
 
@@ -199,13 +206,25 @@ impl Tree {
         };
 
         match ld.load(r) {
-            Ok(p) => PageRef::owned(p),
+            Ok(p) => PageRef(p),
             Err(err) => panic_any(format!("pagetree: cannot load page {}: {}", r.id(), err)),
         }
     }
 
     pub fn page(&self, r: &Arc<Ref>) -> PageRef {
         self.fetch(r)
+    }
+
+    fn active_token(&self) -> Option<&Token> {
+        self.tok.as_ref().filter(|t| t.active())
+    }
+
+    fn in_memory(&self, r: &Arc<Ref>) -> Option<PageRef> {
+        if let Some(p) = r.resident() {
+            return Some(PageRef(p));
+        }
+
+        self.tok.as_ref()?.peek(r).map(PageRef)
     }
 
     fn owner(&self) -> u64 {
@@ -220,24 +239,57 @@ impl Tree {
     }
 
     fn own(&self, r: &Arc<Ref>, p: PageRef) -> Owned {
-        if self.owns(&p) {
-            drop(p);
-            let page = r.mem.swap(None);
-            return Owned { page, r: r.clone() };
+        let tok = self.active_token().cloned();
+        let owner = self.owner();
+        if self.owns(&p) && r.id() == 0 {
+            let taken = match &tok {
+                Some(t) => t.take(r).or_else(|| r.take()),
+                None => r.take(),
+            };
+            let read = p.into_arc();
+            if r.id() != 0 {
+                let base = taken.unwrap_or(read);
+                return Owned {
+                    page: Some(Arc::new(base.clone_owned(owner))),
+                    r: None,
+                    tok,
+                };
+            }
+            drop(read);
+            let page = taken.map(|p| {
+                if Arc::strong_count(&p) == 1 {
+                    p
+                } else {
+                    Arc::new(p.clone_owned(owner))
+                }
+            });
+            return Owned {
+                page,
+                r: Some(r.clone()),
+                tok,
+            };
         }
 
-        let c = p.clone_owned(self.owner());
+        let c = p.clone_owned(owner);
         drop(p);
 
         Owned {
             page: Some(Arc::new(c)),
-            r: Ref::empty(),
+            r: None,
+            tok,
         }
     }
 
     fn fresh(&self, mut p: Page) -> Arc<Ref> {
         p.owner = self.owner();
-        Ref::new(Arc::new(p))
+        match self.active_token() {
+            Some(tok) => {
+                let r = Ref::empty();
+                tok.keep(&r, Arc::new(p));
+                r
+            }
+            None => Ref::new(Arc::new(p)),
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -897,6 +949,9 @@ impl Tree {
         &self,
         mut f: impl FnMut(&Arc<Ref>, &Arc<Page>) -> Result<(), BoxError>,
     ) -> Result<(), BoxError> {
+        if let Some(tok) = &self.tok {
+            tok.publish();
+        }
         match &self.root {
             None => Ok(()),
             Some(r) => for_each_dirty(r, &mut f),
@@ -958,11 +1013,11 @@ impl Tree {
             return true;
         }
 
-        let p = match PageRef::resident(r.load()) {
+        let p = match self.in_memory(r) {
             Some(p) => p,
             None => match self.ld.as_ref().and_then(|ld| ld.peek(r)) {
                 None => self.fetch(r),
-                Some(Ok(p)) => PageRef::owned(p),
+                Some(Ok(p)) => PageRef(p),
                 Some(Err(err)) => {
                     panic_any(format!("pagetree: cannot read page {}: {}", r.id(), err))
                 }

@@ -7,8 +7,6 @@ use super::poller::Interest;
 
 pub(crate) const TCP_KEEPIDLE_OPTION: libc::c_int = libc::TCP_KEEPIDLE;
 
-pub(crate) const MAX_WORKERS: usize = 16384;
-
 pub(crate) fn somaxconn() -> libc::c_int {
     let Ok(text) = std::fs::read_to_string("/proc/sys/net/core/somaxconn") else {
         return libc::SOMAXCONN;

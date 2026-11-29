@@ -91,7 +91,7 @@ monitoring:
     enabled: false
 ```
 
-Every key added after 0.2.4 is optional. Their defaults keep the 0.2.4 answers, except under overload, where the heavy lane answers `503` instead of letting requests pile up (see Overload and timeouts below).
+Every key added after 0.2.4 is optional. Their defaults keep the 0.2.4 answers, except under overload, where the heavy lane answers `503` instead of letting requests pile up (see Overload and timeouts below). `store.crashRecovery.enabled`, which 0.2.4 already had, defaults to `true` when absent from the configuration.
 
 ### Configuration Fields
 
@@ -100,7 +100,7 @@ Every key added after 0.2.4 is optional. Their defaults keep the 0.2.4 answers, 
 | **store.folder**                     | Path where data is persisted to disk. One ElysianDB process at a time can open it (see Storage engine internals) |
 | **store.shards**                     | Number of shards of the KV keys and of the write locks (rounded up to a power of two) |
 | **store.flushIntervalSeconds**       | Period of the checkpoints, and of the log writes when crash recovery is off. `0` writes only at `/save`, `SAVE` and shutdown |
-| **store.crashRecovery.enabled**      | Writes each change to the log before answering, so that it survives a `kill -9` |
+| **store.crashRecovery.enabled**      | Writes each change to the log before answering, so that it survives a `kill -9`. On when the key is not set |
 | **store.crashRecovery.maxLogMB**     | Log written since the last checkpoint that triggers a new checkpoint                  |
 | **store.durability**                 | `default`, or `fsync` to sync the log once per group of writes, so that acknowledged writes survive a power cut |
 | **store.minFreeDiskMB**              | Free disk space under which writes are refused (see Degraded cases below). `0` (default) means 64, `-1` turns the check off |
@@ -475,7 +475,7 @@ Two backups of the same data hold the same files; only `created_at` in the manif
 { "status": "restore completed", "entities": { "book": 2, "empty": 0 }, "schemas": 3, "kv_keys": 12, "kv_keys_expired": 0 }
 ```
 
-If the data cannot be written once the restore has started (a full disk), the answer is `500` and the instance is left partly restored: run the restore again. A restore stopped by a crash leaves a mark in the data folder: the next start logs an `ERROR` that the data is partial, until a restore completes.
+If the data cannot be written once the restore has started (a full disk), the answer is `500` and the instance is left partly restored: run the restore again. A restore stopped by a crash leaves a mark in the data folder, and a panic during a restore stops the process with the same mark. Until `elysiandb restore` completes, every command that opens the storage, the server included, refuses to run: it logs the `ERROR` `` a restore was interrupted, run `elysiandb restore` again before starting `` and exits with code 1. `elysiandb help` and `elysiandb backup --url` still run. A `POST /api/restore` that failed can be run again while the server runs; after a restart, only `elysiandb restore <file>` repairs the data, so keep the archive as a file.
 
 Stop the clients that write to ElysianDB during a restore: their writes would be lost or mixed with the restored data.
 
@@ -504,7 +504,7 @@ This version replaces the storage engine (see Storage engine internals). Take a 
 At the first start on a 0.2.4 data folder (`elysiandb.json`, `elysiandbjson.json`, `elysiandb.expiration.json` and the recovery logs), ElysianDB migrates it:
 
 1. it checks that the disk has at least twice the size of the 0.2.4 files free;
-2. it reads them as 0.2.4 does: it replays the recovery logs when `store.crashRecovery.enabled` is true, drops the keys that expired, and repairs the list of entity types and the id indexes;
+2. it reads them as 0.2.4 does: it replays the recovery logs when `store.crashRecovery.enabled` is set to true in the file, drops the keys that expired, and repairs the list of entity types and the id indexes;
 3. it writes everything into the new engine in the `.migration` sub-folder, documents in the order of the 0.2.4 lists;
 4. it reads the result back and compares every document, KV key and expiration date; any difference stops the start and leaves the folder untouched;
 5. it switches to the new files, moves the 0.2.4 files to `legacy-0.2.4/` (they are never deleted), and logs `storage migrated` with the counts.
@@ -524,7 +524,7 @@ To go back to 0.2.4:
 
 #### Behavior changes since 0.2.4
 
-All of them fix defects of 0.2.4:
+All of them but the last two fix defects of 0.2.4:
 
 * Documents written at the same time on one entity are no longer missing from lists, counts and sorted lists, and a write made while a sort index is built is no longer missing from it.
 * Sorts give ties in insertion order and put documents without the sorted field last, in both directions. Values of different types are ordered like the Query API sorts them: numbers, dates, strings, booleans, then other values.
@@ -541,6 +541,8 @@ All of them fix defects of 0.2.4:
 * The REST API filters through references (for example `filter[author.name]`) and the sort indexes use the referenced documents' current values.
 * Under overload, heavy requests beyond `api.query.maxQueued`, or waiting longer than `api.query.queueTimeoutMs`, are answered `503` `{"error":"server busy"}` with `Retry-After: 1` instead of waiting; set both to `-1` to wait as 0.2.4 did. The work of a request whose client left is stopped (`api.query.cancelOnDisconnect`). With an explicit `store.memory.limitMB`, a request that the memory budget cannot hold gets the same answer.
 * A write is answered only once the log has accepted it: on a full disk, it is refused with `507` instead of being acknowledged with a change that a crash would lose (see Degraded cases).
+* `store.crashRecovery.enabled` defaults to `true` when absent from the configuration.
+* After an interrupted restore, every command that opens the storage, the server included, refuses to run until `elysiandb restore` completes.
 
 ### Upgrading from 0.2.1
 
@@ -578,9 +580,9 @@ From this version on, take a backup with `elysiandb backup` before each upgrade,
 
 ## Storage Engine
 
-ElysianDB runs on its own storage engine, `internal`, designed together with the API: it knows entities, insertion order, references, schemas, the filter language and hooks. It is the only engine, and it requires no external dependencies.
+ElysianDB runs on its own storage engine, Ariane, designed together with the API: it knows entities, insertion order, references, schemas, the filter language and hooks. It is the only engine, and it requires no external dependencies.
 
-It is used by default, and `elysian.yaml` can name it:
+It is used by default, and `elysian.yaml` names it `internal`:
 
 ```yaml
 engine:
@@ -605,7 +607,7 @@ This engine is **production-ready**. It is well suited for prototyping, embedded
 
 ### Storage engine internals
 
-This section describes the `internal` engine.
+This section describes Ariane, the ElysianDB storage engine (`engine.name: internal`).
 
 **The log is the data.** Every document and KV change is appended once to log segments (`log/000001.seg`, …, sealed at 64 MB), as the exact JSON the API returns. The changes of one request or of one transaction form a batch with a CRC32-C checksum, which a replay applies entirely or not at all. One writer writes the batches of every waiting request together (group commit).
 
@@ -634,7 +636,7 @@ This section describes the `internal` engine.
 
 | Setting | Guarantee |
 | ------- | --------- |
-| `store.crashRecovery.enabled: true` | A change is written to the log before the answer: it survives a `kill -9`, not a power cut |
+| `store.crashRecovery.enabled: true`, or not set | A change is written to the log before the answer: it survives a `kill -9`, not a power cut |
 | `store.crashRecovery.enabled: false` | Changes are written in the background every `store.flushIntervalSeconds`: up to that window is lost in a crash |
 | `store.durability: fsync` | The log is synced once per group of writes before the answer: it survives a power cut |
 | `POST /save`, TCP `SAVE` | Writes a checkpoint and syncs it, without blocking other requests |
@@ -2695,7 +2697,7 @@ The archive is checked first; an invalid archive is refused and the data is left
 elysiandb restore /backups/elysiandb-backup-20261101T091400Z.tar.gz --force
 ```
 
-Run it while ElysianDB is stopped.
+Run it while ElysianDB is stopped. After an interrupted restore, it is the only command that opens the storage and still runs.
 
 ---
 

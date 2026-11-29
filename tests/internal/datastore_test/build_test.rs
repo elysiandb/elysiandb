@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use elysiandb::datastore::{Engine, INDEX_FILTER, INDEX_SORT, IndexSpec};
+use elysiandb::ariane::{Engine, INDEX_FILTER, INDEX_SORT, IndexSpec};
 use elysiandb::durable::filepath;
 use elysiandb::gocompat::json::{Map, Value};
 use elysiandb::gocompat::time::Duration as GoDuration;

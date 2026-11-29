@@ -23,7 +23,7 @@ pub struct AdminUiConfig {
 }
 pub struct ServersConfig {
     http: ServerConfig = "http",
-    tcp: ServerConfig = "tcp",
+    tcp: TcpServerConfig = "tcp",
 }
 pub struct LogConfig {
     level: String = "level",
@@ -48,12 +48,25 @@ pub struct ServerConfig {
     trusted_proxies: StringList = "trustedProxies",
     read_timeout_seconds: i64 = "readTimeoutSeconds",
     write_timeout_seconds: i64 = "writeTimeoutSeconds",
+    max_request_body_mb: i64 = "maxRequestBodyMB",
+    max_header_kb: i64 = "maxHeaderKB",
+    queue_timeout_ms: i64 = "queueTimeoutMs",
+}
+pub struct TcpServerConfig {
+    enabled: bool = "enabled",
+    host: String = "host",
+    port: i64 = "port",
+    cors: CorsConfig = "cors",
+    trusted_proxies: StringList = "trustedProxies",
+    read_timeout_seconds: i64 = "readTimeoutSeconds",
+    write_timeout_seconds: i64 = "writeTimeoutSeconds",
+    max_line_kb: i64 = "maxLineKB",
 }
 pub struct CorsConfig {
     allowed_origins: StringList = "allowedOrigins",
 }
 pub struct CrashRecoveryConfig {
-    enabled: bool = "enabled",
+    enabled: Option<bool> = "enabled",
     max_log_mb: i64 = "maxLogMB",
 }
 pub struct StoreConfig {
@@ -88,6 +101,10 @@ pub struct ApiConfig {
     hooks: HooksConfig = "hooks",
     query: ApiQueryConfig = "query",
     response: ApiResponseConfig = "response",
+    import: ApiImportConfig = "import",
+}
+pub struct ApiImportConfig {
+    max_body_mb: i64 = "maxBodyMB",
 }
 pub struct ApiQueryConfig {
     workers: i64 = "workers",
@@ -186,13 +203,22 @@ go_field_names! {
         trusted_proxies => "TrustedProxies",
         read_timeout_seconds => "ReadTimeoutSeconds",
         write_timeout_seconds => "WriteTimeoutSeconds",
+        max_request_body_mb => "MaxRequestBodyMB",
+        max_header_kb => "MaxHeaderKB",
+        queue_timeout_ms => "QueueTimeoutMs",
+    }
+    TcpServerConfig {
+        enabled => "Enabled",
+        host => "Host",
+        port => "Port",
+        cors => "CORS",
+        trusted_proxies => "TrustedProxies",
+        read_timeout_seconds => "ReadTimeoutSeconds",
+        write_timeout_seconds => "WriteTimeoutSeconds",
+        max_line_kb => "MaxLineKB",
     }
     CorsConfig {
         allowed_origins => "AllowedOrigins",
-    }
-    CrashRecoveryConfig {
-        enabled => "Enabled",
-        max_log_mb => "MaxLogMB",
     }
     StoreConfig {
         folder => "Folder",
@@ -226,6 +252,10 @@ go_field_names! {
         hooks => "Hooks",
         query => "Query",
         response => "Response",
+        import => "Import",
+    }
+    ApiImportConfig {
+        max_body_mb => "MaxBodyMB",
     }
     ApiQueryConfig {
         workers => "Workers",
@@ -264,6 +294,28 @@ go_field_names! {
         admin_ui => "AdminUI",
         engine => "Engine",
         monitoring => "Monitoring",
+    }
+}
+
+impl CrashRecoveryConfig {
+    pub fn recovers(&self) -> bool {
+        self.enabled.unwrap_or(true)
+    }
+
+    pub fn replays_legacy_logs(&self) -> bool {
+        self.enabled == Some(true)
+    }
+}
+
+impl Encode for CrashRecoveryConfig {
+    fn encode(&self, e: &mut EncodeState) -> Result<(), json::Error> {
+        let mut first = true;
+        e.write_field_name(&mut first, "Enabled");
+        Encode::encode(&self.recovers(), e)?;
+        e.write_field_name(&mut first, "MaxLogMB");
+        Encode::encode(&self.max_log_mb, e)?;
+        e.end_struct(first);
+        Ok(())
     }
 }
 

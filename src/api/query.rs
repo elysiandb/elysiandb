@@ -1,4 +1,4 @@
-use crate::datastore::{Doc, Snapshot};
+use crate::ariane::{Doc, Snapshot};
 use crate::gocompat::json::Map;
 use crate::query::{FilterNode, Filters, Query};
 

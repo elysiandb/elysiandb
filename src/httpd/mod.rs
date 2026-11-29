@@ -8,6 +8,7 @@ mod ctx;
 mod date;
 mod header;
 mod headerscanner;
+mod intake;
 mod listener;
 mod mime;
 mod multipart;
@@ -54,11 +55,12 @@ pub use request::{
 };
 pub use response::{Response, StreamWriter, StreamWriterFn};
 pub use server::{
-    DEFAULT_CONCURRENCY, Handler, HeaderReceived, MSG_TOO_MANY_CONNECTIONS, RequestConfig, Server,
-    ServerConfig, ShutdownError, handler,
+    DEFAULT_CONCURRENCY, Handler, HeaderReceived, MSG_SERVER_BUSY, MSG_TOO_MANY_CONNECTIONS,
+    RequestConfig, Reserved, Server, ServerConfig, ShutdownError, handler,
 };
 pub use status::*;
 pub(crate) use sys::{TCP_KEEPIDLE_OPTION, somaxconn};
 pub use textproto::{MimeHeader, canonical_mime_header_key, header_get as mime_header_get};
 pub use uri::{URI, UriError, normalize_path};
-pub(crate) use workers::Pool;
+pub(crate) use workers::{Pool, pool};
+pub use workers::{RESERVE_WORKERS, RESERVED_QUEUE, worker_limit};

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-use crate::datastore::{Doc, ORIGIN_ADVISOR, composite_prefix, composite_spec};
+use crate::ariane::{Doc, ORIGIN_ADVISOR, composite_prefix, composite_spec};
 use crate::query::{Filters, Sort};
 use crate::sync::Mutex;
 

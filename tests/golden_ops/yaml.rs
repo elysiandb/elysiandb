@@ -310,7 +310,10 @@ fn configuration_cases_match_go() {
         match &result {
             Ok(cfg) => {
                 assert!(ok, "{name}: Go rejected this file, Rust loaded {cfg:?}");
-                let want = without_pprof(str_field(row, "config"));
+                let want = common::with_crash_recovery_default(
+                    &common::with_limit_keys(&without_pprof(str_field(row, "config"))),
+                    Some(input.as_slice()),
+                );
                 let got = json::marshal(cfg).expect("encode the configuration");
                 assert_eq!(String::from_utf8(got).expect("UTF-8"), want, "{name}");
                 ok_rows += 1;

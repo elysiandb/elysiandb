@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use elysiandb::datastore::{self, INDEX_FILTER, IndexSpec, Options};
+use elysiandb::ariane::{self, INDEX_FILTER, IndexSpec, Options};
 use elysiandb::durable::filepath;
 use elysiandb::gocompat::time::Duration as GoDuration;
 use elysiandb::journal;
@@ -85,7 +85,7 @@ fn disk_is_given_back_after_an_entity_is_emptied() {
     let tmp = TempDir::new();
     let dir = tmp.path();
     let e = Closer(
-        datastore::open(Options {
+        ariane::open(Options {
             folder: dir.to_path_buf(),
             shards: 4,
             durability: journal::Mode::Background,
@@ -149,7 +149,7 @@ fn disk_is_given_back_after_an_entity_is_emptied() {
 fn a_reset_keeps_every_known_index_following_the_fill() {
     let tmp = TempDir::new();
     let e = Closer(
-        datastore::open(Options {
+        ariane::open(Options {
             folder: tmp.path().to_path_buf(),
             shards: 4,
             durability: journal::Mode::Background,

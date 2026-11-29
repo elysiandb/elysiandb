@@ -1,9 +1,10 @@
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
+use crate::ariane::{self, Engine, Tx, decode_map};
 use crate::configuration::Config;
-use crate::datastore::{Engine, Tx, decode_map};
 use crate::globals;
 use crate::gocompat::errors::{self, BoxError};
 use crate::gocompat::json::{self, Encode, EncodeState, Map, Value};
@@ -128,15 +129,78 @@ where
     e.update(f)
 }
 
-pub(crate) fn log_write_error(op: &str, entity: &[u8], err: Result<(), BoxError>) {
-    if let Err(err) = err
-        && err.downcast_ref::<ValidationFailed>().is_none()
-    {
-        API_LOG.error(
-            "write failed",
-            kv!["op" => op, "entity" => entity, "err" => log::display(&err)],
-        );
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteFailure {
+    Closed,
+    EntityFull,
+    Unencodable,
+}
+
+thread_local! {
+    static WRITE_FAILURE: Cell<Option<WriteFailure>> = const { Cell::new(None) };
+}
+
+pub fn take_write_failure() -> Option<WriteFailure> {
+    WRITE_FAILURE.with(Cell::take)
+}
+
+#[derive(Debug)]
+struct Unencodable;
+
+impl fmt::Display for Unencodable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("cannot encode a document")
     }
+}
+
+impl std::error::Error for Unencodable {}
+
+fn failure_of(err: &BoxError) -> Option<WriteFailure> {
+    if err.downcast_ref::<Unencodable>().is_some() {
+        return Some(WriteFailure::Unencodable);
+    }
+
+    if err.downcast_ref::<NotOpen>().is_some() || ariane::is_error(err.as_ref(), ariane::ERR_CLOSED)
+    {
+        return Some(WriteFailure::Closed);
+    }
+
+    if ariane::is_error(err.as_ref(), ariane::ERR_ENTITY_FULL) {
+        return Some(WriteFailure::EntityFull);
+    }
+
+    None
+}
+
+pub fn note_write_failure(err: &BoxError) -> bool {
+    let Some(failure) = failure_of(err) else {
+        return false;
+    };
+
+    WRITE_FAILURE.with(|f| {
+        if f.get().is_none() {
+            f.set(Some(failure));
+        }
+    });
+
+    true
+}
+
+pub(crate) fn log_write_error(op: &str, entity: &[u8], err: Result<(), BoxError>) {
+    let Err(err) = err else {
+        return;
+    };
+
+    if err.downcast_ref::<ValidationFailed>().is_some() {
+        return;
+    }
+
+    note_write_failure(&err);
+
+    API_LOG.error(
+        "write failed",
+        kv!["op" => op, "entity" => entity, "err" => log::display(&err)],
+    );
 }
 
 pub fn add_entity_type(entity: &[u8]) {
@@ -439,7 +503,7 @@ fn validate_write(
         if let Some(current) = &current
             && (check_inferred_schema || schema::is_manual_schema(entity, Some(current)))
         {
-            return schema::validate_entity(entity, data, Some(current));
+            return schema::validate_entity_shared(entity, data, current);
         }
     }
 
@@ -565,6 +629,7 @@ fn persist_entity(tx: &mut Tx<'_>, entity: &[u8], data: &Map, fields: &ByteField
             "cannot encode a document",
             kv!["entity" => entity, "id" => id, "err" => log::display(&err)],
         );
+        tx.fail(Box::new(Unencodable));
         return;
     }
 
@@ -622,23 +687,32 @@ pub fn write_list_of_entities_bytes(
     let err = update(|tx| {
         errors = Vec::with_capacity(source.len());
         results = vec![None; source.len()];
+        let mut invalid = false;
         for (i, data) in source.iter().enumerate() {
             let mut attempt = deep_copy_document(data);
             let errs = write_entity_tx(tx, entity, &mut attempt, true, fields);
-            let valid = errs.is_empty();
-            errors.push(errs);
-            if valid {
+            if errs.is_empty() {
                 results[i] = Some(attempt);
+            } else {
+                invalid = true;
             }
+            errors.push(errs);
+        }
+
+        if invalid {
+            return Err(Box::new(ValidationFailed));
         }
 
         Ok(())
     });
 
+    let applied = err.is_ok();
     log_write_error("write_list", entity, err);
-    for (i, result) in results.into_iter().enumerate() {
-        if let Some(result) = result {
-            replace_contents(&mut list[i], result);
+    if applied {
+        for (i, result) in results.into_iter().enumerate() {
+            if let Some(result) = result {
+                replace_contents(&mut list[i], result);
+            }
         }
     }
 

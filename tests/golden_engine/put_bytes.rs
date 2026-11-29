@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::common;
 use crate::keys::corpus;
-use elysiandb::datastore;
+use elysiandb::ariane;
 use elysiandb::gocompat::base64::STD_ENCODING;
 use elysiandb::gocompat::json::{self, Base64Bytes, Map, Value};
 
@@ -21,7 +21,7 @@ fn expect_bytes(row: &Value, got: &[u8]) {
     );
     assert!(got == want.as_slice(), "{row:?}");
     assert_eq!(
-        Some(datastore::decode_doc(got).is_some()),
+        Some(ariane::decode_doc(got).is_some()),
         row.get("decoded_ok").and_then(Value::as_bool),
         "{row:?}"
     );
@@ -85,7 +85,7 @@ fn golden_put_bytes() {
         let input = s(row, "in");
         if let Some(n) = input.strip_prefix("corpus:") {
             let i: usize = n.parse().unwrap_or_else(|e| panic!("{e}"));
-            match datastore::decode_doc(&corpus[i]) {
+            match ariane::decode_doc(&corpus[i]) {
                 None => {
                     assert_eq!(s(row, "site"), "decodeDoc", "{row:?}");
                 }
@@ -109,7 +109,7 @@ fn golden_put_bytes() {
             }
         } else if let Some(h) = input.strip_prefix("raw:") {
             let raw = common::unhex(h);
-            match datastore::decode_doc(&raw) {
+            match ariane::decode_doc(&raw) {
                 None => {
                     assert_eq!(s(row, "site"), "decodeDoc", "{row:?}");
                     assert_eq!(row.get("decoded_ok").and_then(Value::as_bool), Some(false));

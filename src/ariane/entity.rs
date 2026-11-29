@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 
@@ -9,7 +9,7 @@ use crate::gocompat::errors::BoxError;
 use crate::gocompat::json::{self, Map, Value};
 use crate::journal::{self, Location, Record};
 use crate::pagetree::{Token, Tree};
-use crate::sync::{Mutex, RwLock};
+use crate::sync::{Mutex, MutexGuard, RwLock};
 
 use super::backlog::{IndexBacklog, IndexOp, change_ops};
 use super::bitmap::update_bitmap;
@@ -151,6 +151,19 @@ pub(crate) struct EntityState {
     pub(crate) building: BTreeMap<Vec<u8>, BuildState>,
     pub(crate) passes: BTreeMap<u64, BuildPass>,
     pub(crate) next_pass: u64,
+    pub(crate) live: BTreeMap<u32, i64>,
+}
+
+pub(crate) fn add_live(live: &mut BTreeMap<u32, i64>, seg: u32, n: i64) {
+    if n == 0 {
+        return;
+    }
+
+    let v = live.entry(seg).or_default();
+    *v += n;
+    if *v == 0 {
+        live.remove(&seg);
+    }
 }
 
 pub(crate) struct Entity {
@@ -166,6 +179,27 @@ pub(crate) struct Entity {
     pub(crate) stale: AtomicI64,
     pub(crate) advised: AtomicI64,
     pub(crate) backlog: IndexBacklog,
+    pub(crate) priority: AtomicU32,
+    pub(crate) gate: Mutex<()>,
+}
+
+impl Entity {
+    pub(crate) fn lock_for_commit(&self) -> MutexGuard<'_, EntityState> {
+        if self.priority.load(Ordering::Acquire) > 0 {
+            drop(self.gate.lock());
+        }
+
+        self.apply.lock()
+    }
+
+    pub(crate) fn lock_first(&self) -> MutexGuard<'_, EntityState> {
+        let gate = self.gate.lock();
+        self.priority.fetch_add(1, Ordering::AcqRel);
+        let g = self.apply.lock();
+        self.priority.fetch_sub(1, Ordering::AcqRel);
+        drop(gate);
+        g
+    }
 }
 
 impl Engine {
@@ -183,6 +217,8 @@ impl Engine {
             stale: AtomicI64::new(0),
             advised: AtomicI64::new(0),
             backlog: IndexBacklog::default(),
+            priority: AtomicU32::new(0),
+            gate: Mutex::new(()),
         })
     }
 
@@ -202,6 +238,13 @@ impl Engine {
 
 pub(crate) type DocRef = Option<Arc<Value>>;
 
+#[derive(Clone, Default)]
+pub(crate) struct Prepared {
+    pub(crate) doc: DocRef,
+    pub(crate) refs: Option<Arc<[RefPath]>>,
+    pub(crate) bytes: Option<Arc<[u8]>>,
+}
+
 pub(crate) struct Draft<'a> {
     pub(crate) e: &'a Engine,
     pub(crate) ent: &'a Arc<Entity>,
@@ -216,6 +259,7 @@ pub(crate) struct Draft<'a> {
     pub(crate) floors: Vec<Arc<FieldStamps>>,
     pub(crate) deferred: bool,
     pub(crate) ops: BTreeMap<Vec<u8>, Vec<IndexOp>>,
+    pub(crate) live: BTreeMap<u32, i64>,
 }
 
 impl<'a> Draft<'a> {
@@ -241,6 +285,7 @@ impl<'a> Draft<'a> {
             floors: Vec::new(),
             deferred,
             ops: BTreeMap::new(),
+            live: BTreeMap::new(),
         }
     }
 
@@ -253,7 +298,7 @@ impl<'a> Draft<'a> {
         Arc::make_mut(&mut self.indexes)
     }
 
-    pub(crate) fn publish(mut self) -> Vec<Tree> {
+    pub(crate) fn publish(mut self) -> Arc<Root> {
         self.tok.freeze();
         self.r.slots = self.r.slots.with_token(None);
         self.r.ids = self.r.ids.with_token(None);
@@ -289,10 +334,22 @@ impl<'a> Draft<'a> {
             .lagging
             .store(self.r.lagging, Ordering::SeqCst);
 
-        self.ent.root.store(Arc::new(self.r.clone()));
+        let live = std::mem::take(&mut self.live);
+        for (&seg, &n) in live.iter().filter(|(_, n)| **n > 0) {
+            add_live(&mut self.st.live, seg, n);
+        }
+        let replaced = self.ent.root.swap(Arc::new(self.r.clone()));
+        for (&seg, &n) in live.iter().filter(|(_, n)| **n < 0) {
+            add_live(&mut self.st.live, seg, n);
+        }
         self.apply_stamps();
 
-        std::mem::take(&mut self.released)
+        let released = std::mem::take(&mut self.released);
+        if !released.is_empty() {
+            self.e.release_values(self.ent, self.st, released);
+        }
+
+        replaced
     }
 
     fn has_ref(&self, rf: &RefPath) -> bool {
@@ -306,7 +363,8 @@ impl<'a> Draft<'a> {
             || self.ent.watched.load().is_some()
     }
 
-    pub(crate) fn put(&mut self, rec: &Record, doc: DocRef, replay: bool) {
+    pub(crate) fn put(&mut self, rec: &Record, prepared: Prepared, replay: bool) {
+        let Prepared { doc, refs, bytes } = prepared;
         if rec.r#gen != self.r.gen_ {
             return;
         }
@@ -329,14 +387,21 @@ impl<'a> Draft<'a> {
             lsn: rec.lsn,
             loc: rec.loc,
         };
-        self.e.cache.put(rec.lsn, Arc::from(rec.value.as_slice()));
-        self.e.live.add(rec.loc.segment, i64::from(rec.loc.length));
+        let bytes = match bytes {
+            Some(b) => {
+                debug_assert_eq!(&b[..], rec.value.as_slice());
+                b
+            }
+            None => Arc::from(rec.value.as_slice()),
+        };
+        self.e.cache.put(rec.lsn, bytes);
+        add_live(&mut self.live, rec.loc.segment, i64::from(rec.loc.length));
 
         match &old {
             Some(o) => {
                 s.seq = o.seq;
                 self.e.cache.drop_lsn(o.lsn);
-                self.e.live.add(o.loc.segment, -i64::from(o.loc.length));
+                add_live(&mut self.live, o.loc.segment, -i64::from(o.loc.length));
             }
             None => {
                 s.seq = self.r.next_seq;
@@ -361,9 +426,13 @@ impl<'a> Draft<'a> {
             None => decode_doc(&rec.value),
         };
 
-        for rf in document_refs(doc.as_deref()) {
-            if !self.has_ref(&rf) {
-                self.refs_seen.insert(rf);
+        let refs: Arc<[RefPath]> = match refs {
+            Some(r) => r,
+            None => Arc::from(document_refs(doc.as_deref())),
+        };
+        for rf in refs.iter() {
+            if !self.has_ref(rf) {
+                self.refs_seen.insert(rf.clone());
             }
         }
 
@@ -404,7 +473,7 @@ impl<'a> Draft<'a> {
         self.ent.changes.add(self.r.version, rec.lsn, old.seq);
         self.r.version = rec.lsn;
         self.e.cache.drop_lsn(old.lsn);
-        self.e.live.add(old.loc.segment, -i64::from(old.loc.length));
+        add_live(&mut self.live, old.loc.segment, -i64::from(old.loc.length));
 
         let known = old_doc.is_some();
         self.stamp_change(old_doc.as_deref(), None, known);
@@ -606,38 +675,17 @@ impl Engine {
 
 #[derive(Default)]
 pub(crate) struct LiveBytes {
-    m: RwLock<HashMap<u32, Arc<AtomicI64>>>,
+    m: RwLock<BTreeMap<u32, i64>>,
 }
 
 impl LiveBytes {
-    pub(crate) fn add(&self, seg: u32, n: i64) {
-        if n == 0 {
-            return;
-        }
-
-        let found = self.m.read().get(&seg).cloned();
-        let v = match found {
-            Some(v) => v,
-            None => self.m.write().entry(seg).or_default().clone(),
-        };
-        v.fetch_add(n, Ordering::SeqCst);
-    }
-
     pub(crate) fn snapshot(&self) -> BTreeMap<u32, i64> {
-        let mut out = BTreeMap::new();
-        for (&k, v) in self.m.read().iter() {
-            let n = v.load(Ordering::SeqCst);
-            if n > 0 {
-                out.insert(k, n);
-            }
-        }
+        let mut out = self.m.read().clone();
+        out.retain(|_, n| *n > 0);
         out
     }
 
     pub(crate) fn reset(&self, values: &BTreeMap<u32, i64>) {
-        self.m.write().clear();
-        for (&seg, &n) in values {
-            self.add(seg, n);
-        }
+        *self.m.write() = values.clone();
     }
 }

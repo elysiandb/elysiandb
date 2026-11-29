@@ -9,7 +9,7 @@ use crate::log;
 
 use super::build::{IDLE_SWEEP_INTERVAL, INDEX_IDLE_AFTER};
 use super::engine::{ENGINE_LOG, Engine, WRITE_FAILURES, Wake};
-use super::entity::Draft;
+use super::entity::{Draft, Prepared};
 use super::kv::KvEntry;
 
 pub const COMPACTION_INTERVAL: Duration = Duration::from_secs(10);
@@ -346,12 +346,9 @@ impl Engine {
             {
                 let mut d = Draft::new(self, &ent, &mut guard);
                 for rec in &batch {
-                    d.put(rec, None, false);
+                    d.put(rec, Prepared::default(), false);
                 }
-                let released = d.publish();
-                if !released.is_empty() {
-                    self.release_values(released);
-                }
+                d.publish();
             }
             drop(guard);
 

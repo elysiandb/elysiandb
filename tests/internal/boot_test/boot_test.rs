@@ -7,7 +7,9 @@ use elysiandb::acl;
 use elysiandb::api;
 use elysiandb::boot;
 use elysiandb::cache;
-use elysiandb::configuration::{AuthenticationConfig, Config, CrashRecoveryConfig, ServerConfig};
+use elysiandb::configuration::{
+    AuthenticationConfig, Config, CrashRecoveryConfig, ServerConfig, TcpServerConfig,
+};
 use elysiandb::globals;
 use elysiandb::gocompat::json::{self, Map};
 use elysiandb::gocompat::time::Duration as GoDuration;
@@ -77,12 +79,21 @@ fn server(enabled: bool, host: &str, port: i64) -> ServerConfig {
     }
 }
 
+fn tcp_server(enabled: bool, host: &str, port: i64) -> TcpServerConfig {
+    TcpServerConfig {
+        enabled,
+        host: host.to_string(),
+        port,
+        ..TcpServerConfig::default()
+    }
+}
+
 fn config(folder: &std::path::Path, mutate: impl FnOnce(&mut Config)) -> Arc<Config> {
     let mut cfg = Config::default();
     cfg.store.folder = folder.to_string_lossy().into_owned();
     cfg.store.shards = 4;
     cfg.server.http = server(false, "127.0.0.1", 8089);
-    cfg.server.tcp = server(false, "127.0.0.1", 8088);
+    cfg.server.tcp = tcp_server(false, "127.0.0.1", 8088);
     cfg.security.authentication = AuthenticationConfig {
         enabled: true,
         mode: "user".to_string(),
@@ -141,7 +152,7 @@ fn warn_if_authentication_is_off_on_public_address() {
     let first = TempDir::new();
     config(first.path(), |cfg| {
         cfg.security.authentication.enabled = false;
-        cfg.server.tcp = server(true, "127.0.0.1", 8088);
+        cfg.server.tcp = tcp_server(true, "127.0.0.1", 8088);
     });
     boot::warn_if_authentication_is_off_on_public_address();
     let got = entries(level_query(Level::WARN));
@@ -413,7 +424,7 @@ fn init_db_migrates_a024_folder_with_a_pending_recovery_log() {
     let _log = setup_log();
     config(folder.path(), |cfg| {
         cfg.store.crash_recovery = CrashRecoveryConfig {
-            enabled: true,
+            enabled: Some(true),
             max_log_mb: 100,
         };
     });

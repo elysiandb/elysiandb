@@ -15,7 +15,10 @@ pub fn admin_ui_handler(ctx: &mut RequestCtx) {
         p = b"/admin/index.html".to_vec();
     }
 
-    let rel = path::clean(&p[b"/admin".len()..]);
+    let rel = path::clean(
+        p.strip_prefix(b"/admin".as_slice())
+            .unwrap_or(b"/".as_slice()),
+    );
 
     let mut fs_path = b"dist".to_vec();
     fs_path.extend_from_slice(&rel);

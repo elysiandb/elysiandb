@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::common;
-use elysiandb::datastore::{self, Bitset, IndexOp, OpKind, Posting};
+use elysiandb::ariane::{self, Bitset, IndexOp, OpKind, Posting};
 use elysiandb::gocompat::json::Value;
 use elysiandb::pagetree::{Token, Tree};
 
@@ -17,7 +17,7 @@ fn ints(v: Option<&Value>) -> Vec<i64> {
 }
 
 fn add(c: &[u8], off: u16) -> Vec<u8> {
-    match datastore::posting_add(c, off) {
+    match ariane::posting_add(c, off) {
         Posting::Same => c.to_vec(),
         Posting::Empty => Vec::new(),
         Posting::New(n) => n,
@@ -113,7 +113,7 @@ fn golden_postings() {
                     })
                     .collect();
                 let tree =
-                    datastore::apply_ops(Tree::new(None).with_token(Some(&Token::new())), &mut ops);
+                    ariane::apply_ops(Tree::new(None).with_token(Some(&Token::new())), &mut ops);
                 let mut dump: Vec<(String, String)> = Vec::new();
                 tree.scan(|k, v| {
                     dump.push((common::hex(k), common::hex(v)));
@@ -156,7 +156,7 @@ fn golden_postings() {
                     c = if sign > 0 {
                         add(&c, off)
                     } else {
-                        match datastore::posting_remove(&c, off) {
+                        match ariane::posting_remove(&c, off) {
                             Posting::Same => c.clone(),
                             Posting::Empty => Vec::new(),
                             Posting::New(n) => n,
@@ -169,12 +169,12 @@ fn golden_postings() {
                     );
                 }
                 assert_eq!(
-                    datastore::posting_count(&c) as i64,
+                    ariane::posting_count(&c) as i64,
                     row.get("count").and_then(Value::as_i64).unwrap_or(-1),
                     "{script}"
                 );
                 let mut each = Vec::new();
-                datastore::posting_each(&c, 1 << datastore::POSTING_CHUNK_BITS, |seq| {
+                ariane::posting_each(&c, 1 << ariane::POSTING_CHUNK_BITS, |seq| {
                     each.push(i64::from(seq))
                 });
                 assert_eq!(each, ints(row.get("each_base_chunk1")), "{script}");

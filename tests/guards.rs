@@ -16,6 +16,16 @@ const REMOVED_BY_D17: [&str; 3] = [
     "route\tGET /debug/pprof/{profile:*}",
 ];
 
+const ADDED_BY_DECISION: [&str; 7] = [
+    "key\tapi.import",
+    "key\tapi.import.maxBodyMB",
+    "key\tserver.http.maxHeaderKB",
+    "key\tserver.http.maxRequestBodyMB",
+    "key\tserver.http.queueTimeoutMs",
+    "key\tserver.tcp.maxLineKB",
+    "route\tGET /ready",
+];
+
 const GO_TESTS: usize = 868;
 const GO_FUZZ_SEED_TESTS: usize = 1;
 
@@ -208,7 +218,7 @@ fn the_manifest_describes_the_guard_files() {
 }
 
 #[test]
-fn the_rust_inventory_is_the_go_inventory_without_the_names_removed_by_d17() {
+fn the_rust_inventory_is_the_go_inventory_with_the_decided_changes() {
     let go = rows("capabilities-go.tsv");
     let rust = rows("capabilities.tsv");
     assert_eq!(
@@ -225,16 +235,25 @@ fn the_rust_inventory_is_the_go_inventory_without_the_names_removed_by_d17() {
             of_kind(&rust, "route"),
             of_kind(&rust, "command")
         ),
-        (79, 62, 9)
+        (85, 63, 9)
     );
 
     for removed in REMOVED_BY_D17 {
         assert!(go.iter().any(|r| r == removed), "{removed}");
     }
-    let kept: Vec<String> = go
+    for added in ADDED_BY_DECISION {
+        assert!(!go.iter().any(|r| r == added), "{added}");
+    }
+    let mut kept: Vec<String> = go
         .into_iter()
         .filter(|r| !REMOVED_BY_D17.contains(&r.as_str()))
+        .chain(ADDED_BY_DECISION.iter().map(|r| r.to_string()))
         .collect();
+    kept.sort_by_key(|r| {
+        let (kind, name) = r.split_once('\t').unwrap_or((r.as_str(), ""));
+        let rank = ["key", "route", "command"].iter().position(|k| *k == kind);
+        (rank, name.as_bytes().to_vec())
+    });
     assert_eq!(kept, rust);
 }
 
@@ -249,7 +268,7 @@ fn the_sources_declare_the_frozen_capabilities() {
     );
     let routes = parse_rust_routes(&rust_sources("src/routing"));
     let commands = parse_rust_commands(&rust_sources("src/cmd"));
-    assert_eq!((keys.len(), routes.len(), commands.len()), (79, 62, 9));
+    assert_eq!((keys.len(), routes.len(), commands.len()), (85, 63, 9));
 
     let mut detected = String::new();
     for (kind, values) in [("key", &keys), ("route", &routes), ("command", &commands)] {
