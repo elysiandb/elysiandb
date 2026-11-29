@@ -169,7 +169,7 @@ fn reserved_route(h: &RequestHeader) -> bool {
         Some(i) => &uri[..i],
         None => uri,
     };
-    observe::excluded(path)
+    path == b"/health" || path == b"/ready"
 }
 
 pub fn new_http_server() -> Server {

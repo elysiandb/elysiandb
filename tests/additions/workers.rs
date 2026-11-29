@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use elysiandb::boot;
 use elysiandb::httpd::{
-    RESERVE_WORKERS, RequestCtx, RequestHeader, Server, ServerConfig, bind_tcp4, handler,
-    worker_limit,
+    RESERVE_WORKERS, RESERVED_QUEUE, RequestCtx, RequestHeader, Server, ServerConfig, bind_tcp4,
+    handler, worker_limit,
 };
 
 use crate::boot::{ping, quiet_log, start_tcp, threads};
@@ -383,4 +383,67 @@ fn test_sequential_requests_are_served_by_the_same_worker() {
     }
 
     assert!(seen.len() <= 2, "{} workers served 20 requests", seen.len());
+}
+
+fn every_route(_h: &RequestHeader) -> bool {
+    true
+}
+
+#[test]
+fn test_the_reserved_queue_holds_a_bounded_number_of_requests() {
+    let _serial = crate::serial();
+    let gate = Gate::new();
+    let g = gate.clone();
+    let mut cfg = ServerConfig::new(handler(move |ctx: &mut RequestCtx| {
+        if ctx.path() == b"/hold" {
+            g.pass();
+        }
+        let path = ctx.path().to_vec();
+        ctx.set_body(path);
+    }));
+    cfg.workers = 1;
+    cfg.reserved = Some(every_route);
+    cfg.queue_timeout = Duration::from_millis(200);
+    let s = Running::start(cfg);
+
+    let busy = 1 + RESERVE_WORKERS;
+    let mut held = Vec::new();
+    for _ in 0..busy {
+        let mut conn = s.connect();
+        conn.write_all(b"GET /hold HTTP/1.1\r\nHost: h\r\n\r\n")
+            .expect("held request");
+        held.push(conn);
+    }
+    wait_for("the held requests did not start", || {
+        gate.entered.load(Ordering::SeqCst) == busy
+    });
+
+    let mut waiting = Vec::new();
+    for _ in 0..RESERVED_QUEUE + 1 {
+        let mut conn = s.connect();
+        conn.write_all(b"GET /waiting HTTP/1.1\r\nHost: h\r\n\r\n")
+            .expect("waiting request");
+        waiting.push(conn);
+    }
+    std::thread::sleep(Duration::from_millis(600));
+    gate.open.store(true, Ordering::SeqCst);
+
+    for conn in &mut held {
+        assert_eq!(read_reply(conn).body, b"/hold");
+    }
+    let mut served = 0;
+    let mut refused = 0;
+    for conn in &mut waiting {
+        let reply = read_reply(conn);
+        match reply.status.as_str() {
+            "HTTP/1.1 200 OK" => {
+                assert_eq!(reply.body, b"/waiting");
+                served += 1;
+            }
+            "HTTP/1.1 503 Service Unavailable" => refused += 1,
+            other => panic!("unexpected answer {other}"),
+        }
+    }
+    assert_eq!(served, RESERVED_QUEUE, "{refused} refused");
+    assert_eq!(refused, 1, "{served} served");
 }

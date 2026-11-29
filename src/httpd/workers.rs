@@ -20,6 +20,7 @@ const SPAWN_RETRY_MIN: Duration = Duration::from_millis(5);
 const SPAWN_RETRY_MAX: Duration = Duration::from_secs(1);
 
 pub const RESERVE_WORKERS: usize = 2;
+pub const RESERVED_QUEUE: usize = 64;
 
 pub fn worker_limit() -> usize {
     (procs() * WORKERS_PER_PROC).clamp(MIN_WORKERS, MAX_WORKERS)
@@ -114,7 +115,7 @@ impl Pool {
 
     pub(crate) fn submit(&self, job: Job, reserved: bool, expires: Option<Instant>) {
         let mut st = self.shared.state.lock();
-        if reserved {
+        if reserved && st.reserved.len() < RESERVED_QUEUE {
             st.reserved.push_back(job);
             if st.idle_reserve > 0 {
                 drop(st);

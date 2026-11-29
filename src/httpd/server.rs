@@ -650,7 +650,7 @@ impl ServerInner {
     pub(crate) fn dispatch(self: &Arc<Self>, st: ConnState) {
         let server = self.clone();
         let reserved = st.reserved;
-        let expires = if reserved || self.cfg.queue_timeout.is_zero() {
+        let expires = if self.cfg.queue_timeout.is_zero() {
             None
         } else {
             Some(Instant::now() + self.cfg.queue_timeout)
