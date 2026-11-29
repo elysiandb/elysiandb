@@ -87,6 +87,29 @@ fn capture_deps<E: AsRef<[u8]>>(entities: &[E]) -> Option<Arc<[Dependency]>> {
     Some(deps.into())
 }
 
+#[derive(Clone, Default)]
+pub struct Stamp(Option<Arc<[Dependency]>>);
+
+pub fn stamp<E: AsRef<[u8]>>(entities: &[E]) -> Stamp {
+    Stamp(capture_deps(entities))
+}
+
+impl Stamp {
+    fn unchanged(&self) -> bool {
+        let Some(deps) = &self.0 else {
+            return true;
+        };
+
+        let key_of = version_key_of();
+        let text_of = version_of();
+        deps.iter().all(|d| match (&d.version, key_of, text_of) {
+            (Version::Key(k), Some(key_of), _) => key_of(&d.entity) == *k,
+            (Version::Text(t), _, Some(text_of)) => text_of(&d.entity) == *t,
+            _ => false,
+        })
+    }
+}
+
 impl CacheItem {
     fn fresh(&self, now: i64) -> bool {
         if now > self.exp {
@@ -381,6 +404,23 @@ impl CacheStore {
         V: AsRef<[u8]> + Into<Arc<[u8]>>,
         E: AsRef<[u8]>,
     {
+        self.insert_data(entity, hash, value, capture_deps(entities));
+    }
+
+    pub fn set_with_stamp<V>(&self, entity: &[u8], hash: &[u8], value: V, stamp: &Stamp)
+    where
+        V: AsRef<[u8]> + Into<Arc<[u8]>>,
+    {
+        if !stamp.unchanged() {
+            return;
+        }
+        self.insert_data(entity, hash, value, stamp.0.clone());
+    }
+
+    fn insert_data<V>(&self, entity: &[u8], hash: &[u8], value: V, deps: Option<Arc<[Dependency]>>)
+    where
+        V: AsRef<[u8]> + Into<Arc<[u8]>>,
+    {
         let Some(key) = hash_key(hash) else {
             return;
         };
@@ -392,7 +432,6 @@ impl CacheStore {
         }
 
         let exp = Time::now().add(self.ttl).unix_nano();
-        let deps = capture_deps(entities);
         let item = CacheItem {
             v: value.into(),
             exp,
@@ -432,6 +471,23 @@ impl CacheStore {
         V: AsRef<[u8]> + Into<Arc<[u8]>>,
         E: AsRef<[u8]>,
     {
+        self.insert_id(entity, id, value, capture_deps(entities));
+    }
+
+    pub fn set_by_id_with_stamp<V>(&self, entity: &[u8], id: &[u8], value: V, stamp: &Stamp)
+    where
+        V: AsRef<[u8]> + Into<Arc<[u8]>>,
+    {
+        if !stamp.unchanged() {
+            return;
+        }
+        self.insert_id(entity, id, value, stamp.0.clone());
+    }
+
+    fn insert_id<V>(&self, entity: &[u8], id: &[u8], value: V, deps: Option<Arc<[Dependency]>>)
+    where
+        V: AsRef<[u8]> + Into<Arc<[u8]>>,
+    {
         let e = self.entity_or_create(entity);
 
         if !self.admit(value.as_ref().len()) {
@@ -439,7 +495,6 @@ impl CacheStore {
         }
 
         let exp = Time::now().add(self.ttl).unix_nano();
-        let deps = capture_deps(entities);
         let item = CacheItem {
             v: value.into(),
             exp,

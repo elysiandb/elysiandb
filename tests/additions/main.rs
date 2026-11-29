@@ -8,6 +8,7 @@ mod batch;
 mod boot;
 mod build;
 mod cache;
+mod cached;
 mod checkpoint;
 mod checks;
 mod commit;
