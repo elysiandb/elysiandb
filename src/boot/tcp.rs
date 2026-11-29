@@ -497,6 +497,7 @@ impl Listening {
     }
 
     fn serve(&self, mut conn: Connection) {
+        let _settle = Settle(conn.id);
         match conn.advance() {
             Next::Wait => self.park(conn),
             Next::Close => conn.finish(),
@@ -527,6 +528,18 @@ impl Host<Connection> for Listening {
     fn ready(self: &Arc<Self>, conn: Connection) {
         let listening = self.clone();
         workers().submit(Box::new(move |_| listening.serve(conn)), false, None);
+    }
+}
+
+struct Settle(u64);
+
+impl Drop for Settle {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            unregister(self.0);
+            metrics::tcp_connection_closed();
+            CONNS.done();
+        }
     }
 }
 

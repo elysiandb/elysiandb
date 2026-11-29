@@ -447,3 +447,44 @@ fn test_the_reserved_queue_holds_a_bounded_number_of_requests() {
     assert_eq!(served, RESERVED_QUEUE, "{refused} refused");
     assert_eq!(refused, 1, "{served} served");
 }
+
+#[test]
+fn test_a_task_that_panics_leaves_the_worker_serving() {
+    let _serial = crate::serial();
+    let _log = quiet_log();
+    let mut cfg = ServerConfig::new(handler(|ctx: &mut RequestCtx| {
+        if ctx.path() == b"/fail" {
+            panic!("the task stops here");
+        }
+        ctx.set_body(b"ok");
+    }));
+    cfg.workers = 1;
+    let s = Running::start(cfg);
+
+    let mut failing = s.connect();
+    failing
+        .write_all(b"GET /fail HTTP/1.1\r\nHost: h\r\n\r\n")
+        .expect("failing request");
+    assert!(
+        closed_by_server(&mut failing),
+        "the failed connection stays open"
+    );
+
+    for _ in 0..3 {
+        let mut conn = s.connect();
+        conn.write_all(b"GET /ok HTTP/1.1\r\nHost: h\r\n\r\n")
+            .expect("request");
+        let reply = read_reply(&mut conn);
+        assert_eq!(reply.status, "HTTP/1.1 200 OK");
+        assert_eq!(reply.body, b"ok");
+    }
+
+    let started = Instant::now();
+    assert!(
+        s.server
+            .shutdown_with_timeout(Duration::from_secs(5))
+            .is_ok(),
+        "the server does not stop after a failed task"
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+}

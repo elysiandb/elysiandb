@@ -891,13 +891,57 @@ fn test_handler_runs_on_elastic_workers() {
 }
 
 #[test]
-fn test_handler_panic_outside_a_recovery_point_ends_the_process() {
-    const NAME: &str = "server_test::test_handler_panic_outside_a_recovery_point_ends_the_process";
+fn test_handler_panic_outside_a_recovery_point_keeps_the_server_running() {
+    const NAME: &str =
+        "server_test::test_handler_panic_outside_a_recovery_point_keeps_the_server_running";
     if std::env::var_os("RUN_FATAL_HELPER").is_some_and(|v| v == "http-worker") {
         elysiandb::sync::install_base_panic_hook();
         let ts = TestServer::start(elysian_config(|ctx: &mut RequestCtx| {
             if ctx.path() == b"/panic" {
                 std::panic::panic_any("handler failure");
+            }
+            ctx.set_body_string("ok");
+        }));
+        let (failed, _) = roundtrip(&ts, b"GET /panic HTTP/1.1\r\nHost: h\r\n\r\n");
+        let (served, _) = roundtrip(
+            &ts,
+            b"GET /ok HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n",
+        );
+        println!(
+            "failed={} served={}",
+            failed.len(),
+            text(&served).ends_with("ok")
+        );
+        return;
+    }
+
+    let _g = serial();
+    let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([NAME, "--exact", "--test-threads=1", "--nocapture"])
+        .env("RUN_FATAL_HELPER", "http-worker")
+        .env_remove("RUST_BACKTRACE")
+        .output()
+        .expect("child test run");
+
+    let stdout = text(&out.stdout);
+    let logs = format!("{stdout}{}", text(&out.stderr));
+    assert!(out.status.success(), "{:?}: {logs}", out.status);
+    assert!(stdout.contains("failed=0 served=true"), "{stdout}");
+    assert!(
+        logs.contains("a task stopped on a panic, the worker goes on"),
+        "{logs}"
+    );
+}
+
+#[test]
+fn test_a_panic_under_a_fatal_guard_still_ends_the_process() {
+    const NAME: &str = "server_test::test_a_panic_under_a_fatal_guard_still_ends_the_process";
+    if std::env::var_os("RUN_FATAL_HELPER").is_some_and(|v| v == "http-guard") {
+        elysiandb::sync::install_base_panic_hook();
+        let ts = TestServer::start(elysian_config(|ctx: &mut RequestCtx| {
+            if ctx.path() == b"/panic" {
+                let _fatal = elysiandb::sync::FatalOnPanic;
+                std::panic::panic_any("guarded failure");
             }
             ctx.set_body_string("ok");
         }));
@@ -909,11 +953,11 @@ fn test_handler_panic_outside_a_recovery_point_ends_the_process() {
     let _g = serial();
     let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
         .args([NAME, "--exact", "--test-threads=1"])
-        .env("RUN_FATAL_HELPER", "http-worker")
+        .env("RUN_FATAL_HELPER", "http-guard")
         .env_remove("RUST_BACKTRACE")
         .output()
         .expect("child test run");
 
     assert_eq!(out.status.code(), Some(2), "{:?}", out.status);
-    assert_eq!(text(&out.stderr), "fatal error: handler failure\n");
+    assert_eq!(text(&out.stderr), "fatal error: guarded failure\n");
 }

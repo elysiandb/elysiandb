@@ -1,9 +1,13 @@
 use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::globals::procs;
-use crate::sync::{Condvar, Mutex};
+use crate::log::{self, Logger};
+use crate::sync::{Condvar, Mutex, panic_message};
+
+const POOL_LOG: Logger = log::for_component("workers");
 
 pub(crate) struct Turn {
     pub(crate) expired: bool,
@@ -188,9 +192,15 @@ fn run(shared: &Shared, slot: Option<usize>) {
             st.idle_reserve -= 1;
         };
         drop(st);
-        job(Turn {
+        let turn = Turn {
             expired,
             reserve: slot.is_none(),
-        });
+        };
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| job(turn))) {
+            POOL_LOG.error(
+                "a task stopped on a panic, the worker goes on",
+                crate::kv!["panic" => panic_message(payload.as_ref())],
+            );
+        }
     }
 }
