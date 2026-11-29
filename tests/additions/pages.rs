@@ -404,3 +404,197 @@ fn test_values_changed_in_place_by_a_batch_are_written_to_disk() {
         );
     }
 }
+
+fn shape(p: &Page) -> (u64, usize, Vec<usize>) {
+    (
+        p.total(),
+        p.len(),
+        p.kids().iter().map(|k| Arc::as_ptr(k) as usize).collect(),
+    )
+}
+
+#[test]
+fn test_a_private_page_held_by_a_reader_is_copied_when_the_batch_changes_it() {
+    let _serial = crate::serial();
+    let tok = Token::new();
+    let mut w = Tree::new(None).with_token(Some(&tok));
+    for i in 0..200 {
+        w = w.put(format!("p{i:04}").as_bytes(), b"old").0;
+    }
+
+    let Some(root) = w.root().cloned() else {
+        unreachable!()
+    };
+    let held_root = w.page(&root);
+    assert!(!held_root.leaf(), "200 keys fit in a single page");
+    let Some(first) = held_root.kids().first().cloned() else {
+        unreachable!()
+    };
+    let held_leaf = w.page(&first);
+    let root_before = shape(&held_root);
+    let leaf_before = encoded(&held_leaf);
+    assert!(leaf_before.is_some(), "the first leaf cannot be encoded");
+
+    w = w.put(b"p0000", b"new").0;
+    w = w.put(b"p9999", b"added").0;
+
+    assert_eq!(
+        shape(&held_root),
+        root_before,
+        "the batch changed the root page a reader holds"
+    );
+    assert_eq!(
+        encoded(&held_leaf),
+        leaf_before,
+        "the batch changed the leaf page a reader holds"
+    );
+    assert_eq!(w.get(b"p0000").as_deref(), Some(&b"new"[..]));
+    assert_eq!(w.get(b"p9999").as_deref(), Some(&b"added"[..]));
+    assert_eq!(w.len(), 201);
+    drop(held_leaf);
+    drop(held_root);
+
+    w = w.put(b"p0001", b"again").0;
+    tok.freeze();
+    assert_eq!(w.get(b"p0000").as_deref(), Some(&b"new"[..]));
+    assert_eq!(w.get(b"p0001").as_deref(), Some(&b"again"[..]));
+    assert_eq!(w.get(b"p9999").as_deref(), Some(&b"added"[..]));
+    for i in 2..200 {
+        assert_eq!(
+            w.get(format!("p{i:04}").as_bytes()).as_deref(),
+            Some(&b"old"[..]),
+            "key {i} changed"
+        );
+    }
+    assert_eq!(w.len(), 201);
+}
+
+fn versioned(i: usize, round: usize) -> Vec<u8> {
+    format!("value-{i:08}-r{round:06}-").repeat(3).into_bytes()
+}
+
+fn some_version(i: usize, v: &[u8]) -> bool {
+    let len = versioned(i, 0).len();
+    let part = len / 3;
+    v.len() == len
+        && v.starts_with(format!("value-{i:08}-r").as_bytes())
+        && v[..part] == v[part..2 * part]
+        && v[..part] == v[2 * part..]
+}
+
+#[test]
+fn test_pages_read_while_a_checkpoint_writes_and_evicts_them() {
+    let _serial = crate::serial();
+    const KEYS: usize = 20000;
+    const CHANGED: usize = 500;
+    let key = |i: usize| format!("key-{i:08}").into_bytes();
+    let dir = TempDir::new();
+    let store = match durable::open_page_store(None, dir.path(), 1 << 30, 0) {
+        Ok(store) => store,
+        Err(e) => panic!("{e}"),
+    };
+
+    let tok = Token::new();
+    let ld: Arc<dyn Loader> = store.clone();
+    let mut tree = Tree::new(Some(ld)).with_token(Some(&tok));
+    for i in 0..KEYS {
+        tree = tree.put(&key(i), &versioned(i, 0)).0;
+    }
+    tok.freeze();
+    let tree = tree.with_token(None);
+    if let Err(e) = store.flush_tree(&tree) {
+        panic!("{e}");
+    }
+
+    let current = Arc::new(Mutex::new(tree));
+    let stop = Arc::new(AtomicBool::new(false));
+    let wrong = Arc::new(AtomicUsize::new(0));
+    let mut readers = Vec::new();
+    for t in 0..4usize {
+        let (current, stop, wrong) = (current.clone(), stop.clone(), wrong.clone());
+        readers.push(thread::spawn(move || {
+            let mut x = 0x2545_f491_u64.wrapping_mul(t as u64 + 1);
+            while !stop.load(Ordering::Relaxed) {
+                let tree = current.lock().clone();
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let i = (x % KEYS as u64) as usize;
+                match tree.get(&key(i)) {
+                    Some(v) if some_version(i, &v) => {}
+                    _ => {
+                        wrong.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                let mut next = i;
+                tree.ascend_from(&key(i), |k, v| {
+                    if k != key(next) || !some_version(next, v) {
+                        wrong.fetch_add(1, Ordering::Relaxed);
+                        return false;
+                    }
+                    next += 1;
+                    next < i + 50
+                });
+            }
+        }));
+    }
+    let evicting = store.clone();
+    let estop = stop.clone();
+    readers.push(thread::spawn(move || {
+        while !estop.load(Ordering::Relaxed) {
+            evicting.set_limit(1);
+            evicting.set_limit(1 << 30);
+            evicting.sweep();
+        }
+    }));
+
+    let (wcurrent, wstop, wstore) = (current.clone(), stop.clone(), store.clone());
+    let writer = thread::spawn(move || {
+        let mut expected = vec![0usize; KEYS];
+        let mut round = 0usize;
+        while !wstop.load(Ordering::Relaxed) {
+            round += 1;
+            let base = wcurrent.lock().clone();
+            let tok = Token::new();
+            let mut w = base.with_token(Some(&tok));
+            for j in 0..CHANGED {
+                let i = (round * 7919 + j * 31) % KEYS;
+                w = w.put(&key(i), &versioned(i, round)).0;
+                expected[i] = round;
+            }
+            tok.freeze();
+            let w = w.with_token(None);
+            *wcurrent.lock() = w.clone();
+            if let Err(e) = wstore.flush_tree(&w) {
+                panic!("{e}");
+            }
+        }
+        (round, expected)
+    });
+
+    thread::sleep(EVICT_TIME);
+    stop.store(true, Ordering::Relaxed);
+    let Ok((rounds, expected)) = writer.join() else {
+        panic!("the writer of the test panicked");
+    };
+    for t in readers {
+        if t.join().is_err() {
+            panic!("a thread of the test panicked");
+        }
+    }
+
+    assert_eq!(
+        wrong.load(Ordering::Relaxed),
+        0,
+        "readers saw wrong documents"
+    );
+    assert!(rounds > 1, "the writer wrote only {rounds} versions");
+    let tree = current.lock().clone();
+    for (i, &round) in expected.iter().enumerate() {
+        assert_eq!(
+            tree.get(&key(i)).as_deref(),
+            Some(&versioned(i, round)[..]),
+            "key {i} reads back wrong"
+        );
+    }
+}
