@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use elysiandb::datastore::{self, Engine, Options};
+use elysiandb::ariane::{self, Engine, Options};
 use elysiandb::durable::Fs;
 use elysiandb::gocompat::json::{Map, Value};
 use elysiandb::journal;
@@ -174,7 +174,7 @@ pub fn run_until_down(fs: &MemFs, e: &Engine, work: impl FnOnce() + Send) {
 fn crash_run(dir: &Path, crash_at: i64, steps: usize) -> (MemFs, Ledger) {
     let fs = new_mem_fs();
     fs.set_crash_at(crash_at);
-    let e = match datastore::open(engine_options(dir, &fs)) {
+    let e = match ariane::open(engine_options(dir, &fs)) {
         Ok(e) => e,
         Err(err) => {
             if crash_at > 0 {
@@ -194,7 +194,7 @@ fn crash_run(dir: &Path, crash_at: i64, steps: usize) -> (MemFs, Ledger) {
 fn reopen_and_check(label: &str, dir: &Path, image: &MemFs, acked: &Ledger) {
     let mut l = acked.clone();
 
-    let e = datastore::open(engine_options(dir, image))
+    let e = ariane::open(engine_options(dir, image))
         .unwrap_or_else(|err| panic!("{label}: cannot start after the crash: {err}"));
 
     check_ledger(label, &e, &l);
@@ -209,7 +209,7 @@ fn reopen_and_check(label: &str, dir: &Path, image: &MemFs, acked: &Ledger) {
     e.close()
         .unwrap_or_else(|err| panic!("{label}: cannot close after recovery: {err}"));
 
-    let e = datastore::open(engine_options(dir, image))
+    let e = ariane::open(engine_options(dir, image))
         .unwrap_or_else(|err| panic!("{label}: cannot start a second time: {err}"));
     l.docs.insert("after".into(), "after".into());
     check_ledger(&format!("{label} (second start)"), &e, &l);
@@ -254,7 +254,7 @@ fn state_survives_repeated_restarts() {
     let mut l = Ledger::default();
 
     for round in 0..40usize {
-        let e = datastore::open(engine_options(dir, &fs))
+        let e = ariane::open(engine_options(dir, &fs))
             .unwrap_or_else(|err| panic!("round {round}: {err}"));
         check_ledger(&format!("round {round}"), &e, &l);
 

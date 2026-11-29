@@ -26,7 +26,7 @@ Here is a related and explicative article https://dev.to/taymour/why-i-built-ely
 
 ## Storage Engine
 
-ElysianDB runs on its own storage engine, `internal`, designed together with its API. It is the only engine and the default one; the configuration can name it:
+ElysianDB runs on its own storage engine, Ariane, designed together with its API. It is the only engine and the default one; the configuration names it `internal`:
 
 ```yaml
 engine:

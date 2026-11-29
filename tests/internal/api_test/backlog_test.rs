@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
 use elysiandb::api::{self, ListQuery};
-use elysiandb::datastore::{
+use elysiandb::ariane::{
     self, Doc, Engine, INDEX_BITMAP, INDEX_FILTER, INDEX_SEARCH, INDEX_SORT, IndexSpec, KEY_LOWER,
     Options, append_escaped, composite_spec,
 };
@@ -179,7 +179,7 @@ fn an_index_in_backlog_is_rebuilt_after_a_crash() {
     let _ = storage::close();
 
     let open = || -> Arc<Engine> {
-        match datastore::open(Options {
+        match ariane::open(Options {
             folder: cfg_folder.clone(),
             shards: 4,
             background: true,

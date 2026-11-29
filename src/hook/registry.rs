@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
-use crate::datastore::{Engine, Snapshot, sort_key};
+use crate::ariane::{Engine, Snapshot, sort_key};
 use crate::docpath;
 use crate::engine;
 use crate::gocompat::json::Value;

@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
+use crate::ariane::{self, Engine, Tx, decode_map};
 use crate::configuration::Config;
-use crate::datastore::{self, Engine, Tx, decode_map};
 use crate::globals;
 use crate::gocompat::errors::{self, BoxError};
 use crate::gocompat::json::{self, Encode, EncodeState, Map, Value};
@@ -160,13 +160,12 @@ fn failure_of(err: &BoxError) -> Option<WriteFailure> {
         return Some(WriteFailure::Unencodable);
     }
 
-    if err.downcast_ref::<NotOpen>().is_some()
-        || datastore::is_error(err.as_ref(), datastore::ERR_CLOSED)
+    if err.downcast_ref::<NotOpen>().is_some() || ariane::is_error(err.as_ref(), ariane::ERR_CLOSED)
     {
         return Some(WriteFailure::Closed);
     }
 
-    if datastore::is_error(err.as_ref(), datastore::ERR_ENTITY_FULL) {
+    if ariane::is_error(err.as_ref(), ariane::ERR_ENTITY_FULL) {
         return Some(WriteFailure::EntityFull);
     }
 

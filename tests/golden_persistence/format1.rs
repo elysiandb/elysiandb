@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use elysiandb::datastore::{self, CheckpointData};
+use elysiandb::ariane::{self, CheckpointData};
 use elysiandb::gocompat::json::{self, Map, Value};
 
 use super::common;
@@ -156,7 +156,7 @@ fn same(label: &str, got: &Value, want: &Value) {
 #[test]
 fn format1_checkpoint_reads_like_go() {
     let golden = common::read_json("persistence/format1/checkpoint.json");
-    let ck = datastore::read_checkpoint(&fixture(
+    let ck = ariane::read_checkpoint(&fixture(
         "pr-format1/format1/checkpoint-0000000000000192.ckpt",
     ))
     .unwrap_or_else(|e| panic!("{e}"));
@@ -169,7 +169,7 @@ fn format1_checkpoint_reads_like_go() {
     for row in rows {
         let file = string(row, "file");
         let path = common::golden_path(&format!("persistence/format1/{file}"));
-        match datastore::read_checkpoint(&path) {
+        match ariane::read_checkpoint(&path) {
             Ok(ck) => same(file, &dump(&ck), field(row, "dump")),
             Err(err) => assert_eq!(err.to_string(), string(row, "error"), "{file}"),
         }

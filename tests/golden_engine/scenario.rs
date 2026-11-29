@@ -4,9 +4,7 @@ use std::time::{Duration, Instant};
 use crate::common;
 use crate::keys::{hex_value, obj, same_json};
 use crate::tempdir::TempDir;
-use elysiandb::datastore::{
-    self, Bitset, Engine, INDEX_BITMAP, INDEX_COMPOSITE, Options, Snapshot,
-};
+use elysiandb::ariane::{self, Bitset, Engine, INDEX_BITMAP, INDEX_COMPOSITE, Options, Snapshot};
 use elysiandb::durable::filepath;
 use elysiandb::gocompat::base64::STD_ENCODING;
 use elysiandb::gocompat::json::{self, Map, Value};
@@ -46,7 +44,7 @@ fn bits_of(set: &Bitset) -> Vec<u32> {
     out
 }
 
-fn entries_of(v: &datastore::IndexView) -> Value {
+fn entries_of(v: &ariane::IndexView) -> Value {
     let mut entries: Vec<Value> = Vec::new();
     v.scan_range(None, None, |key, seq| {
         entries.push(Value::Array(vec![
@@ -162,7 +160,7 @@ fn dump(e: &Arc<Engine>, step: &str, indexed: bool) -> Vec<Value> {
             },
         );
         for iname in index_names.unwrap_or_default() {
-            let Some(spec) = datastore::parse_index_name(&iname) else {
+            let Some(spec) = ariane::parse_index_name(&iname) else {
                 continue;
             };
             let what = format!("index:{}", String::from_utf8_lossy(&iname));
@@ -179,7 +177,7 @@ fn dump(e: &Arc<Engine>, step: &str, indexed: bool) -> Vec<Value> {
                     .iter()
                     .map(|p| {
                         let mut k = Vec::new();
-                        datastore::append_terminated(&mut k, p.as_bytes());
+                        ariane::append_terminated(&mut k, p.as_bytes());
                         Value::Array(vec![Value::String((*p).into()), Value::Int(v.rank(&k))])
                     })
                     .collect();
@@ -201,7 +199,7 @@ fn dump(e: &Arc<Engine>, step: &str, indexed: bool) -> Vec<Value> {
                 let subs: Vec<Value> = ["open", "closed", "draft", "none"]
                     .iter()
                     .map(|status| {
-                        let sub = v.sub(&datastore::composite_prefix(status.as_bytes()));
+                        let sub = v.sub(&ariane::composite_prefix(status.as_bytes()));
                         obj(vec![
                             ("status", Value::String((*status).into())),
                             ("len", Value::Int(sub.len())),
@@ -305,7 +303,7 @@ fn dump(e: &Arc<Engine>, step: &str, indexed: bool) -> Vec<Value> {
 
 fn run(background: bool) -> Vec<Value> {
     let tmp = TempDir::new();
-    let e = datastore::open(Options {
+    let e = ariane::open(Options {
         folder: filepath::join(tmp.path(), "data"),
         shards: 8,
         durability: journal::Mode::Sync,
@@ -325,7 +323,7 @@ fn run(background: bool) -> Vec<Value> {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .as_bytes();
-        let update = |f: &mut dyn FnMut(&mut datastore::Tx<'_>)| {
+        let update = |f: &mut dyn FnMut(&mut ariane::Tx<'_>)| {
             e.update(|tx| {
                 f(tx);
                 Ok(())
@@ -341,7 +339,7 @@ fn run(background: bool) -> Vec<Value> {
                 let id = s(o, "id").as_bytes();
                 let raw = json::marshal(o.get("doc").unwrap_or(&Value::Null))
                     .unwrap_or_else(|err| panic!("{err}"));
-                let doc = datastore::decode_map(&raw)
+                let doc = ariane::decode_map(&raw)
                     .unwrap_or_else(|err| panic!("{err}"))
                     .unwrap_or_default();
                 e.update(|tx| tx.put(entity, id, &doc))
@@ -352,7 +350,7 @@ fn run(background: bool) -> Vec<Value> {
                 update(&mut |tx| tx.delete(entity, id));
             }
             "ensure_index" => {
-                let spec = datastore::parse_index_name(s(o, "index").as_bytes())
+                let spec = ariane::parse_index_name(s(o, "index").as_bytes())
                     .unwrap_or_else(|| panic!("bad index {o:?}"));
                 e.ensure_index(entity, &spec);
             }

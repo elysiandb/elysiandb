@@ -5,7 +5,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::acl::{self, ReadMode};
 use crate::api::{self, Guard, GuardError, ListQuery};
-use crate::datastore::{Doc, Engine, Snapshot, decode_map};
+use crate::ariane::{Doc, Engine, Snapshot, decode_map};
 use crate::globals;
 use crate::gocompat::json::Map;
 use crate::log::{self, Throttle};

@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use crate::acl::{self, ReadMode};
 use crate::api::{self, ListResult};
+use crate::ariane::Doc;
 use crate::cache;
 use crate::crypto::rand;
-use crate::datastore::Doc;
 use crate::durable::FsError;
 use crate::globals;
 use crate::gocompat::errors::BoxError;

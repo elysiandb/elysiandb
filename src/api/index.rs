@@ -1,8 +1,8 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 
+use crate::ariane::{Engine, INDEX_SORT, IndexSpec, parse_index_name};
 use crate::cache;
-use crate::datastore::{Engine, INDEX_SORT, IndexSpec, parse_index_name};
 use crate::globals;
 use crate::gocompat::strconv;
 use crate::storage;

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::api::{self, WriteFailure};
-use crate::datastore::{self, ERR_WRITE_FAILED};
+use crate::ariane::{self, ERR_WRITE_FAILED};
 use crate::gocompat::json::append_string;
 use crate::httpd::{
     DEFAULT_MAX_REQUEST_BODY_SIZE, Handler, RequestCtx, RequestHeader, STATUS_INSUFFICIENT_STORAGE,
@@ -125,8 +125,8 @@ fn send_write_failure(ctx: &mut RequestCtx, failure: WriteFailure) {
     observe::set_rejected(ctx, message);
 }
 
-fn send_refused_write(ctx: &mut RequestCtx, err: datastore::Error) {
-    let status = if err == datastore::ERR_DISK_FULL {
+fn send_refused_write(ctx: &mut RequestCtx, err: ariane::Error) {
+    let status = if err == ariane::ERR_DISK_FULL {
         STATUS_INSUFFICIENT_STORAGE
     } else {
         STATUS_SERVICE_UNAVAILABLE

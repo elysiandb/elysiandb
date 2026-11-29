@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use elysiandb::api;
+use elysiandb::ariane::LOG_FOLDER;
 use elysiandb::configuration::{Config, CrashRecoveryConfig, StoreConfig};
-use elysiandb::datastore::LOG_FOLDER;
 use elysiandb::globals;
 use elysiandb::gocompat::json::{Map, Value};
 use elysiandb::journal::{self, KIND_DOC_DELETE, KIND_DOC_PUT, Kind, Position};

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration as StdDuration, Instant};
 
-use crate::datastore::{
+use crate::ariane::{
     Bitset, Doc, Engine, INDEX_BITMAP, INDEX_FILTER, INDEX_REFS, INDEX_SORT, IndexSpec, IndexView,
     KEY_BOOL, KEY_DATE, KEY_ELEMENT, KEY_LOWER, KEY_NUMBER, KEY_PRESENT, KEY_RAW, RefPath,
     SORT_RANK_MISSING, append_escaped, append_number, append_terminated, append_time, decode_map,
@@ -46,7 +46,7 @@ pub struct ListQuery<'a, 'g> {
     pub search: &'a [u8],
     pub includes: &'a [u8],
     pub count_only: bool,
-    pub snapshot: Option<crate::datastore::Snapshot>,
+    pub snapshot: Option<crate::ariane::Snapshot>,
     pub guard: Option<&'g Guard>,
     pub each: Option<&'a mut dyn FnMut(Doc) -> bool>,
 }
@@ -74,7 +74,7 @@ impl Default for ListQuery<'_, '_> {
 
 #[derive(Default)]
 pub struct ListResult<'a> {
-    snap: Option<crate::datastore::Snapshot>,
+    snap: Option<crate::ariane::Snapshot>,
     guard: Option<&'a Guard>,
     pub docs: Vec<Doc>,
     pub total: usize,
@@ -83,14 +83,14 @@ pub struct ListResult<'a> {
 
 type Keep<'k> = &'k mut dyn FnMut(&[u8]) -> bool;
 
-pub fn snapshot(entity: &[u8]) -> Option<crate::datastore::Snapshot> {
+pub fn snapshot(entity: &[u8]) -> Option<crate::ariane::Snapshot> {
     db().map(|e| e.indexed_snapshot(entity))
 }
 
 const DECODED_OVERHEAD: i64 = 4;
 
 impl ListResult<'_> {
-    pub fn snapshot(&self) -> Option<&crate::datastore::Snapshot> {
+    pub fn snapshot(&self) -> Option<&crate::ariane::Snapshot> {
         self.snap.as_ref()
     }
 
@@ -143,7 +143,7 @@ fn doc_key(entity: &[u8], id: &[u8]) -> Vec<u8> {
 }
 
 fn new_doc_reader() -> EntityReader<'static> {
-    let mut snaps: HashMap<Vec<u8>, crate::datastore::Snapshot> = HashMap::new();
+    let mut snaps: HashMap<Vec<u8>, crate::ariane::Snapshot> = HashMap::new();
     let mut cache: HashMap<Vec<u8>, Option<Arc<[u8]>>> = HashMap::new();
 
     Box::new(move |entity, id| {
@@ -275,7 +275,7 @@ fn union(a: Candidates, b: Candidates) -> Candidates {
 
 pub(crate) struct Planner {
     pub(crate) e: Arc<Engine>,
-    pub(crate) snap: crate::datastore::Snapshot,
+    pub(crate) snap: crate::ariane::Snapshot,
     pub(crate) refs: Vec<RefPath>,
     pub(crate) inc: bool,
     pub(crate) depth: usize,
@@ -293,7 +293,7 @@ fn under(path: &[u8], base: &[u8]) -> bool {
 }
 
 impl Planner {
-    pub(crate) fn new(e: Arc<Engine>, snap: crate::datastore::Snapshot, inc: bool) -> Planner {
+    pub(crate) fn new(e: Arc<Engine>, snap: crate::ariane::Snapshot, inc: bool) -> Planner {
         let refs = snap.refs().to_vec();
         Planner {
             e,
@@ -1342,7 +1342,7 @@ impl Lane {
     }
 }
 
-fn heavy_plan(snap: &crate::datastore::Snapshot, cand: &Candidates, eval_includes: &[u8]) -> bool {
+fn heavy_plan(snap: &crate::ariane::Snapshot, cand: &Candidates, eval_includes: &[u8]) -> bool {
     if !eval_includes.is_empty() {
         return snap.len() > HEAVY_CANDIDATES / 8;
     }
@@ -1563,7 +1563,7 @@ fn sort_group(docs: Vec<Doc>, sorts: &[Sort]) -> Vec<Doc> {
 }
 
 fn count_matches(
-    snap: &crate::datastore::Snapshot,
+    snap: &crate::ariane::Snapshot,
     cand: &Candidates,
     needs_match: bool,
     everything_exact: bool,
@@ -1595,7 +1595,7 @@ fn count_matches(
 }
 
 fn iterate_candidates(
-    snap: &crate::datastore::Snapshot,
+    snap: &crate::ariane::Snapshot,
     cand: &Candidates,
     f: &mut dyn FnMut(Doc) -> bool,
 ) {
@@ -1864,7 +1864,7 @@ impl Planner {
 }
 
 pub fn stored_candidates(
-    snap: Option<&crate::datastore::Snapshot>,
+    snap: Option<&crate::ariane::Snapshot>,
     filters: Option<&Filters>,
     node: Option<&FilterNode>,
     includes: &[u8],

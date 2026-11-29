@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use crate::datastore::element_string;
+use crate::ariane::element_string;
 use crate::docpath::{self, Resolved};
 use crate::gocompat::json::{Map, Value};
 use crate::gocompat::strconv;

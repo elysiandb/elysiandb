@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use elysiandb::datastore;
+use elysiandb::ariane;
 use elysiandb::durable::{Fs, filepath};
 
 use super::crash_test::{Ledger, check_ledger, doc, engine_options, run_workload, text};
@@ -11,7 +11,7 @@ use super::tempdir::TempDir;
 
 fn filled_disk(dir: &Path) -> (MemFs, Ledger) {
     let fs = new_mem_fs();
-    let e = datastore::open(engine_options(dir, &fs)).unwrap_or_else(|err| panic!("{err}"));
+    let e = ariane::open(engine_options(dir, &fs)).unwrap_or_else(|err| panic!("{err}"));
 
     let mut l = Ledger::default();
     run_workload(&e, &mut l, 60);
@@ -140,7 +140,7 @@ fn damaged_files_never_prevent_a_start() {
         let (fs, l) = filled_disk(dir);
         damage(&fs, dir);
 
-        let e = datastore::open(engine_options(dir, &fs))
+        let e = ariane::open(engine_options(dir, &fs))
             .unwrap_or_else(|err| panic!("{name}: the engine must start: {err}"));
 
         if keeps {
@@ -153,7 +153,7 @@ fn damaged_files_never_prevent_a_start() {
             .unwrap_or_else(|err| panic!("{name}: the engine must checkpoint again: {err}"));
         e.close().unwrap_or_else(|err| panic!("{name}: {err}"));
 
-        let e = datastore::open(engine_options(dir, &fs)).unwrap_or_else(|err| {
+        let e = ariane::open(engine_options(dir, &fs)).unwrap_or_else(|err| {
             panic!("{name}: the engine must start again after repairing: {err}")
         });
         assert!(
@@ -171,7 +171,7 @@ fn a_full_disk_never_acknowledges_a_lost_write() {
     let tmp = TempDir::new();
     let dir = tmp.path();
     let fs = new_mem_fs();
-    let e = datastore::open(engine_options(dir, &fs)).unwrap_or_else(|err| panic!("{err}"));
+    let e = ariane::open(engine_options(dir, &fs)).unwrap_or_else(|err| panic!("{err}"));
 
     let mut l = Ledger::default();
     run_workload(&e, &mut l, 20);
@@ -222,7 +222,7 @@ fn a_full_disk_never_acknowledges_a_lost_write() {
     e.abandon();
 
     let image = fs.after_power_loss();
-    let e = datastore::open(engine_options(dir, &image)).unwrap_or_else(|err| panic!("{err}"));
+    let e = ariane::open(engine_options(dir, &image)).unwrap_or_else(|err| panic!("{err}"));
     check_ledger("after a full disk", &e, &l);
     e.abandon();
 }
@@ -239,7 +239,7 @@ fn a_previous_manifest_from_another_chain_is_ignored() {
     });
 
     for round in 0..3 {
-        let e = datastore::open(engine_options(dir, &fs))
+        let e = ariane::open(engine_options(dir, &fs))
             .unwrap_or_else(|err| panic!("round {round}: {err}"));
         check_ledger(&format!("round {round}"), &e, &l);
         e.compact_pages().unwrap_or_else(|err| {

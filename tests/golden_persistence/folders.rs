@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use elysiandb::datastore::{
+use elysiandb::ariane::{
     self, Engine, INDEX_BITMAP, INDEX_COMPOSITE, INDEX_FILTER, INDEX_REFS, INDEX_SEARCH,
     INDEX_SORT, IndexSpec, ORIGIN_ADVISOR, ORIGIN_HOOK, ORIGIN_QUERY, Options,
 };
@@ -85,7 +85,7 @@ pub fn folder_dump(e: &Engine) -> Value {
         for iname in e.index_names(name).unwrap_or_default() {
             let mut row = Map::new();
             row.insert("name".into(), text(&iname));
-            let Some(spec) = datastore::parse_index_name(&iname) else {
+            let Some(spec) = ariane::parse_index_name(&iname) else {
                 row.insert("parsed".into(), Value::Bool(false));
                 idx.push(Value::Object(row));
                 continue;
@@ -189,7 +189,7 @@ fn same(label: &str, got: &Value, want: &Value) {
 }
 
 fn open(dir: &Path) -> Arc<Engine> {
-    datastore::open(folder_options(dir)).unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+    ariane::open(folder_options(dir)).unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
 }
 
 #[test]
@@ -298,7 +298,7 @@ pub fn workload_doc(i: usize) -> Map {
 
 fn must(
     e: &Engine,
-    mut f: impl FnMut(&mut datastore::Tx<'_>) -> Result<(), elysiandb::gocompat::errors::BoxError>,
+    mut f: impl FnMut(&mut ariane::Tx<'_>) -> Result<(), elysiandb::gocompat::errors::BoxError>,
 ) {
     e.update(|tx| f(tx)).unwrap_or_else(|err| panic!("{err}"));
 }

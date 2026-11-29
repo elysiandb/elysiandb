@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::common;
-use elysiandb::datastore::{self, KEY_LOWER};
+use elysiandb::ariane::{self, KEY_LOWER};
 use elysiandb::docpath;
 use elysiandb::gocompat::fmt::{self as gofmt, Arg};
 use elysiandb::gocompat::json::{self, Value};
@@ -48,14 +48,14 @@ fn golden_strings() {
                 assert_eq!(String::from_utf8_lossy(&out), s(row, "out"), "{row:?}");
             }
             "ElementString" => {
-                let out = datastore::element_string(&Value::Number(float_in(row)));
+                let out = ariane::element_string(&Value::Number(float_in(row)));
                 assert_eq!(String::from_utf8_lossy(&out), s(row, "out"), "{row:?}");
             }
             "ElementString_json" => {
                 let v = json::unmarshal_value(s(row, "in").as_bytes())
                     .unwrap_or_else(|e| panic!("{row:?}: {e}"));
                 assert_eq!(
-                    common::hex(&datastore::element_string(&v)),
+                    common::hex(&ariane::element_string(&v)),
                     s(row, "out"),
                     "{row:?}"
                 );
@@ -67,13 +67,13 @@ fn golden_strings() {
             }
             "lowerKey" => {
                 assert_eq!(
-                    common::hex(&datastore::lower_key(&common::unhex(s(row, "in")))),
+                    common::hex(&ariane::lower_key(&common::unhex(s(row, "in")))),
                     s(row, "out"),
                     "{row:?}"
                 );
             }
             "PatternTrigrams" => {
-                let got = datastore::pattern_trigrams(&common::unhex(s(row, "in")));
+                let got = ariane::pattern_trigrams(&common::unhex(s(row, "in")));
                 let want: Vec<String> = row
                     .get("out")
                     .and_then(Value::as_array)
@@ -108,7 +108,7 @@ fn golden_strings() {
     while start <= 0x10ffff {
         if !(0xd800..0xe000).contains(&start) {
             let b = block(start);
-            let got = common::hex(&datastore::composite_prefix(&b));
+            let got = common::hex(&ariane::composite_prefix(&b));
             match blocks.get(&start) {
                 Some(want) => {
                     assert_eq!(&got, want, "block {start:#x}");
@@ -116,7 +116,7 @@ fn golden_strings() {
                 }
                 None => {
                     let mut unchanged = vec![KEY_LOWER];
-                    datastore::append_terminated(&mut unchanged, &b);
+                    ariane::append_terminated(&mut unchanged, &b);
                     assert_eq!(got, common::hex(&unchanged), "block {start:#x}");
                 }
             }

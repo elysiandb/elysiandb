@@ -580,9 +580,9 @@ From this version on, take a backup with `elysiandb backup` before each upgrade,
 
 ## Storage Engine
 
-ElysianDB runs on its own storage engine, `internal`, designed together with the API: it knows entities, insertion order, references, schemas, the filter language and hooks. It is the only engine, and it requires no external dependencies.
+ElysianDB runs on its own storage engine, Ariane, designed together with the API: it knows entities, insertion order, references, schemas, the filter language and hooks. It is the only engine, and it requires no external dependencies.
 
-It is used by default, and `elysian.yaml` can name it:
+It is used by default, and `elysian.yaml` names it `internal`:
 
 ```yaml
 engine:
@@ -607,7 +607,7 @@ This engine is **production-ready**. It is well suited for prototyping, embedded
 
 ### Storage engine internals
 
-This section describes the `internal` engine.
+This section describes Ariane, the ElysianDB storage engine (`engine.name: internal`).
 
 **The log is the data.** Every document and KV change is appended once to log segments (`log/000001.seg`, …, sealed at 64 MB), as the exact JSON the API returns. The changes of one request or of one transaction form a batch with a CRC32-C checksum, which a replay applies entirely or not at all. One writer writes the batches of every waiting request together (group commit).
 

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
-use elysiandb::datastore::{self, Engine, LOG_FOLDER, MANIFEST_FILE, Options};
+use elysiandb::ariane::{self, Engine, LOG_FOLDER, MANIFEST_FILE, Options};
 use elysiandb::durable::{self, DirEntry, File, Fs, FsError, OpenFlags, OsFs};
 use elysiandb::gocompat::errors::{self, BoxError};
 use elysiandb::gocompat::json::{Map, Value};
@@ -134,7 +134,7 @@ fn open(dir: &Path, fs: &PageReadFs) -> Arc<Engine> {
         fs: Some(files),
         ..Options::default()
     };
-    match datastore::open(opts) {
+    match ariane::open(opts) {
         Ok(e) => e,
         Err(err) => panic!("cannot open the engine: {err}"),
     }
@@ -205,7 +205,7 @@ fn manifest_live(e: &Engine) -> BTreeMap<u32, i64> {
         Ok(data) => data,
         Err(err) => panic!("cannot read {}: {err}", path.display()),
     };
-    let m = match datastore::parse_manifest(&data) {
+    let m = match ariane::parse_manifest(&data) {
         Ok(m) => m,
         Err(err) => panic!("{err}"),
     };

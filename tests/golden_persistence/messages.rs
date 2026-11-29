@@ -252,7 +252,7 @@ fn page_messages(rows: &[Value], root: &Path) -> usize {
 }
 
 fn open_err(dir: &Path) -> String {
-    match elysiandb::datastore::open(folder_options(dir)) {
+    match elysiandb::ariane::open(folder_options(dir)) {
         Ok(_) => panic!("{} must not open", dir.display()),
         Err(err) => err.to_string(),
     }
@@ -286,7 +286,7 @@ fn engine_messages_match_go() {
     let mut checked = 0;
 
     let locked = filepath::join(tmp.path(), "locked");
-    let e = elysiandb::datastore::open(folder_options(&locked)).unwrap_or_else(|e| panic!("{e}"));
+    let e = elysiandb::ariane::open(folder_options(&locked)).unwrap_or_else(|e| panic!("{e}"));
     let err = open_err(&locked);
     assert_eq!(
         err,
@@ -358,7 +358,7 @@ fn engine_messages_match_go() {
 
     let upgraded = filepath::join(tmp.path(), "format1-prev");
     copy_tree(&super::format1::fixture("pr-format1/format1"), &upgraded);
-    let e = elysiandb::datastore::open(folder_options(&upgraded)).unwrap_or_else(|e| panic!("{e}"));
+    let e = elysiandb::ariane::open(folder_options(&upgraded)).unwrap_or_else(|e| panic!("{e}"));
     e.abandon();
     let unreadable = filepath::join(tmp.path(), "format1-prev-unreadable");
     copy_tree(&upgraded, &unreadable);

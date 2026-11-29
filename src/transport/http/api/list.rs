@@ -177,7 +177,7 @@ pub fn list_controller(ctx: &mut RequestCtx) {
             |item: &crate::gocompat::json::Map| api::stored_filters_match_entity(item, &filters);
         let matches = |item: &crate::gocompat::json::Map| api::filters_match_entity(item, &filters);
         let candidates = api::stored_candidates(snap.as_ref(), Some(&filters), None, &includes);
-        let each = |f: &mut dyn FnMut(crate::datastore::Doc) -> bool| {
+        let each = |f: &mut dyn FnMut(crate::ariane::Doc) -> bool| {
             api::plan(ListQuery {
                 entity: &entity,
                 sort_field: &sort_field,

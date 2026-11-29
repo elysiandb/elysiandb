@@ -319,7 +319,7 @@ pub fn query_controller(ctx: &mut RequestCtx) {
             |item: &Map| api::apply_stored_query_filter(vec![item.clone()], &q.filter).len() == 1;
         let matches = |item: &Map| api::query_filter_matches_entity(&q.filter, item);
         let candidates = api::stored_candidates(snap.as_ref(), None, Some(&q.filter), b"");
-        let each = |f: &mut dyn FnMut(crate::datastore::Doc) -> bool| {
+        let each = |f: &mut dyn FnMut(crate::ariane::Doc) -> bool| {
             let _ = api::stream_query_guarded(&all, Some(&guard), snap.clone(), f);
         };
         let data = lazy_pre_read_page(

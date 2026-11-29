@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use elysiandb::api::{self, ListQuery};
-use elysiandb::datastore::composite_spec;
+use elysiandb::ariane::composite_spec;
 use elysiandb::gocompat::json::{Map, Value};
 use elysiandb::gocompat::rand::{self, Rand};
 use elysiandb::query::{FilterNode, Query, Sort};

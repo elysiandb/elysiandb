@@ -1,5 +1,5 @@
 use elysiandb::api::{self, ListQuery};
-use elysiandb::datastore::{INDEX_BITMAP, IndexSpec};
+use elysiandb::ariane::{INDEX_BITMAP, IndexSpec};
 use elysiandb::gocompat::json::{Map, Value};
 use elysiandb::gocompat::rand::{self, Rand};
 use elysiandb::query::{FilterNode, Query};

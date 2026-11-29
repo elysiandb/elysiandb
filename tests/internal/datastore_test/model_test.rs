@@ -4,7 +4,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use elysiandb::datastore::{self, Engine};
+use elysiandb::ariane::{self, Engine};
 use elysiandb::gocompat::json::Value;
 use elysiandb::gocompat::rand;
 
@@ -63,7 +63,7 @@ fn compare(step: i64, e: &Engine, m: &Model) {
         let mut got: Vec<Vec<u8>> = Vec::new();
         snap.ascend(0, |d| {
             let b = d.bytes().unwrap_or_else(|err| panic!("step {step}: {err}"));
-            let v = datastore::decode_map(&b).ok().flatten().unwrap_or_default();
+            let v = ariane::decode_map(&b).ok().flatten().unwrap_or_default();
             let value = match v.get("v") {
                 Some(Value::String(x)) => x.clone(),
                 _ => String::new(),
@@ -326,7 +326,7 @@ fn child(test: &str, var: &str, dir: &std::path::Path) -> Command {
 #[test]
 fn lock_file_rejects_a_second_process_on_the_folder() {
     if let Some(dir) = std::env::var_os("ELYSIAN_LOCK_CHILD") {
-        match datastore::open(options(std::path::Path::new(&dir))) {
+        match ariane::open(options(std::path::Path::new(&dir))) {
             Err(err) => println!("LOCKED {err}"),
             Ok(_) => println!("OPENED"),
         }
@@ -355,7 +355,7 @@ fn lock_file_rejects_a_second_process_on_the_folder() {
 }
 
 fn crash_child(dir: &std::path::Path) -> ! {
-    let e = match datastore::open(options(dir)) {
+    let e = match ariane::open(options(dir)) {
         Ok(e) => e,
         Err(err) => {
             println!("ERR {err}");
@@ -475,7 +475,7 @@ fn kill9_loses_no_acknowledged_write() {
             }
         }
 
-        let e = datastore::open(options(dir))
+        let e = ariane::open(options(dir))
             .unwrap_or_else(|err| panic!("run {run}: cannot reopen after kill -9: {err}"));
 
         let snap = e.snapshot(b"a");

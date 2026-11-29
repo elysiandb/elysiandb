@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use elysiandb::ariane;
 use elysiandb::configuration::{Config, StoreConfig};
-use elysiandb::datastore;
 use elysiandb::durable::filepath;
 use elysiandb::globals;
 use elysiandb::gocompat::base64::STD_ENCODING;
@@ -276,7 +276,7 @@ fn set_store(dir: &Path) {
     })));
 }
 
-fn open_engine() -> Arc<datastore::Engine> {
+fn open_engine() -> Arc<ariane::Engine> {
     match storage::engine() {
         Some(e) => e,
         None => panic!("the storage is not open"),
@@ -334,12 +334,12 @@ fn migration_moves_the_legacy_files_and_keeps_the_data() {
             _ => panic!("{name} should be moved aside"),
         }
 
-        let kept = filepath::join(&filepath::join(dir.path(), datastore::LEGACY_FOLDER), name);
+        let kept = filepath::join(&filepath::join(dir.path(), ariane::LEGACY_FOLDER), name);
         match std::fs::metadata(&kept) {
             Ok(info) if info.permissions().mode() & 0o777 == 0o600 => {}
             other => panic!(
                 "{name} should be kept in {} with mode 0600: {:?}",
-                datastore::LEGACY_FOLDER,
+                ariane::LEGACY_FOLDER,
                 other.err()
             ),
         }

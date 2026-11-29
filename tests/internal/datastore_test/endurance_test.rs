@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use elysiandb::datastore::{INDEX_FILTER, INDEX_SORT, IndexSpec};
+use elysiandb::ariane::{INDEX_FILTER, INDEX_SORT, IndexSpec};
 use elysiandb::durable::filepath;
 use elysiandb::gocompat::json::Map;
 use elysiandb::gocompat::rand;

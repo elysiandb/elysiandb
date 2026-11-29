@@ -2,8 +2,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use elysiandb::api;
+use elysiandb::ariane::{INDEX_SORT, IndexSpec};
 use elysiandb::configuration::Config;
-use elysiandb::datastore::{INDEX_SORT, IndexSpec};
 use elysiandb::globals;
 use elysiandb::gocompat::json::{Map, Value};
 use elysiandb::memory;
