@@ -9,11 +9,13 @@ use elysiandb::cache;
 use elysiandb::gocompat::json::{self, Map, Value};
 use elysiandb::gocompat::time::Duration as GoDuration;
 use elysiandb::httpd::{Request, RequestCtx};
+use elysiandb::security;
 use elysiandb::sync::Mutex;
 use elysiandb::transport::http::api as http_api;
 
 const RUN: Duration = Duration::from_millis(1500);
 const ACL_ENTITY: &[u8] = b"_elysiandb_core_acl";
+const LISTED: usize = 200;
 
 fn setup() -> crate::hook::Setup {
     let s = crate::hook::setup_with(|cfg| {
@@ -262,5 +264,140 @@ fn test_a_response_read_while_the_access_rules_change_is_not_kept() {
     assert!(
         dropped,
         "a kept response survived a change of the access rules"
+    );
+}
+
+fn list_as(user: &str) -> usize {
+    let mut req = Request::new();
+    req.set_request_uri("/api/items");
+    req.header.set_method("GET");
+    let mut ctx = RequestCtx::new();
+    ctx.init(&req, None);
+    ctx.set_param("entity", "items");
+    ctx.set_user_value(security::USERNAME_KEY, user.as_bytes().to_vec());
+    http_api::list_controller(&mut ctx);
+    match json::unmarshal_value(ctx.response.body_bytes()) {
+        Ok(Value::Array(ref a)) => a.len(),
+        _ => usize::MAX,
+    }
+}
+
+fn access(read_all: bool) -> Map {
+    let permissions = obj(vec![
+        ("create", Value::Bool(false)),
+        ("read", Value::Bool(read_all)),
+        ("update", Value::Bool(false)),
+        ("delete", Value::Bool(false)),
+        ("owning_read", Value::Bool(true)),
+        ("owning_write", Value::Bool(false)),
+        ("owning_delete", Value::Bool(false)),
+        ("owning_update", Value::Bool(false)),
+    ]);
+    obj(vec![
+        ("id", text("u::items")),
+        ("username", text("u")),
+        ("entity", text("items")),
+        ("permissions", Value::Object(permissions)),
+    ])
+}
+
+#[test]
+fn test_a_cached_list_follows_a_change_of_the_access_rules() {
+    let _s = crate::hook::setup_with(|cfg| {
+        cfg.api.cache.enabled = true;
+        cfg.api.hooks.enabled = false;
+        cfg.security.authentication.enabled = true;
+        cfg.security.authentication.mode = "user".to_string();
+    });
+    api::index::register();
+    cache::init_cache(GoDuration(30 * GoDuration::SECOND.0));
+
+    for i in 0..LISTED {
+        let owner = if i == 0 { "u" } else { "someone" };
+        let mut d = obj(vec![
+            ("id", text(&format!("i{i}"))),
+            ("_elysiandb_core_username", text(owner)),
+        ]);
+        assert!(api::write_entity(b"items", &mut d).is_empty());
+    }
+    assert!(api::write_entity(ACL_ENTITY, &mut access(true)).is_empty());
+    let expected = |k: i64| if k % 2 == 0 { LISTED } else { 1 };
+    assert_eq!(list_as("u"), expected(0), "the first list is wrong");
+
+    let started = Arc::new(AtomicI64::new(0));
+    let confirmed = Arc::new(AtomicI64::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let stale = Arc::new(AtomicUsize::new(0));
+    let checked = Arc::new(AtomicUsize::new(0));
+
+    let touch = {
+        let stop = stop.clone();
+        thread::spawn(move || {
+            let mut n = 0i64;
+            while !stop.load(Ordering::Acquire) {
+                n += 1;
+                let changed = obj(vec![("n", Value::Number(n as f64))]);
+                assert!(api::update_entity_by_id(b"items", b"i1", &changed).is_some());
+            }
+        })
+    };
+
+    let mut readers = Vec::new();
+    for _ in 0..4 {
+        let (started, confirmed, stop, stale, checked) = (
+            started.clone(),
+            confirmed.clone(),
+            stop.clone(),
+            stale.clone(),
+            checked.clone(),
+        );
+        readers.push(thread::spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                let before = confirmed.load(Ordering::Acquire);
+                let seen = list_as("u");
+                if started.load(Ordering::Acquire) != before {
+                    continue;
+                }
+                checked.fetch_add(1, Ordering::Relaxed);
+                if seen != expected(before) {
+                    stale.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }));
+    }
+
+    let begun = std::time::Instant::now();
+    let mut k = 0;
+    while begun.elapsed() < RUN {
+        k += 1;
+        started.store(k, Ordering::Release);
+        assert!(api::write_entity(ACL_ENTITY, &mut access(k % 2 == 0)).is_empty());
+        confirmed.store(k, Ordering::Release);
+        thread::sleep(Duration::from_millis(2));
+    }
+    stop.store(true, Ordering::Release);
+    for r in readers {
+        if r.join().is_err() {
+            panic!("a reader panicked");
+        }
+    }
+    if touch.join().is_err() {
+        panic!("the writer of the listed documents panicked");
+    }
+
+    let checked = checked.load(Ordering::Relaxed);
+    assert!(
+        checked > 0,
+        "no read ran without a change of the access rules"
+    );
+    assert_eq!(
+        stale.load(Ordering::Relaxed),
+        0,
+        "lists ignored the access rules in force ({checked} checked)"
+    );
+    assert_eq!(
+        list_as("u"),
+        expected(k),
+        "the last list ignores the last rules"
     );
 }
