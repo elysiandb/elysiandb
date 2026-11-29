@@ -91,7 +91,7 @@ monitoring:
     enabled: false
 ```
 
-Every key added after 0.2.4 is optional. Their defaults keep the 0.2.4 answers, except under overload, where the heavy lane answers `503` instead of letting requests pile up (see Overload and timeouts below).
+Every key added after 0.2.4 is optional. Their defaults keep the 0.2.4 answers, except under overload, where the heavy lane answers `503` instead of letting requests pile up (see Overload and timeouts below). `store.crashRecovery.enabled`, which 0.2.4 already had, defaults to `true` when absent from the configuration.
 
 ### Configuration Fields
 
@@ -504,7 +504,7 @@ This version replaces the storage engine (see Storage engine internals). Take a 
 At the first start on a 0.2.4 data folder (`elysiandb.json`, `elysiandbjson.json`, `elysiandb.expiration.json` and the recovery logs), ElysianDB migrates it:
 
 1. it checks that the disk has at least twice the size of the 0.2.4 files free;
-2. it reads them as 0.2.4 does: it replays the recovery logs when `store.crashRecovery.enabled` is true, drops the keys that expired, and repairs the list of entity types and the id indexes;
+2. it reads them as 0.2.4 does: it replays the recovery logs when `store.crashRecovery.enabled` is set to true in the file, drops the keys that expired, and repairs the list of entity types and the id indexes;
 3. it writes everything into the new engine in the `.migration` sub-folder, documents in the order of the 0.2.4 lists;
 4. it reads the result back and compares every document, KV key and expiration date; any difference stops the start and leaves the folder untouched;
 5. it switches to the new files, moves the 0.2.4 files to `legacy-0.2.4/` (they are never deleted), and logs `storage migrated` with the counts.
@@ -524,7 +524,7 @@ To go back to 0.2.4:
 
 #### Behavior changes since 0.2.4
 
-All of them fix defects of 0.2.4:
+All of them but the last one fix defects of 0.2.4:
 
 * Documents written at the same time on one entity are no longer missing from lists, counts and sorted lists, and a write made while a sort index is built is no longer missing from it.
 * Sorts give ties in insertion order and put documents without the sorted field last, in both directions. Values of different types are ordered like the Query API sorts them: numbers, dates, strings, booleans, then other values.
@@ -541,6 +541,7 @@ All of them fix defects of 0.2.4:
 * The REST API filters through references (for example `filter[author.name]`) and the sort indexes use the referenced documents' current values.
 * Under overload, heavy requests beyond `api.query.maxQueued`, or waiting longer than `api.query.queueTimeoutMs`, are answered `503` `{"error":"server busy"}` with `Retry-After: 1` instead of waiting; set both to `-1` to wait as 0.2.4 did. The work of a request whose client left is stopped (`api.query.cancelOnDisconnect`). With an explicit `store.memory.limitMB`, a request that the memory budget cannot hold gets the same answer.
 * A write is answered only once the log has accepted it: on a full disk, it is refused with `507` instead of being acknowledged with a change that a crash would lose (see Degraded cases).
+* `store.crashRecovery.enabled` defaults to `true` when absent from the configuration.
 
 ### Upgrading from 0.2.1
 
@@ -634,7 +635,7 @@ This section describes the `internal` engine.
 
 | Setting | Guarantee |
 | ------- | --------- |
-| `store.crashRecovery.enabled: true` | A change is written to the log before the answer: it survives a `kill -9`, not a power cut |
+| `store.crashRecovery.enabled: true`, or not set | A change is written to the log before the answer: it survives a `kill -9`, not a power cut |
 | `store.crashRecovery.enabled: false` | Changes are written in the background every `store.flushIntervalSeconds`: up to that window is lost in a crash |
 | `store.durability: fsync` | The log is synced once per group of writes before the answer: it survives a power cut |
 | `POST /save`, TCP `SAVE` | Writes a checkpoint and syncs it, without blocking other requests |
