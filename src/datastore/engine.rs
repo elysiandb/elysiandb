@@ -19,7 +19,7 @@ use crate::sync::{Condvar, Mutex, MutexGuard, RwLock, Ticker, WaitGroup, spawn};
 
 use super::cache::ValueCache;
 use super::checkpoint::{CheckpointState, CkptState};
-use super::entity::{DocRef, Draft, Entity, EntityState, Index, Root, Slot, decode_slot_value};
+use super::entity::{Draft, Entity, EntityState, Index, Prepared, Root, Slot, decode_slot_value};
 use super::indexkey::{IndexSpec, RefPath, key_seq, seq_key};
 use super::kv::{KvStore, ShardGuards};
 use super::migrate::MigrationReport;
@@ -919,11 +919,11 @@ impl Engine {
     pub(crate) fn apply_batch(
         &self,
         recs: &[Record],
-        docs: Option<&[DocRef]>,
+        docs: Option<&[Prepared]>,
         replay: bool,
         held: &mut [(&Arc<Entity>, &mut EntityState)],
         kv_held: Option<&mut ShardGuards<'_>>,
-    ) {
+    ) -> Vec<Arc<Root>> {
         let mut names: Vec<&[u8]> = Vec::new();
         for rec in recs {
             match rec.kind {
@@ -961,7 +961,7 @@ impl Engine {
 
         let mut kv_held = kv_held;
         for (i, rec) in recs.iter().enumerate() {
-            let doc = docs.and_then(|d| d[i].clone());
+            let prepared = docs.map(|d| d[i].clone()).unwrap_or_default();
 
             match rec.kind {
                 journal::KIND_DOC_PUT
@@ -989,7 +989,9 @@ impl Engine {
 
                     let d = &mut drafts[pos];
                     match rec.kind {
-                        journal::KIND_DOC_PUT | journal::KIND_DOC_MOVE => d.put(rec, doc, replay),
+                        journal::KIND_DOC_PUT | journal::KIND_DOC_MOVE => {
+                            d.put(rec, prepared, replay)
+                        }
                         journal::KIND_DOC_DELETE => d.del(rec, replay),
                         _ => d.reset(rec),
                     }
@@ -1015,9 +1017,7 @@ impl Engine {
             }
         }
 
-        for d in drafts {
-            d.publish();
-        }
+        drafts.into_iter().map(Draft::publish).collect()
     }
 
     pub fn version_key(&self, name: &[u8]) -> (u64, u64, u64) {

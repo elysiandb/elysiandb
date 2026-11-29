@@ -22,6 +22,7 @@ mod storage;
 mod streams;
 mod tcp_routing;
 mod workers;
+mod writes;
 
 use elysiandb::sync::{Mutex, MutexGuard};
 

@@ -11,7 +11,8 @@ use crate::log;
 use crate::sync::MutexGuard;
 
 use super::engine::{ENGINE_LOG, Engine, Error, WRITE_FAILURES};
-use super::entity::{DocRef, Entity, EntityState, decode_doc, decode_map};
+use super::entity::{DocRef, Entity, EntityState, Prepared, decode_doc, decode_map};
+use super::indexkey::{RefPath, document_refs};
 
 const OPTIMISTIC_ATTEMPTS: usize = 8;
 const SEQ_RESERVE: u64 = 1 << 16;
@@ -26,6 +27,8 @@ struct TxOp {
     id: Vec<u8>,
     value: Vec<u8>,
     doc: DocRef,
+    refs: Option<Arc<[RefPath]>>,
+    bytes: Option<Arc<[u8]>>,
 }
 
 struct Decoded {
@@ -369,7 +372,7 @@ impl Engine {
         };
 
         let mut recs: Vec<Record> = Vec::with_capacity(tx.ops.len());
-        let mut docs: Vec<DocRef> = Vec::with_capacity(tx.ops.len());
+        let mut docs: Vec<Prepared> = Vec::with_capacity(tx.ops.len());
         let mut types = if type_ops { self.types() } else { Vec::new() };
 
         for op in &tx.ops {
@@ -383,7 +386,11 @@ impl Engine {
                         r#gen: gen_of(&op.entity, &mut gens),
                         ..Record::default()
                     });
-                    docs.push(op.doc.clone());
+                    docs.push(Prepared {
+                        doc: op.doc.clone(),
+                        refs: op.refs.clone(),
+                        bytes: op.bytes.clone(),
+                    });
                 }
                 journal::KIND_DOC_DELETE => {
                     recs.push(Record {
@@ -393,7 +400,7 @@ impl Engine {
                         r#gen: gen_of(&op.entity, &mut gens),
                         ..Record::default()
                     });
-                    docs.push(None);
+                    docs.push(Prepared::default());
                 }
                 journal::KIND_ENTITY_RESET => {
                     let g = gen_of(&op.entity, &mut gens).wrapping_add(1);
@@ -404,7 +411,7 @@ impl Engine {
                         r#gen: g,
                         ..Record::default()
                     });
-                    docs.push(None);
+                    docs.push(Prepared::default());
                 }
                 journal::KIND_ENTITY_CREATE => {
                     if !type_ops || types.contains(&op.entity) {
@@ -416,7 +423,7 @@ impl Engine {
                         entity: op.entity.clone(),
                         ..Record::default()
                     });
-                    docs.push(None);
+                    docs.push(Prepared::default());
                 }
                 journal::KIND_ENTITY_DROP => {
                     if !types.contains(&op.entity) {
@@ -428,14 +435,14 @@ impl Engine {
                         entity: op.entity.clone(),
                         ..Record::default()
                     });
-                    docs.push(None);
+                    docs.push(Prepared::default());
                 }
                 journal::KIND_CLEAR_ALL => {
                     recs.push(Record {
                         kind: journal::KIND_KV_RESET,
                         ..Record::default()
                     });
-                    docs.push(None);
+                    docs.push(Prepared::default());
                     for name in sorted {
                         let g = gen_of(name, &mut gens).wrapping_add(1);
                         gens.insert(name.clone(), g);
@@ -445,7 +452,7 @@ impl Engine {
                             r#gen: g,
                             ..Record::default()
                         });
-                        docs.push(None);
+                        docs.push(Prepared::default());
                     }
                     for t in &types {
                         recs.push(Record {
@@ -453,7 +460,7 @@ impl Engine {
                             entity: t.clone(),
                             ..Record::default()
                         });
-                        docs.push(None);
+                        docs.push(Prepared::default());
                     }
                     types.clear();
                 }
@@ -480,16 +487,17 @@ impl Engine {
             }
         };
 
-        {
+        let replaced = {
             let mut held: Vec<(&Arc<Entity>, &mut EntityState)> = ents
                 .iter()
                 .zip(guards.iter_mut())
                 .map(|(ent, g)| (ent, &mut **g))
                 .collect();
-            self.apply_batch(&recs, Some(&docs), false, &mut held, kv_guards.as_mut());
-        }
+            self.apply_batch(&recs, Some(&docs), false, &mut held, kv_guards.as_mut())
+        };
         unlock(types_guard, guards);
         drop(kv_guards);
+        drop(replaced);
 
         Ok(ticket)
     }
@@ -599,12 +607,16 @@ impl<'e> Tx<'e> {
     }
 
     fn put_value(&mut self, entity: &[u8], id: &[u8], value: Vec<u8>, doc: DocRef) {
+        let refs = doc.as_deref().map(|d| Arc::from(document_refs(Some(d))));
+        let bytes = Some(Arc::from(value.as_slice()));
         self.record(TxOp {
             kind: journal::KIND_DOC_PUT,
             entity: entity.to_vec(),
             id: id.to_vec(),
             value,
             doc,
+            refs,
+            bytes,
         });
     }
 
@@ -615,6 +627,8 @@ impl<'e> Tx<'e> {
             id: id.to_vec(),
             value: Vec::new(),
             doc: None,
+            refs: None,
+            bytes: None,
         });
     }
 
@@ -634,6 +648,8 @@ impl<'e> Tx<'e> {
             id: Vec::new(),
             value: Vec::new(),
             doc: None,
+            refs: None,
+            bytes: None,
         });
         self.resets.insert(entity.to_vec());
     }
@@ -649,6 +665,8 @@ impl<'e> Tx<'e> {
             id: Vec::new(),
             value: Vec::new(),
             doc: None,
+            refs: None,
+            bytes: None,
         });
     }
 
@@ -660,6 +678,8 @@ impl<'e> Tx<'e> {
             id: Vec::new(),
             value: Vec::new(),
             doc: None,
+            refs: None,
+            bytes: None,
         });
     }
 
@@ -671,6 +691,8 @@ impl<'e> Tx<'e> {
             id: Vec::new(),
             value: Vec::new(),
             doc: None,
+            refs: None,
+            bytes: None,
         });
         self.overlay.clear();
         self.clear = true;

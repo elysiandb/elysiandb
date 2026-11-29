@@ -238,6 +238,13 @@ impl Engine {
 
 pub(crate) type DocRef = Option<Arc<Value>>;
 
+#[derive(Clone, Default)]
+pub(crate) struct Prepared {
+    pub(crate) doc: DocRef,
+    pub(crate) refs: Option<Arc<[RefPath]>>,
+    pub(crate) bytes: Option<Arc<[u8]>>,
+}
+
 pub(crate) struct Draft<'a> {
     pub(crate) e: &'a Engine,
     pub(crate) ent: &'a Arc<Entity>,
@@ -289,7 +296,7 @@ impl<'a> Draft<'a> {
         Arc::make_mut(&mut self.indexes)
     }
 
-    pub(crate) fn publish(mut self) {
+    pub(crate) fn publish(mut self) -> Arc<Root> {
         self.tok.freeze();
         self.r.slots = self.r.slots.with_token(None);
         self.r.ids = self.r.ids.with_token(None);
@@ -325,13 +332,15 @@ impl<'a> Draft<'a> {
             .lagging
             .store(self.r.lagging, Ordering::SeqCst);
 
-        self.ent.root.store(Arc::new(self.r.clone()));
+        let replaced = self.ent.root.swap(Arc::new(self.r.clone()));
         self.apply_stamps();
 
         let released = std::mem::take(&mut self.released);
         if !released.is_empty() {
             self.e.release_values(self.ent, self.st, released);
         }
+
+        replaced
     }
 
     fn has_ref(&self, rf: &RefPath) -> bool {
@@ -345,7 +354,8 @@ impl<'a> Draft<'a> {
             || self.ent.watched.load().is_some()
     }
 
-    pub(crate) fn put(&mut self, rec: &Record, doc: DocRef, replay: bool) {
+    pub(crate) fn put(&mut self, rec: &Record, prepared: Prepared, replay: bool) {
+        let Prepared { doc, refs, bytes } = prepared;
         if rec.r#gen != self.r.gen_ {
             return;
         }
@@ -368,7 +378,14 @@ impl<'a> Draft<'a> {
             lsn: rec.lsn,
             loc: rec.loc,
         };
-        self.e.cache.put(rec.lsn, Arc::from(rec.value.as_slice()));
+        let bytes = match bytes {
+            Some(b) => {
+                debug_assert_eq!(&b[..], rec.value.as_slice());
+                b
+            }
+            None => Arc::from(rec.value.as_slice()),
+        };
+        self.e.cache.put(rec.lsn, bytes);
         add_live(
             &mut self.st.live,
             rec.loc.segment,
@@ -404,9 +421,13 @@ impl<'a> Draft<'a> {
             None => decode_doc(&rec.value),
         };
 
-        for rf in document_refs(doc.as_deref()) {
-            if !self.has_ref(&rf) {
-                self.refs_seen.insert(rf);
+        let refs: Arc<[RefPath]> = match refs {
+            Some(r) => r,
+            None => Arc::from(document_refs(doc.as_deref())),
+        };
+        for rf in refs.iter() {
+            if !self.has_ref(rf) {
+                self.refs_seen.insert(rf.clone());
             }
         }
 
