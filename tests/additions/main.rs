@@ -17,6 +17,7 @@ mod http_hook;
 mod limits;
 mod pages;
 mod ready;
+mod restore;
 mod schema;
 mod segments;
 mod storage;

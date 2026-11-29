@@ -253,6 +253,7 @@ pub fn apply<R: Read + Send>(src: R, manifest: &Manifest) -> Result<Report, BoxE
     let key = read_key(&mut archive.tr)?;
 
     mark_restoring()?;
+    let _fatal = crate::sync::FatalOnPanic;
 
     security::write_key(&key)?;
 
