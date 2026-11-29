@@ -598,3 +598,79 @@ fn test_pages_read_while_a_checkpoint_writes_and_evicts_them() {
         );
     }
 }
+
+#[test]
+fn test_changes_below_pages_written_during_a_batch_reach_the_disk() {
+    let _serial = crate::serial();
+    const KEYS: usize = 300;
+    let key = |i: usize| format!("k{i:05}").into_bytes();
+    let dir = TempDir::new();
+    let store = match durable::open_page_store(None, dir.path(), 1 << 30, 0) {
+        Ok(store) => store,
+        Err(e) => panic!("{e}"),
+    };
+    let ld: Arc<dyn Loader> = store.clone();
+    let tok = Token::new();
+    let mut w = Tree::new(Some(ld)).with_token(Some(&tok));
+    for i in 0..KEYS {
+        w = w.put(&key(i), b"v0").0;
+    }
+    if let Err(e) = store.flush_tree(&w) {
+        panic!("{e}");
+    }
+    let Some(root) = w.root().cloned() else {
+        unreachable!()
+    };
+    assert!(!w.page(&root).leaf(), "the tree has a single level");
+    assert_ne!(root.id(), 0, "the pages were not written");
+
+    let mut want = vec![b"v0".to_vec(); KEYS];
+    for i in (0..KEYS).step_by(13) {
+        w = w.put(&key(i), b"v1").0;
+        want[i] = b"v1".to_vec();
+    }
+    for i in (5..KEYS).step_by(29) {
+        w = w.upsert(&key(i), |c| match c {
+            Some(v) => {
+                v.copy_from_slice(b"v2");
+                UpsertOut::InPlace
+            }
+            None => UpsertOut::Replace(b"v2".to_vec()),
+        });
+        want[i] = b"v2".to_vec();
+    }
+    let Some(now) = w.root().cloned() else {
+        unreachable!()
+    };
+    assert_eq!(
+        now.id(),
+        0,
+        "the root above the changes is not marked to be written"
+    );
+
+    tok.freeze();
+    let w = w.with_token(None);
+    if let Err(e) = store.flush_tree(&w) {
+        panic!("{e}");
+    }
+    if let Err(e) = store.sync() {
+        panic!("{e}");
+    }
+    store.set_limit(1);
+    store.sweep();
+    let Some(written) = w.root().cloned() else {
+        unreachable!()
+    };
+    assert_ne!(written.id(), 0, "the changed tree was not written");
+
+    let disk: Arc<dyn Loader> = store.clone();
+    let back = Tree::open(Some(disk), Some(Ref::stored(written.id(), written.size())));
+    assert_eq!(back.len(), KEYS);
+    for (i, v) in want.iter().enumerate() {
+        assert_eq!(
+            back.get(&key(i)).as_deref(),
+            Some(&v[..]),
+            "key {i} reads back wrong from disk"
+        );
+    }
+}

@@ -497,8 +497,11 @@ impl Listening {
     }
 
     fn serve(&self, mut conn: Connection) {
-        let _settle = Settle(conn.id);
-        match conn.advance() {
+        let next = {
+            let _settle = Settle(conn.id);
+            conn.advance()
+        };
+        match next {
             Next::Wait => self.park(conn),
             Next::Close => conn.finish(),
         }

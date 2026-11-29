@@ -5,7 +5,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::gocompat::errors::{self, BoxError};
+use crate::log::{self, Logger};
 use crate::sync::{Mutex, RwLock};
+
+const PAGES_LOG: Logger = log::for_component("storage");
+
+fn written_page(msg: &str) {
+    if std::thread::panicking() {
+        PAGES_LOG.error(msg, &[]);
+        return;
+    }
+    std::panic::panic_any(msg.to_string());
+}
 
 pub(super) const MAX_ENTRIES: usize = 64;
 pub(super) const MIN_ENTRIES: usize = 16;
@@ -71,7 +82,10 @@ impl Token {
     }
 
     pub(super) fn keep(&self, r: &Arc<Ref>, p: Arc<Page>) {
-        assert_eq!(r.id(), 0, "pagetree: a written page is kept by a batch");
+        if r.id() != 0 {
+            written_page("pagetree: a written page is kept by a batch");
+            return;
+        }
         self.0
             .private
             .lock()
@@ -202,11 +216,10 @@ impl Ref {
     }
 
     pub(super) fn set(&self, p: Arc<Page>) {
-        assert_eq!(
-            self.id(),
-            0,
-            "pagetree: a written page is replaced by a batch"
-        );
+        if self.id() != 0 {
+            written_page("pagetree: a written page is replaced by a batch");
+            return;
+        }
         let prev = self.mem.write().replace(p);
         drop(prev);
     }
