@@ -31,7 +31,10 @@ fn config_json_matches_go() {
 
     let mut checked = 0;
 
-    let want = common::with_limit_keys(&without_pprof(&golden_text("ops/config/default.json")));
+    let want = common::with_crash_recovery_default(
+        &common::with_limit_keys(&without_pprof(&golden_text("ops/config/default.json"))),
+        None,
+    );
     assert_eq!(default_config().to_json(), want, "default");
     checked += 1;
 
@@ -43,9 +46,12 @@ fn config_json_matches_go() {
         let mut cfg = load_config(&path).unwrap_or_else(|e| panic!("{n:02}: {e}"));
         cfg.security.authentication.token = "secret-token".to_string();
         cfg.monitoring.prometheus.token = "metrics-token".to_string();
-        let want = common::with_limit_keys(&without_pprof(&golden_text(&format!(
-            "ops/config/{n:02}.json"
-        ))));
+        let want = common::with_crash_recovery_default(
+            &common::with_limit_keys(&without_pprof(&golden_text(&format!(
+                "ops/config/{n:02}.json"
+            )))),
+            Some(input.as_slice()),
+        );
         assert_eq!(cfg.to_json(), want, "{n:02}");
         checked += 1;
     }

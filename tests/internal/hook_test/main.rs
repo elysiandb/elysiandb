@@ -48,7 +48,7 @@ pub fn config(folder: &str, hooks_enabled: bool) -> Config {
             folder: folder.to_string(),
             shards: 2,
             crash_recovery: CrashRecoveryConfig {
-                enabled: false,
+                enabled: Some(false),
                 max_log_mb: 1,
             },
             ..StoreConfig::default()

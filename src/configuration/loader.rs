@@ -66,7 +66,7 @@ pub struct CorsConfig {
     allowed_origins: StringList = "allowedOrigins",
 }
 pub struct CrashRecoveryConfig {
-    enabled: bool = "enabled",
+    enabled: Option<bool> = "enabled",
     max_log_mb: i64 = "maxLogMB",
 }
 pub struct StoreConfig {
@@ -220,10 +220,6 @@ go_field_names! {
     CorsConfig {
         allowed_origins => "AllowedOrigins",
     }
-    CrashRecoveryConfig {
-        enabled => "Enabled",
-        max_log_mb => "MaxLogMB",
-    }
     StoreConfig {
         folder => "Folder",
         shards => "Shards",
@@ -298,6 +294,28 @@ go_field_names! {
         admin_ui => "AdminUI",
         engine => "Engine",
         monitoring => "Monitoring",
+    }
+}
+
+impl CrashRecoveryConfig {
+    pub fn recovers(&self) -> bool {
+        self.enabled.unwrap_or(true)
+    }
+
+    pub fn replays_legacy_logs(&self) -> bool {
+        self.enabled == Some(true)
+    }
+}
+
+impl Encode for CrashRecoveryConfig {
+    fn encode(&self, e: &mut EncodeState) -> Result<(), json::Error> {
+        let mut first = true;
+        e.write_field_name(&mut first, "Enabled");
+        Encode::encode(&self.recovers(), e)?;
+        e.write_field_name(&mut first, "MaxLogMB");
+        Encode::encode(&self.max_log_mb, e)?;
+        e.end_struct(first);
+        Ok(())
     }
 }
 

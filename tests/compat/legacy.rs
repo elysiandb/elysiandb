@@ -75,7 +75,7 @@ pub fn start_server_on_folder(folder: &Path, crash_recovery: bool) -> CorpusServ
     register_packages();
 
     let mut cfg = corpus_config(&folder.to_string_lossy());
-    cfg.store.crash_recovery.enabled = crash_recovery;
+    cfg.store.crash_recovery.enabled = Some(crash_recovery);
     cfg.store.crash_recovery.max_log_mb = 100;
     globals::set_config(Some(Arc::new(cfg)));
     security::reset_login_attempts();

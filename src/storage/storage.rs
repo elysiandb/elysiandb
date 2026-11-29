@@ -89,7 +89,7 @@ fn seconds(n: i64) -> Duration {
 
 pub fn options(cfg: &Config, mode: OpenMode) -> datastore::Options {
     let mut durability = journal::Mode::Background;
-    if cfg.store.crash_recovery.enabled {
+    if cfg.store.crash_recovery.recovers() {
         durability = journal::Mode::Write;
     }
 
@@ -121,7 +121,7 @@ pub fn options(cfg: &Config, mode: OpenMode) -> datastore::Options {
         dirty_flush_bytes,
         index_workers: cfg.api.index.workers,
         background: mode == OpenMode::Server,
-        legacy_recovery: cfg.store.crash_recovery.enabled,
+        legacy_recovery: cfg.store.crash_recovery.replays_legacy_logs(),
         on_kv_expired: Some(Arc::new(|n: usize| {
             metrics::kv_expired(i64::try_from(n).unwrap_or(i64::MAX))
         })),

@@ -424,7 +424,7 @@ fn init_db_migrates_a024_folder_with_a_pending_recovery_log() {
     let _log = setup_log();
     config(folder.path(), |cfg| {
         cfg.store.crash_recovery = CrashRecoveryConfig {
-            enabled: true,
+            enabled: Some(true),
             max_log_mb: 100,
         };
     });

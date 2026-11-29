@@ -100,7 +100,7 @@ Every key added after 0.2.4 is optional. Their defaults keep the 0.2.4 answers, 
 | **store.folder**                     | Path where data is persisted to disk. One ElysianDB process at a time can open it (see Storage engine internals) |
 | **store.shards**                     | Number of shards of the KV keys and of the write locks (rounded up to a power of two) |
 | **store.flushIntervalSeconds**       | Period of the checkpoints, and of the log writes when crash recovery is off. `0` writes only at `/save`, `SAVE` and shutdown |
-| **store.crashRecovery.enabled**      | Writes each change to the log before answering, so that it survives a `kill -9` |
+| **store.crashRecovery.enabled**      | Writes each change to the log before answering, so that it survives a `kill -9`. On when the key is not set |
 | **store.crashRecovery.maxLogMB**     | Log written since the last checkpoint that triggers a new checkpoint                  |
 | **store.durability**                 | `default`, or `fsync` to sync the log once per group of writes, so that acknowledged writes survive a power cut |
 | **store.minFreeDiskMB**              | Free disk space under which writes are refused (see Degraded cases below). `0` (default) means 64, `-1` turns the check off |

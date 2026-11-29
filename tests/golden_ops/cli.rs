@@ -7,7 +7,7 @@ use elysiandb::gocompat::json::Value;
 
 use super::archives::archive;
 use super::backup_archives::expected_reason;
-use super::common::{read_jsonl, str_field};
+use super::common::{crash_recovery_unset, read_jsonl, str_field, with_crash_recovery_shown};
 use super::pty;
 use super::tempdir::TempDir;
 
@@ -103,9 +103,14 @@ pub(super) fn cli_config(mode: &str, port: u16) -> String {
         "basic" => "    enabled: true\n    mode: basic\n",
         _ => "    enabled: false\n",
     };
-    format!(
+    let yaml = format!(
         "store:\n  folder: data\n  shards: 4\nserver:\n  http: {{ enabled: true, host: 127.0.0.1, port: {port} }}\n  tcp: {{ enabled: false, host: 127.0.0.1, port: 1 }}\nlog:\n  level: info\n  format: text\nsecurity:\n  authentication:\n{auth}"
-    )
+    );
+    assert!(
+        crash_recovery_unset(yaml.as_bytes()),
+        "a CLI case sets store.crashRecovery.enabled"
+    );
+    yaml
 }
 
 fn compat_archive() -> Vec<u8> {
@@ -348,8 +353,16 @@ fn setup_local(dir: &Path, name: &str) {
 }
 
 fn check(name: &str, row: &Value, got: &Run, stdout: &str, stderr: &str) {
-    assert_eq!(got.stdout, stdout, "{name}: stdout");
-    assert_eq!(got.stderr, stderr, "{name}: stderr");
+    assert_eq!(
+        got.stdout,
+        with_crash_recovery_shown(stdout, true),
+        "{name}: stdout"
+    );
+    assert_eq!(
+        got.stderr,
+        with_crash_recovery_shown(stderr, true),
+        "{name}: stderr"
+    );
     assert_eq!(
         Some(got.exit),
         row.get("exit").and_then(Value::as_i64),
@@ -560,6 +573,10 @@ fn restore_rows_print_the_boot_lines_of_go() {
         let dir = TempDir::new();
         let path = dir.path().join(format!("restore{i:02}"));
         std::fs::create_dir_all(path.join("out")).expect("case folder");
+        assert!(
+            crash_recovery_unset(RESTORE_CONFIG.as_bytes()),
+            "a restore case sets store.crashRecovery.enabled"
+        );
         write(&path.join("s.yaml"), RESTORE_CONFIG.as_bytes());
         write(
             &path.join("archive.tar.gz"),

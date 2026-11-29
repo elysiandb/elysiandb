@@ -77,7 +77,7 @@ fn configure(folder: &Path) {
             folder: folder.to_string_lossy().into_owned(),
             shards: 4,
             crash_recovery: CrashRecoveryConfig {
-                enabled: true,
+                enabled: Some(true),
                 max_log_mb: 100,
             },
             ..StoreConfig::default()

@@ -54,7 +54,7 @@ pub fn log_configuration(path: &[u8]) {
             "http" => http,
             "tcp" => tcp,
             "admin_ui" => cfg.admin_ui.enabled,
-            "crash_recovery" => cfg.store.crash_recovery.enabled,
+            "crash_recovery" => cfg.store.crash_recovery.recovers(),
             "cache" => cfg.api.cache.enabled,
             "hooks" => cfg.api.hooks.enabled,
             "schema" => cfg.api.schema.enabled,
