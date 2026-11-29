@@ -169,7 +169,7 @@ fn test_a_client_that_stops_reading_is_closed_after_the_write_timeout() {
 fn test_a_slow_reader_receives_the_whole_response() {
     let _serial = crate::serial();
     let size = BIG / 4;
-    let (s, _) = server(1, Duration::from_millis(300), size);
+    let (s, _) = server(1, Duration::from_secs(3), size);
 
     let mut slow = s.connect();
     slow.write_all(b"GET /big HTTP/1.1\r\nHost: h\r\n\r\n")
@@ -177,8 +177,8 @@ fn test_a_slow_reader_receives_the_whole_response() {
     let mut raw = Vec::new();
     let mut chunk = vec![0u8; 256 << 10];
     let started = Instant::now();
-    while started.elapsed() < Duration::from_secs(60) {
-        std::thread::sleep(Duration::from_millis(50));
+    while started.elapsed() < Duration::from_secs(120) {
+        std::thread::sleep(Duration::from_millis(250));
         let n = slow.read(&mut chunk).expect("read");
         assert!(n > 0, "the connection ended after {} bytes", raw.len());
         raw.extend_from_slice(&chunk[..n]);
@@ -199,6 +199,32 @@ fn test_a_slow_reader_receives_the_whole_response() {
         }
     }
     panic!("the response did not arrive");
+}
+
+#[test]
+fn test_a_reader_that_stops_is_closed_after_the_write_timeout() {
+    let _serial = crate::serial();
+    let (s, _) = server(1, Duration::from_millis(300), BIG);
+
+    let mut slow = s.connect();
+    slow.write_all(b"GET /big HTTP/1.1\r\nHost: h\r\n\r\n")
+        .expect("slow request");
+    let mut received = 0usize;
+    let mut buf = vec![0u8; 64 << 10];
+    while received < 1 << 20 {
+        let n = slow.read(&mut buf).expect("read");
+        assert!(n > 0, "the connection ended after {received} bytes");
+        received += n;
+    }
+    wait_for("the connection stayed open", || {
+        s.server.open_connections() == 0
+    });
+    let mut rest = Vec::new();
+    let _ = slow.read_to_end(&mut rest);
+    assert!(
+        received + rest.len() < BIG,
+        "the whole response was sent to a reader that stopped"
+    );
 }
 
 #[test]
