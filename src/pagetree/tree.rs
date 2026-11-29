@@ -4,8 +4,6 @@ use std::panic::panic_any;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use arc_swap::Guard;
-
 use super::page::{MAX_BYTES, MAX_ENTRIES, MIN_ENTRIES, Page, Ref, Token};
 use crate::gocompat::errors::{self, BoxError};
 
@@ -17,22 +15,11 @@ pub trait Loader: Send + Sync {
     }
 }
 
-pub struct PageRef(Guard<Option<Arc<Page>>>);
+pub struct PageRef(Arc<Page>);
 
 impl PageRef {
-    fn resident(g: Guard<Option<Arc<Page>>>) -> Option<PageRef> {
-        if g.is_some() { Some(PageRef(g)) } else { None }
-    }
-
-    fn owned(p: Arc<Page>) -> PageRef {
-        PageRef(Guard::from_inner(Some(p)))
-    }
-
     pub fn into_arc(self) -> Arc<Page> {
-        match Guard::into_inner(self.0) {
-            Some(p) => p,
-            None => unreachable!(),
-        }
+        self.0
     }
 }
 
@@ -40,10 +27,7 @@ impl Deref for PageRef {
     type Target = Page;
 
     fn deref(&self) -> &Page {
-        match &*self.0 {
-            Some(p) => p,
-            None => unreachable!(),
-        }
+        &self.0
     }
 }
 
@@ -130,7 +114,7 @@ impl Owned {
                 r
             }
             (Some(r), Some(p), None) => {
-                r.mem.store(Some(p));
+                r.set(p);
                 r
             }
             (Some(r), None, _) => r,
@@ -150,7 +134,7 @@ impl Drop for Owned {
         if let (Some(r), Some(p)) = (&self.r, self.page.take()) {
             match &self.tok {
                 Some(tok) => tok.keep(r, p),
-                None => r.mem.store(Some(p)),
+                None => r.set(p),
             }
         }
     }
@@ -222,7 +206,7 @@ impl Tree {
         };
 
         match ld.load(r) {
-            Ok(p) => PageRef::owned(p),
+            Ok(p) => PageRef(p),
             Err(err) => panic_any(format!("pagetree: cannot load page {}: {}", r.id(), err)),
         }
     }
@@ -236,11 +220,11 @@ impl Tree {
     }
 
     fn in_memory(&self, r: &Arc<Ref>) -> Option<PageRef> {
-        if let Some(p) = PageRef::resident(r.load()) {
-            return Some(p);
+        if let Some(p) = r.resident() {
+            return Some(PageRef(p));
         }
 
-        self.tok.as_ref()?.peek(r).map(PageRef::owned)
+        self.tok.as_ref()?.peek(r).map(PageRef)
     }
 
     fn owner(&self) -> u64 {
@@ -259,9 +243,17 @@ impl Tree {
         if self.owns(&p) {
             drop(p);
             let page = match &tok {
-                Some(t) => t.take(r).or_else(|| r.mem.swap(None)),
-                None => r.mem.swap(None),
+                Some(t) => t.take(r).or_else(|| r.take()),
+                None => r.take(),
             };
+            let owner = self.owner();
+            let page = page.map(|p| {
+                if Arc::strong_count(&p) == 1 {
+                    p
+                } else {
+                    Arc::new(p.clone_owned(owner))
+                }
+            });
             return Owned {
                 page,
                 r: Some(r.clone()),
@@ -1016,7 +1008,7 @@ impl Tree {
             Some(p) => p,
             None => match self.ld.as_ref().and_then(|ld| ld.peek(r)) {
                 None => self.fetch(r),
-                Some(Ok(p)) => PageRef::owned(p),
+                Some(Ok(p)) => PageRef(p),
                 Some(Err(err)) => {
                     panic_any(format!("pagetree: cannot read page {}: {}", r.id(), err))
                 }

@@ -1,14 +1,11 @@
 use std::collections::HashMap;
 use std::error::Error as StdError;
 use std::fmt;
-use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use arc_swap::{ArcSwapOption, Guard};
-
 use crate::gocompat::errors::{self, BoxError};
-use crate::sync::Mutex;
+use crate::sync::{Mutex, RwLock};
 
 pub(super) const MAX_ENTRIES: usize = 64;
 pub(super) const MIN_ENTRIES: usize = 16;
@@ -41,7 +38,7 @@ struct TokenInner {
 
 fn publish(pages: Private) {
     for (_, (r, p)) in pages {
-        r.mem.store(Some(p));
+        r.set(p);
     }
 }
 
@@ -124,7 +121,7 @@ pub struct Ref {
     id: AtomicU64,
     size: AtomicU32,
     pub(super) hot: AtomicBool,
-    pub(super) mem: ArcSwapOption<Page>,
+    mem: RwLock<Option<Arc<Page>>>,
 }
 
 impl Ref {
@@ -137,7 +134,7 @@ impl Ref {
             id: AtomicU64::new(0),
             size: AtomicU32::new(0),
             hot: AtomicBool::new(false),
-            mem: ArcSwapOption::new(Some(p)),
+            mem: RwLock::new(Some(p)),
         })
     }
 
@@ -146,7 +143,7 @@ impl Ref {
             id: AtomicU64::new(id),
             size: AtomicU32::new(size),
             hot: AtomicBool::new(false),
-            mem: ArcSwapOption::empty(),
+            mem: RwLock::new(None),
         })
     }
 
@@ -163,7 +160,7 @@ impl Ref {
     }
 
     pub fn resident(&self) -> Option<Arc<Page>> {
-        self.mem.load_full()
+        self.mem.read().clone()
     }
 
     pub fn persisted(&self, id: u64, size: u32) {
@@ -172,12 +169,13 @@ impl Ref {
     }
 
     pub fn attach(&self, p: Arc<Page>) -> Arc<Page> {
-        let prev = self
-            .mem
-            .compare_and_swap(ptr::null::<Page>(), Some(p.clone()));
-        match &*prev {
-            None => p,
+        let mut g = self.mem.write();
+        match &*g {
             Some(cur) => cur.clone(),
+            None => {
+                *g = Some(p.clone());
+                p
+            }
         }
     }
 
@@ -186,20 +184,29 @@ impl Ref {
             return false;
         }
 
-        self.mem.swap(None).is_some()
+        let old = self.mem.write().take();
+        old.is_some()
     }
 
     pub fn replace(&self, old: &Arc<Page>, next: Arc<Page>) -> bool {
-        let current = Arc::as_ptr(old);
-        let prev = self.mem.compare_and_swap(current, Some(next));
-        match &*prev {
-            Some(p) => ptr::eq(Arc::as_ptr(p), current),
-            None => false,
-        }
+        let prev = {
+            let mut g = self.mem.write();
+            match &*g {
+                Some(p) if Arc::ptr_eq(p, old) => g.replace(next),
+                _ => return false,
+            }
+        };
+        drop(prev);
+        true
     }
 
-    pub(super) fn load(&self) -> Guard<Option<Arc<Page>>> {
-        self.mem.load()
+    pub(super) fn set(&self, p: Arc<Page>) {
+        let prev = self.mem.write().replace(p);
+        drop(prev);
+    }
+
+    pub(super) fn take(&self) -> Option<Arc<Page>> {
+        self.mem.write().take()
     }
 }
 
@@ -208,7 +215,7 @@ impl fmt::Debug for Ref {
         f.debug_struct("Ref")
             .field("id", &self.id())
             .field("size", &self.size())
-            .field("resident", &self.mem.load().is_some())
+            .field("resident", &self.mem.read().is_some())
             .finish()
     }
 }

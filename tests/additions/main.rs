@@ -14,6 +14,7 @@ mod commit;
 mod hook;
 mod http_hook;
 mod limits;
+mod pages;
 mod ready;
 mod schema;
 mod storage;
