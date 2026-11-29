@@ -385,3 +385,122 @@ fn test_the_server_starts_again_once_the_restore_is_complete() {
     let _ = child.wait();
     assert!(up, "the server did not answer after the restore");
 }
+
+#[derive(Clone)]
+struct CheckpointFs {
+    inner: Arc<dyn elysiandb::durable::Fs>,
+    failing: Arc<AtomicBool>,
+}
+
+impl elysiandb::durable::Fs for CheckpointFs {
+    fn open_file(
+        &self,
+        path: &Path,
+        flags: elysiandb::durable::OpenFlags,
+        mode: u32,
+    ) -> Result<Arc<dyn elysiandb::durable::File>, elysiandb::durable::FsError> {
+        let checkpoint = path
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .is_some_and(|n| n.starts_with("kv-") && n.contains(".ckpt"));
+        if checkpoint && self.failing.load(Ordering::SeqCst) {
+            return Err(elysiandb::durable::FsError::bare(std::io::Error::other(
+                "write refused",
+            )));
+        }
+        self.inner.open_file(path, flags, mode)
+    }
+
+    fn remove(&self, path: &Path) -> Result<(), elysiandb::durable::FsError> {
+        self.inner.remove(path)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> Result<(), elysiandb::durable::FsError> {
+        self.inner.rename(from, to)
+    }
+
+    fn read_dir(
+        &self,
+        path: &Path,
+    ) -> Result<Vec<elysiandb::durable::DirEntry>, elysiandb::durable::FsError> {
+        self.inner.read_dir(path)
+    }
+
+    fn mkdir_all(&self, path: &Path, mode: u32) -> Result<(), elysiandb::durable::FsError> {
+        self.inner.mkdir_all(path, mode)
+    }
+
+    fn sync_dir(&self, path: &Path) -> Result<(), elysiandb::durable::FsError> {
+        self.inner.sync_dir(path)
+    }
+}
+
+struct KeptHooks(Option<storage::Hooks>);
+
+impl Drop for KeptHooks {
+    fn drop(&mut self) {
+        let _ = storage::close();
+        if let Some(h) = self.0.take() {
+            storage::set_hooks(h);
+        }
+    }
+}
+
+#[test]
+fn test_a_restore_whose_final_write_fails_keeps_the_marker() {
+    let _s = crate::hook::setup_with(|cfg| cfg.api.hooks.enabled = false);
+    let fs = CheckpointFs {
+        inner: Arc::new(elysiandb::durable::OsFs),
+        failing: Arc::new(AtomicBool::new(false)),
+    };
+    let before = storage::hooks();
+    let mut hooks = before.clone();
+    hooks.fs = Some(Arc::new(fs.clone()));
+    let _kept = KeptHooks(Some(before));
+    let _ = storage::close();
+    storage::set_hooks(hooks);
+    storage::load_db();
+    storage::load_json_db();
+    if let Err(err) = security::init_admin_user_if_not_exists() {
+        panic!("cannot create the default admin: {err}");
+    }
+
+    let mut d = Map::from([
+        ("id".to_string(), Value::String("d1".to_string())),
+        ("body".to_string(), Value::String("kept".to_string())),
+    ]);
+    assert!(api::write_entity(b"items", &mut d).is_empty());
+    let mut data = Vec::new();
+    if let Err(err) = backup::create(&mut data, elysiandb::gocompat::time::Time::now()) {
+        panic!("cannot create the archive: {err}");
+    }
+
+    fs.failing.store(true, Ordering::SeqCst);
+    let mut req = elysiandb::httpd::Request::new();
+    req.set_request_uri("/api/restore");
+    req.header.set_method("POST");
+    req.header.set_content_type("application/gzip");
+    req.set_body(&data);
+    let mut ctx = elysiandb::httpd::RequestCtx::new();
+    ctx.init(&req, None);
+    elysiandb::transport::http::api::restore_controller(&mut ctx);
+    fs.failing.store(false, Ordering::SeqCst);
+
+    let body = String::from_utf8_lossy(ctx.response.body_bytes()).into_owned();
+    assert_eq!(ctx.response.status_code(), 500, "{body}");
+    let folder = match globals::config() {
+        Some(cfg) => PathBuf::from(&cfg.store.folder),
+        None => panic!("the configuration is not set"),
+    };
+    assert!(
+        marker(&folder).exists(),
+        "the failed restore left no marker"
+    );
+
+    let _ = storage::close();
+    let dir = TempDir::new();
+    let config = write_config(dir.path(), &folder, free_port());
+    let (code, text) = run_binary(&config, &[]);
+    assert_eq!(code, Some(1), "the next start was not refused: {text}");
+    assert!(text.contains(REFUSAL), "{text}");
+}

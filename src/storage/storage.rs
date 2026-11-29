@@ -52,6 +52,7 @@ pub struct Hooks {
     pub free_space_probe: Option<ariane::FreeSpaceProbe>,
     pub api_key_resolver: Option<ApiKeyResolver>,
     pub get_json_by_key: Option<GetJsonByKey>,
+    pub fs: Option<Arc<dyn crate::durable::Fs>>,
 }
 
 static HOOKS: RwLock<Hooks> = RwLock::new(Hooks {
@@ -61,6 +62,7 @@ static HOOKS: RwLock<Hooks> = RwLock::new(Hooks {
     free_space_probe: None,
     api_key_resolver: None,
     get_json_by_key: None,
+    fs: None,
 });
 
 pub fn hooks() -> Hooks {
@@ -128,6 +130,7 @@ pub fn options(cfg: &Config, mode: OpenMode) -> ariane::Options {
         on_write_error: Some(Arc::new(report_write_error)),
         min_free_bytes,
         free_space: HOOKS.read().free_space_probe.clone(),
+        fs: HOOKS.read().fs.clone(),
         ..ariane::Options::default()
     }
 }

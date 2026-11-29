@@ -433,7 +433,7 @@ fn finish_restore() -> Result<(), BoxError> {
 
     hook::init_hooks();
 
-    storage::write_to_db();
+    storage::checkpoint()?;
 
     Ok(())
 }
