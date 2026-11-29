@@ -370,9 +370,11 @@ A document write (`POST`, `PUT` or `DELETE` under `/api/<entity>`, or `POST /api
 
 | Status | Body | When | What is written |
 | ------ | ---- | ---- | --------------- |
-| `503` | `{"error":"server shutting down"}`, with `Retry-After: 1` | The write arrives while the server shuts down | Nothing of the request, except for an import: it is written in batches of 1,000 documents and keeps the batches written before the stop |
+| `503` | `{"error":"server shutting down"}`, with `Retry-After: 1` | The write arrives while the server shuts down | Nothing of the request |
 | `500` | `{"error":"cannot encode the document"}` | A document of the request cannot be encoded | Nothing of the request |
 | `507` | `{"error":"entity cannot hold more documents"}`, without `Retry-After` | A document is created in an entity that has no sequence numbers left | Nothing of the request. Updates of the existing documents of that entity still work |
+
+An import is not all or nothing: each entity of the dump is emptied, then written in batches of 1,000 documents, each batch on its own. An import refused with one of these answers can leave entities replaced, partly replaced or emptied, and the answer gives the first error met. On a `500` or a `507`, the import goes on with the other batches and entities. On a `503`, nothing more is written once the storage has closed for the shutdown: the entities written before stay replaced, the entity in progress can be left emptied or partly written, and the next ones are left as they were. Run the import again once the cause is gone.
 
 A full disk and a failing log disk refuse writes as well (see Degraded cases).
 
