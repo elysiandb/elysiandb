@@ -49,6 +49,7 @@ server:
     writeTimeoutSeconds: 3
     maxRequestBodyMB: 0   # 0 = 4
     maxHeaderKB: 0        # 0 = 64
+    queueTimeoutMs: 0     # 0 = 10000, -1 = no limit
   tcp:  { enabled: true,  host: 127.0.0.1, port: 8088, maxLineKB: 0 }   # 0 = 128
 log:
   level: info
@@ -119,6 +120,7 @@ Every key added after 0.2.4 is optional. Their defaults keep the 0.2.4 answers, 
 | **server.http.writeTimeoutSeconds**  | HTTP write timeout. Default `3`                                                       |
 | **server.http.maxRequestBodyMB**     | Largest request body. A larger body is answered `400` with the plain-text body `request body too large`, and the connection is closed. `0` (default) or a negative value means 4. `GET /api/backup` and `POST /api/restore` have no limit, and `POST /api/import` follows `api.import.maxBodyMB` |
 | **server.http.maxHeaderKB**          | Largest request head (request line and headers). A larger head is answered `431` with the plain-text body `request header fields too large`, and the connection is closed. `0` (default) or a negative value means 64 |
+| **server.http.queueTimeoutMs**       | Longest wait of a request before an HTTP worker takes it. Past it, the request is answered `503` `{"error":"server busy"}` with `Retry-After: 1`, the connection is closed and the request is not run. `0` (default) means 10000, `-1` no limit. `/health` and `/ready` have a queue of their own. `api.query.queueTimeoutMs` sets the wait of the heavy lane, once a worker runs the request |
 | **server.tcp**                       | Enables and configures the TCP text protocol interface (see TCP Protocol below) |
 | **server.tcp.maxLineKB**             | Longest TCP command line, newline included. A longer line closes the connection (see TCP Protocol below). `0` (default) or a negative value means 128 |
 | **log.level**                        | Minimum level written: `debug`, `info` (default), `warn` or `error` (see Logging below) |
@@ -354,11 +356,25 @@ An update never creates a document. The target is checked before schema validati
 
 ### Creating a List of Documents
 
-`POST /api/<entity>` with a JSON array validates every item before writing any of them. If one item is invalid, nothing is written and the response is `400` with one list of errors per item, in the same order as the request (`[]` for valid items):
+`POST /api/<entity>` with a JSON array is all or nothing: when one item is rejected, no item of the list is written. If one item is invalid, the response is `400` with one list of errors per item, in the same order as the request (`[]` for valid items):
 
 ```json
 [[], [{ "Field": "a", "Message": "expected type string but got number" }]]
 ```
+
+A list stopped by one of the write errors below is not written either.
+
+### Write errors
+
+A document write (`POST`, `PUT` or `DELETE` under `/api/<entity>`, or `POST /api/import`) can also be refused with one of these answers:
+
+| Status | Body | When | What is written |
+| ------ | ---- | ---- | --------------- |
+| `503` | `{"error":"server shutting down"}`, with `Retry-After: 1` | The write arrives while the server shuts down | Nothing of the request, except for an import: it is written in batches of 1,000 documents and keeps the batches written before the stop |
+| `500` | `{"error":"cannot encode the document"}` | A document of the request cannot be encoded | Nothing of the request |
+| `507` | `{"error":"entity cannot hold more documents"}`, without `Retry-After` | A document is created in an entity that has no sequence numbers left | Nothing of the request. Updates of the existing documents of that entity still work |
+
+A full disk and a failing log disk refuse writes as well (see Degraded cases).
 
 ### Export and Import
 
@@ -395,6 +411,8 @@ The other entities of the dump are imported as usual. Every document is checked 
 ```
 
 `index` is the position of the document in its list. Inferred schemas do not reject documents, so a dump keeps documents whose fields have different types.
+
+A `null` document in the list of an entity rejects the whole import with `400` `{"error":"cannot write a null document"}`, and nothing is written.
 
 Then, for each entity present in the dump:
 
