@@ -121,13 +121,16 @@ impl Pool {
         let mut st = self.shared.state.lock();
         if reserved && st.reserved.len() < RESERVED_QUEUE {
             st.reserved.push_back(job);
-            if st.idle_reserve > 0 {
-                drop(st);
-                self.shared.watch.notify_one();
-                return;
-            }
-            let worker = st.idle.pop();
+            let reserve = st.idle_reserve > 0;
+            let worker = if st.reserved.len() > st.idle_reserve {
+                st.idle.pop()
+            } else {
+                None
+            };
             drop(st);
+            if reserve {
+                self.shared.watch.notify_one();
+            }
             if let Some(i) = worker {
                 self.shared.wake[i].notify_one();
             }

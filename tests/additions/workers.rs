@@ -385,7 +385,12 @@ fn test_sequential_requests_are_served_by_the_same_worker() {
     assert!(seen.len() <= 2, "{} workers served 20 requests", seen.len());
 }
 
-fn every_route(_h: &RequestHeader) -> bool {
+static WAITING_READ: AtomicUsize = AtomicUsize::new(0);
+
+fn every_route_counting_waiting(h: &RequestHeader) -> bool {
+    if h.request_uri() == b"/waiting" {
+        WAITING_READ.fetch_add(1, Ordering::SeqCst);
+    }
     true
 }
 
@@ -402,17 +407,20 @@ fn test_the_reserved_queue_holds_a_bounded_number_of_requests() {
         ctx.set_body(path);
     }));
     cfg.workers = 1;
-    cfg.reserved = Some(every_route);
-    cfg.queue_timeout = Duration::from_millis(200);
+    let queue_timeout = Duration::from_millis(200);
+    cfg.reserved = Some(every_route_counting_waiting);
+    cfg.queue_timeout = queue_timeout;
+    WAITING_READ.store(0, Ordering::SeqCst);
     let s = Running::start(cfg);
 
     let busy = 1 + RESERVE_WORKERS;
-    let mut held = Vec::new();
-    for _ in 0..busy {
-        let mut conn = s.connect();
+    let mut held: Vec<TcpStream> = (0..busy).map(|_| s.connect()).collect();
+    wait_for("the held connections were not accepted", || {
+        s.server.open_connections() == busy as i32
+    });
+    for conn in &mut held {
         conn.write_all(b"GET /hold HTTP/1.1\r\nHost: h\r\n\r\n")
             .expect("held request");
-        held.push(conn);
     }
     wait_for("the held requests did not start", || {
         gate.entered.load(Ordering::SeqCst) == busy
@@ -425,7 +433,10 @@ fn test_the_reserved_queue_holds_a_bounded_number_of_requests() {
             .expect("waiting request");
         waiting.push(conn);
     }
-    std::thread::sleep(Duration::from_millis(600));
+    wait_for("the waiting requests were not read", || {
+        WAITING_READ.load(Ordering::SeqCst) == RESERVED_QUEUE + 1
+    });
+    std::thread::sleep(queue_timeout * 3);
     gate.open.store(true, Ordering::SeqCst);
 
     for conn in &mut held {
