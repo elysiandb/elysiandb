@@ -165,7 +165,7 @@ cargo run --release -- server
 
 ## Security Notes
 
-* With `security.authentication.enabled`, every HTTP route except `/health` and every TCP command except `PING`, `EXIT` and `AUTH` requires credentials. TCP clients authenticate with `AUTH <token>` or `AUTH <username> <password>`.
+* With `security.authentication.enabled`, every HTTP route except `/health` and `/ready` and every TCP command except `PING`, `EXIT` and `AUTH` requires credentials. TCP clients authenticate with `AUTH <token>` or `AUTH <username> <password>`.
 * Browsers on another origin can only call the API when that origin is listed in `server.http.cors.allowedOrigins` (empty by default).
 * `GET /config` redacts the token and the database password.
 

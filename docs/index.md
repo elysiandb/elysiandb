@@ -47,7 +47,9 @@ server:
       allowedOrigins: ["https://app.example.com"]
     readTimeoutSeconds: 3
     writeTimeoutSeconds: 3
-  tcp:  { enabled: true,  host: 127.0.0.1, port: 8088 }
+    maxRequestBodyMB: 0   # 0 = 4
+    maxHeaderKB: 0        # 0 = 64
+  tcp:  { enabled: true,  host: 127.0.0.1, port: 8088, maxLineKB: 0 }   # 0 = 128
 log:
   level: info
   format: text
@@ -84,6 +86,8 @@ api:
     cancelOnDisconnect: true
   response:
     spoolMB: 8
+  import:
+    maxBodyMB: 0          # 0 = server.http.maxRequestBodyMB
 adminui:
   enabled: true
 monitoring:
@@ -113,7 +117,10 @@ Every key added after 0.2.4 is optional. Their defaults keep the 0.2.4 answers, 
 | **server.http.trustedProxies**       | Addresses or CIDR ranges of the reverse proxies in front of ElysianDB (see Reverse proxy below). Empty by default |
 | **server.http.readTimeoutSeconds**   | HTTP read timeout. Default `3`                                                        |
 | **server.http.writeTimeoutSeconds**  | HTTP write timeout. Default `3`                                                       |
+| **server.http.maxRequestBodyMB**     | Largest request body. A larger body is answered `400` with the plain-text body `request body too large`, and the connection is closed. `0` (default) or a negative value means 4. `GET /api/backup` and `POST /api/restore` have no limit, and `POST /api/import` follows `api.import.maxBodyMB` |
+| **server.http.maxHeaderKB**          | Largest request head (request line and headers). A larger head is answered `431` with the plain-text body `request header fields too large`, and the connection is closed. `0` (default) or a negative value means 64 |
 | **server.tcp**                       | Enables and configures the TCP text protocol interface (see TCP Protocol below) |
+| **server.tcp.maxLineKB**             | Longest TCP command line, newline included. A longer line closes the connection (see TCP Protocol below). `0` (default) or a negative value means 128 |
 | **log.level**                        | Minimum level written: `debug`, `info` (default), `warn` or `error` (see Logging below) |
 | **log.format**                       | `text` (default, logfmt) or `json`                                                    |
 | **log.accessLog**                    | Writes one `info` line per HTTP request. Off by default                               |
@@ -131,13 +138,14 @@ Every key added after 0.2.4 is optional. Their defaults keep the 0.2.4 answers, 
 | **api.query.queueTimeoutMs**         | Longest wait for a slot of the heavy lane, then `503` `{"error":"server busy"}`. `0` (default) means 5000, `-1` no limit |
 | **api.query.cancelOnDisconnect**     | Stops the work of a request whose client closed the connection. Default `true` |
 | **api.response.spoolMB**             | A response built by hooks, includes or `fields` is kept in memory up to this size, then in a temporary file, and sent once complete. Default `8` |
+| **api.import.maxBodyMB**             | Largest body of `POST /api/import`. A larger dump is answered `400` with the plain-text body `request body too large`, and nothing is written. `0` (default) or a negative value applies `server.http.maxRequestBodyMB` |
 | **api.schema.enabled**               | Enables automatic schema inference and validation                                     |
 | **api.schema.strict**                | If true and schema is manual, new fields are rejected and deep validation is enforced |
 | **api.cache.cleanupIntervalSeconds** | Interval for cache expiration cleanup                                                 |
 | **api.hooks.enabled**                | Enables JavaScript hooks (see Hooks below)                                        |
 | **api.hooks.timeoutMs**              | A hook script is stopped after this time. Default `2000`                              |
 | **api.hooks.requestBudgetMs**        | Total hook time allowed for one request; past it, the remaining hooks of the request are skipped and a warning is logged. `0` (default) means no budget |
-| **security.authentication.enabled**  | Enables authentication layer for all endpoints except `/health`                       |
+| **security.authentication.enabled**  | Enables authentication layer for all endpoints except `/health` and `/ready`          |
 | **security.authentication.mode**     | Authentication mode: `basic`, `token` or `user`. Any other value, or no value, stops ElysianDB at startup |
 | **security.authentication.token**    | Instance token used in `token` mode                                                   |
 | **engine.name**                      | Storage engine: `internal`, the only one and the default. Any other value stops ElysianDB at startup |
@@ -258,6 +266,15 @@ The memory budget adds `memory_budget_bytes`, `memory_live_bytes` (memory alloca
 
 `GET /stats` and `stats.enabled` work as before. `total_requests` counts every HTTP request and every TCP command, `keys_count` counts the KV keys, and `expiration_keys_count` the KV keys with a TTL.
 
+### Health and readiness
+
+`GET /health` and `GET /ready` never require credentials, in every authentication mode.
+
+* `GET /health` tells whether the process is up: `503` with an empty body while it starts, then `200`.
+* `GET /ready` tells whether the instance can serve requests now. It answers `200` `{"status":"ready"}`, or `503` `{"status":"not ready"}` while the instance starts, while the views kept by hooks are not computed yet, while the memory pressure is critical (`memory_pressure` `2`) and once the shutdown has begun.
+
+`/ready` is meant for readiness checks and load balancers: unlike `/health`, it goes back to `503` when the instance can no longer serve.
+
 ---
 
 ## REST API
@@ -345,7 +362,7 @@ An update never creates a document. The target is checked before schema validati
 
 ### Export and Import
 
-`GET /api/export` returns the documents of every entity type as `{ "<entity>": [ <document>, ... ] }`, hooks (`_elysiandb_core_hook`) included. `POST /api/import` takes the same format.
+`GET /api/export` returns the documents of every entity type as `{ "<entity>": [ <document>, ... ] }`, hooks (`_elysiandb_core_hook`) included. `POST /api/import` takes the same format. Its body is limited by `api.import.maxBodyMB`, by default the 4 MB of `server.http.maxRequestBodyMB`: a larger dump is answered `400` with the plain-text body `request body too large`, and nothing is written.
 
 **Export and import are not a backup.** They exchange documents, and never include:
 
@@ -489,7 +506,7 @@ The manifest records the engine and the ElysianDB version. The format version le
 
 ### Limits
 
-`GET /api/backup` and `POST /api/restore` have no size limit and do not follow the 4 MB and 3-second limits of the other routes. `POST /api/restore` stops when the client sends nothing for 5 minutes. It writes the archive received to a temporary file in the data folder, checks it, and only then replaces the data, so a bad archive leaves the data as it was; such files left by a crash are removed at the next start.
+`GET /api/backup` and `POST /api/restore` have no size limit and do not follow the 4 MB (`server.http.maxRequestBodyMB`) and 3-second limits of the other routes. `POST /api/restore` stops when the client sends nothing for 5 minutes. It writes the archive received to a temporary file in the data folder, checks it, and only then replaces the data, so a bad archive leaves the data as it was; such files left by a crash are removed at the next start.
 
 Other routes keep their limits. On a stopped instance, `elysiandb backup` reads the data folder directly, and needs no temporary folder.
 
@@ -864,7 +881,7 @@ Sorting is applied **before** offset and limit.
 
 Sort keys are applied in the order they appear in the request: documents are sorted by `title`, and documents with the same `title` are sorted by `publishedAt`. Numbers compare numerically, dates chronologically and strings lexicographically. With several sort keys, documents that do not have a sort field come last, and values of different types are ordered numbers, dates, strings, then booleans.
 
-Indexes are created lazily when a sort field is first used.
+A field gets an index the first time it is sorted or filtered on. The index is built in the background while requests keep working without it (see Indexing).
 
 ---
 
@@ -1490,7 +1507,7 @@ security:
 
 The `authentication` block must be nested under `security`. Written at the root of the file, it is ignored (authentication stays disabled) and a warning about the unknown key is printed at startup.
 
-`GET /health` never requires credentials, so the Docker `HEALTHCHECK`, orchestrators and load balancers can use it in every mode. It returns `200` with an empty body.
+`GET /health` never requires credentials, so the Docker `HEALTHCHECK`, orchestrators and load balancers can use it in every mode. It returns `200` with an empty body. `GET /ready` never requires credentials either (see Health and readiness).
 
 ---
 
@@ -1555,7 +1572,7 @@ If authentication fails, the server returns:
 401 Unauthorized
 ```
 
-Requests without authentication headers are rejected when authentication is enabled, except `GET /health`.
+Requests without authentication headers are rejected when authentication is enabled, except `GET /health` and `GET /ready`.
 
 After repeated failed logins, the server answers `429 Too Many Requests` with a `Retry-After` header (in seconds) instead, even for correct credentials, until the delay is over. See Failed logins below.
 
@@ -2452,6 +2469,7 @@ The KV API is a minimal interface for basic key–value operations.
 | `GET`    | `/stats`                  | Return runtime metrics (if enabled) |
 | `GET`    | `/config`                 | Return the configuration, with secrets redacted |
 | `GET`    | `/health`                 | Liveness check, no credentials needed |
+| `GET`    | `/ready`                  | Readiness check, no credentials needed |
 
 ### Example
 
@@ -2487,6 +2505,8 @@ SAVE                → OK (flush to disk)
 EXIT                → Goodbye! (closes the connection)
 ```
 
+A command line is at most `server.tcp.maxLineKB` long, 128 KB by default, newline included. A longer line closes the connection, and is logged at `warn` as `connection error` with `err="line longer than 131072 bytes"`, the number being the limit in bytes.
+
 ### Authentication
 
 When `security.authentication.enabled` is true, every command except `PING`, `EXIT` and `AUTH` answers `ERR auth required` until the connection authenticates with `AUTH`. Authentication lasts for the connection.
@@ -2521,9 +2541,7 @@ The TCP benchmark accepts the same credentials: `cargo run --release --locked --
 
 ## Indexing
 
-ElysianDB builds indexes **lazily**. The first time you sort by a field, an index is created.
-
-You can also manually rebuild all indexes via the internal API or restart the database. Indexes are stored per field and entity.
+ElysianDB creates indexes by itself: a field gets an index the first time it is sorted or filtered on. The index is built in the background while requests keep working without it, then kept up to date by every write. A restart reopens the indexes saved by the last checkpoint instead of building them again. Indexes have no configuration and are not managed by hand: see **Indexes** in Storage engine internals for their forms, and the index advisor that adapts them.
 
 ---
 
