@@ -31,6 +31,8 @@ pub(crate) trait Host<T>: Send + Sync {
     fn expired(self: &Arc<Self>, conn: T);
     fn drained(&self, conn: T);
     fn ready(self: &Arc<Self>, conn: T);
+
+    fn woke(&self, _now: Instant) {}
 }
 
 struct Entry<T> {
@@ -151,7 +153,7 @@ impl<T: Parked> Poller<T> {
             let mut dispatch = Vec::new();
             let mut expired = Vec::new();
             let mut drained = Vec::new();
-            {
+            let woke_at = {
                 let mut reg = self.registry.lock();
                 for &token in &ready {
                     if token == WAKE_TOKEN {
@@ -187,7 +189,9 @@ impl<T: Parked> Poller<T> {
                         }
                     }
                 }
-            }
+                now
+            };
+            host.woke(woke_at);
             for conn in expired {
                 host.expired(conn);
             }

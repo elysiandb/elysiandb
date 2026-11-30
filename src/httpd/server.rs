@@ -187,6 +187,14 @@ struct Phases {
     cold: ColdCounts,
 }
 
+thread_local! {
+    static WOKE_AT: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+fn poller_now() -> Instant {
+    WOKE_AT.with(Cell::get).unwrap_or_else(Instant::now)
+}
+
 fn bump_owned(counter: &AtomicU64) {
     counter.store(
         counter.load(Ordering::Relaxed).wrapping_add(1),
@@ -470,6 +478,10 @@ impl Host<ConnState> for ServerInner {
         self.is_stopping()
     }
 
+    fn woke(&self, now: Instant) {
+        WOKE_AT.with(|w| w.set(Some(now)));
+    }
+
     fn accept_finished(&self) -> bool {
         self.accept_done()
     }
@@ -485,7 +497,7 @@ impl Host<ConnState> for ServerInner {
             return;
         }
         st.stage = Stage::Ready;
-        self.dispatch(st);
+        self.dispatch(st, poller_now());
     }
 
     fn drained(&self, st: ConnState) {
@@ -497,8 +509,9 @@ impl Host<ConnState> for ServerInner {
             self.flush_pending(st);
             return;
         }
-        match self.fill(&mut st) {
-            Filled::Go => self.dispatch(st),
+        let now = poller_now();
+        match self.fill(&mut st, now) {
+            Filled::Go => self.dispatch(st, now),
             Filled::Closed => self.close_conn(st),
             Filled::More => {
                 if st.leftover.is_empty() {
@@ -566,8 +579,7 @@ impl ServerInner {
         }
     }
 
-    fn start_request(&self, st: &mut ConnState) {
-        let now = Instant::now();
+    fn start_request(&self, st: &mut ConnState, now: Instant) {
         st.read_at = Some(now);
         if !self.cfg.read_timeout.is_zero() {
             st.inner
@@ -580,7 +592,7 @@ impl ServerInner {
         st.hooked = false;
     }
 
-    fn fill(&self, st: &mut ConnState) -> Filled {
+    fn fill(&self, st: &mut ConnState, now: Instant) -> Filled {
         loop {
             let limit = match st.stage {
                 Stage::Idle | Stage::Head => self.read_buffer_size(),
@@ -603,7 +615,7 @@ impl ServerInner {
                 Ok(n) => {
                     if st.leftover.len() == n {
                         st.inner.set_read_deadline(None);
-                        self.start_request(st);
+                        self.start_request(st, now);
                     }
                     if self.frame(st) == Verdict::Go {
                         return Filled::Go;
@@ -895,20 +907,19 @@ impl ServerInner {
         self.open.fetch_sub(1, Ordering::SeqCst);
     }
 
-    pub(crate) fn dispatch(self: &Arc<Self>, st: ConnState) {
+    pub(crate) fn dispatch(self: &Arc<Self>, st: ConnState, now: Instant) {
         bump_owned(&self.phases.poller.dispatched);
-        self.submit_conn(st);
+        self.submit_conn(st, now);
     }
 
     fn requeue(self: &Arc<Self>, st: ConnState) {
         self.phases.workers.requeued.fetch_add(1, Ordering::Relaxed);
-        self.submit_conn(st);
+        self.submit_conn(st, Instant::now());
     }
 
-    fn submit_conn(self: &Arc<Self>, mut st: ConnState) {
+    fn submit_conn(self: &Arc<Self>, mut st: ConnState, now: Instant) {
         let server = self.clone();
         let reserved = st.reserved;
-        let now = Instant::now();
         st.queued_at = Some(now);
         let expires = if self.cfg.queue_timeout.is_zero() {
             None
@@ -1060,15 +1071,16 @@ impl ServerInner {
             self.close_conn(st);
             return;
         }
-        match self.next_request(&mut st) {
+        let now = poller_now();
+        match self.next_request(&mut st, Some(now)) {
             Next::Close => self.close_conn(st),
             Next::Idle => self.park_idle(st),
             Next::Partial => self.park_partial(st),
-            Next::Ready => self.dispatch(st),
+            Next::Ready => self.dispatch(st, now),
         }
     }
 
-    fn next_request(&self, st: &mut ConnState) -> Next {
+    fn next_request(&self, st: &mut ConnState, now: Option<Instant>) -> Next {
         if self.is_stopping() {
             return Next::Close;
         }
@@ -1078,7 +1090,7 @@ impl ServerInner {
             }
             return Next::Idle;
         }
-        self.start_request(st);
+        self.start_request(st, now.unwrap_or_else(Instant::now));
         if self.frame(st) == Verdict::More && st.end.is_none() {
             return Next::Partial;
         }
@@ -1332,7 +1344,7 @@ impl ServerInner {
 
             ctx.reset_for_next();
 
-            match self.next_request(&mut st) {
+            match self.next_request(&mut st, None) {
                 Next::Close => return Outcome::Close(st),
                 Next::Idle => return Outcome::Idle(st),
                 Next::Partial => return Outcome::Partial(st),
