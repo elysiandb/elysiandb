@@ -309,7 +309,8 @@ fn deferred_write_is_timed_until_the_poller_sends_the_last_byte() {
     let sent = Instant::now();
     conn.write_all(&get("/large")).expect("write");
     wait_until("an answer left to the poller", || {
-        view(&ts.server).writing == 1
+        let v = view(&ts.server);
+        v.writing == 1 && v.serving == 0
     });
     assert_states_add_up(&ts.server);
     assert!(seen.lock().is_empty(), "the write is not over yet");

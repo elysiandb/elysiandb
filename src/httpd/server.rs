@@ -4,7 +4,7 @@ use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use super::bufio::BufReader;
@@ -151,26 +151,47 @@ pub struct PathView {
     pub poller_thread: Option<u64>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Phase {
-    Waiting = 0,
-    Queued = 1,
-    Serving = 2,
-    Writing = 3,
+#[repr(align(64))]
+#[derive(Default)]
+struct PollerCounts {
+    dispatched: AtomicU64,
 }
 
+#[repr(align(64))]
 #[derive(Default)]
-struct Phases {
-    counts: [AtomicI64; 4],
+struct AcceptCounts {
     accepted: AtomicU64,
+}
+
+#[repr(align(64))]
+#[derive(Default)]
+struct WorkerCounts {
+    picked: AtomicU64,
+    left: AtomicU64,
+    requeued: AtomicU64,
+}
+
+#[repr(align(64))]
+#[derive(Default)]
+struct ColdCounts {
+    handed: AtomicU64,
     accept_thread: AtomicU64,
     poller_thread: AtomicU64,
 }
 
-impl Phases {
-    fn count(&self, p: Phase) -> i64 {
-        self.counts[p as usize].load(Ordering::Relaxed)
-    }
+#[derive(Default)]
+struct Phases {
+    poller: PollerCounts,
+    accept: AcceptCounts,
+    workers: WorkerCounts,
+    cold: ColdCounts,
+}
+
+fn bump_owned(counter: &AtomicU64) {
+    counter.store(
+        counter.load(Ordering::Relaxed).wrapping_add(1),
+        Ordering::Relaxed,
+    );
 }
 
 fn mark_thread(slot: &AtomicU64) -> u64 {
@@ -190,43 +211,37 @@ fn thread_of(slot: &AtomicU64) -> Option<u64> {
     }
 }
 
-struct PhaseMark {
-    phases: Arc<Phases>,
-    current: Option<Phase>,
+struct ServingMark<'a> {
+    counts: &'a WorkerCounts,
+    active: Cell<bool>,
 }
 
-impl PhaseMark {
-    fn new(phases: Arc<Phases>, current: Phase) -> PhaseMark {
-        phases.counts[current as usize].fetch_add(1, Ordering::Relaxed);
-        PhaseMark {
-            phases,
-            current: Some(current),
+impl<'a> ServingMark<'a> {
+    fn new(counts: &'a WorkerCounts) -> ServingMark<'a> {
+        counts.picked.fetch_add(1, Ordering::Relaxed);
+        ServingMark {
+            counts,
+            active: Cell::new(true),
         }
     }
 
-    fn set(&mut self, next: Phase) {
-        let Some(current) = self.current else {
-            return;
-        };
-        if next == current {
-            return;
-        }
-        self.phases.counts[current as usize].fetch_sub(1, Ordering::Relaxed);
-        self.phases.counts[next as usize].fetch_add(1, Ordering::Relaxed);
-        self.current = Some(next);
-    }
-
-    fn leave(&mut self) {
-        if let Some(current) = self.current.take() {
-            self.phases.counts[current as usize].fetch_sub(1, Ordering::Relaxed);
+    fn leave(&self) {
+        if self.active.replace(false) {
+            self.counts.left.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
 
-impl Drop for PhaseMark {
+impl Drop for ServingMark<'_> {
     fn drop(&mut self) {
         self.leave();
     }
+}
+
+#[derive(Default)]
+struct PendingTotal {
+    bytes: usize,
+    writes: i64,
 }
 
 pub(crate) struct ConnState {
@@ -242,7 +257,6 @@ pub(crate) struct ConnState {
     hooked: bool,
     parked: (Option<Instant>, Option<Instant>),
     out: Option<Pending>,
-    phase: PhaseMark,
     read_at: Option<Instant>,
     queued_at: Option<Instant>,
 }
@@ -274,14 +288,15 @@ struct Pending {
 }
 
 struct PendingHold {
-    total: Arc<Mutex<usize>>,
+    total: Arc<Mutex<PendingTotal>>,
     n: usize,
 }
 
 impl Drop for PendingHold {
     fn drop(&mut self) {
         let mut total = self.total.lock();
-        *total = total.saturating_sub(self.n);
+        total.bytes = total.bytes.saturating_sub(self.n);
+        total.writes -= 1;
     }
 }
 
@@ -315,8 +330,8 @@ pub(crate) struct ServerInner {
     poller: Mutex<Option<Arc<Poller<ConnState>>>>,
     last_overflow_log: Mutex<Option<Instant>>,
     own_pool: Option<Pool>,
-    pending_bytes: Arc<Mutex<usize>>,
-    phases: Arc<Phases>,
+    pending_bytes: Arc<Mutex<PendingTotal>>,
+    phases: Phases,
 }
 
 #[derive(Clone)]
@@ -380,8 +395,8 @@ impl Server {
                 wake: Mutex::new(None),
                 poller: Mutex::new(None),
                 last_overflow_log: Mutex::new(None),
-                pending_bytes: Arc::new(Mutex::new(0)),
-                phases: Arc::new(Phases::default()),
+                pending_bytes: Arc::new(Mutex::new(PendingTotal::default())),
+                phases: Phases::default(),
             }),
         }
     }
@@ -400,19 +415,36 @@ impl Server {
 
     pub fn path_view(&self) -> PathView {
         let phases = &self.inner.phases;
+        let left = phases.workers.left.load(Ordering::Relaxed);
+        let picked = phases.workers.picked.load(Ordering::Relaxed);
+        let requeued = phases.workers.requeued.load(Ordering::Relaxed);
+        let dispatched = phases.poller.dispatched.load(Ordering::Relaxed);
+        let writing = self.inner.pending_bytes.lock().writes.max(0);
+        let open = i64::from(self.inner.open.load(Ordering::SeqCst));
+        let count = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+        let serving = count(picked.saturating_sub(left));
+        let queued = count(dispatched.wrapping_add(requeued).saturating_sub(picked));
         PathView {
-            waiting: phases.count(Phase::Waiting),
-            queued: phases.count(Phase::Queued),
-            serving: phases.count(Phase::Serving),
-            writing: phases.count(Phase::Writing),
-            accepted: phases.accepted.load(Ordering::Relaxed),
+            waiting: open
+                .saturating_sub(queued)
+                .saturating_sub(serving)
+                .saturating_sub(writing)
+                .max(0),
+            queued,
+            serving,
+            writing,
+            accepted: phases
+                .accept
+                .accepted
+                .load(Ordering::Relaxed)
+                .wrapping_add(phases.cold.handed.load(Ordering::Relaxed)),
             pool: self
                 .inner
                 .started_pool()
                 .map(Pool::view)
                 .unwrap_or_default(),
-            accept_thread: thread_of(&phases.accept_thread),
-            poller_thread: thread_of(&phases.poller_thread),
+            accept_thread: thread_of(&phases.cold.accept_thread),
+            poller_thread: thread_of(&phases.cold.poller_thread),
         }
     }
 
@@ -689,9 +721,9 @@ impl ServerInner {
             let p = poller.clone();
             crate::sync::spawn("http-poller", move || server.run_poller(&p));
         }
-        let tid = mark_thread(&self.phases.accept_thread);
+        let tid = mark_thread(&self.phases.cold.accept_thread);
         let res = self.accept_loop(&listener, &wake);
-        unmark_thread(&self.phases.accept_thread, tid);
+        unmark_thread(&self.phases.cold.accept_thread, tid);
         drop(listener);
         self.accept_running.store(false, Ordering::SeqCst);
         poller.wake();
@@ -714,14 +746,15 @@ impl ServerInner {
             crate::sync::spawn("http-poller", move || server.run_poller(&poller));
         }
         drop(current);
+        self.phases.cold.handed.fetch_add(1, Ordering::Relaxed);
         self.accepted(stream, peer_addr);
         Ok(())
     }
 
     fn run_poller(self: &Arc<Self>, poller: &Arc<Poller<ConnState>>) {
-        let tid = mark_thread(&self.phases.poller_thread);
+        let tid = mark_thread(&self.phases.cold.poller_thread);
         poller.run(self);
-        unmark_thread(&self.phases.poller_thread, tid);
+        unmark_thread(&self.phases.cold.poller_thread, tid);
     }
 
     fn accept_loop(self: &Arc<Self>, listener: &TcpListener, wake: &WakePipe) -> io::Result<()> {
@@ -745,6 +778,7 @@ impl ServerInner {
                 match listener.accept() {
                     Ok((stream, remote)) => {
                         delay = Duration::ZERO;
+                        bump_owned(&self.phases.accept.accepted);
                         self.accepted(stream, remote);
                     }
                     Err(e) => match e.kind() {
@@ -783,7 +817,6 @@ impl ServerInner {
     }
 
     fn accepted(self: &Arc<Self>, stream: std::net::TcpStream, remote: SocketAddr) {
-        self.phases.accepted.fetch_add(1, Ordering::Relaxed);
         configure_accepted(&stream);
         let local = stream.local_addr().unwrap_or(remote);
         let open = self.open.fetch_add(1, Ordering::SeqCst) + 1;
@@ -815,7 +848,6 @@ impl ServerInner {
             hooked: false,
             parked: (None, None),
             out: None,
-            phase: PhaseMark::new(self.phases.clone(), Phase::Waiting),
             read_at: None,
             queued_at: None,
         };
@@ -847,11 +879,6 @@ impl ServerInner {
             return;
         };
         st.parked = (deadline, closable_at);
-        st.phase.set(if st.out.is_some() {
-            Phase::Writing
-        } else {
-            Phase::Waiting
-        });
         if let Err(st) = poller.register(st, deadline, closable_at) {
             self.close_conn(st);
         }
@@ -868,12 +895,21 @@ impl ServerInner {
         self.open.fetch_sub(1, Ordering::SeqCst);
     }
 
-    pub(crate) fn dispatch(self: &Arc<Self>, mut st: ConnState) {
+    pub(crate) fn dispatch(self: &Arc<Self>, st: ConnState) {
+        bump_owned(&self.phases.poller.dispatched);
+        self.submit_conn(st);
+    }
+
+    fn requeue(self: &Arc<Self>, st: ConnState) {
+        self.phases.workers.requeued.fetch_add(1, Ordering::Relaxed);
+        self.submit_conn(st);
+    }
+
+    fn submit_conn(self: &Arc<Self>, mut st: ConnState) {
         let server = self.clone();
         let reserved = st.reserved;
         let now = Instant::now();
         st.queued_at = Some(now);
-        st.phase.set(Phase::Queued);
         let expires = if self.cfg.queue_timeout.is_zero() {
             None
         } else {
@@ -914,8 +950,8 @@ impl ServerInner {
         self.close_conn(st);
     }
 
-    fn run_conn(self: &Arc<Self>, mut st: ConnState, turn: &Turn) {
-        st.phase.set(Phase::Serving);
+    fn run_conn(self: &Arc<Self>, st: ConnState, turn: &Turn) {
+        let serving = ServingMark::new(&self.phases.workers);
         if turn.expired {
             self.refuse(st);
             return;
@@ -924,12 +960,13 @@ impl ServerInner {
             server: self,
             counted: Cell::new(true),
         };
-        let outcome = self.serve_conn(st, turn.reserve, &guard);
+        let outcome = self.serve_conn(st, turn.reserve, &guard, &serving);
         guard.counted.set(false);
+        serving.leave();
         match outcome {
             Outcome::Idle(st) => self.park_idle(st),
             Outcome::Partial(st) => self.park_partial(st),
-            Outcome::Requeue(st) => self.dispatch(st),
+            Outcome::Requeue(st) => self.requeue(st),
             Outcome::Writing(st) => self.park_writing(st),
             Outcome::Close(st) => self.close_conn(st),
             Outcome::Detached => {}
@@ -964,11 +1001,12 @@ impl ServerInner {
     fn reserve(&self, n: usize) -> Option<PendingHold> {
         let limit = self.cfg.max_pending_write_bytes;
         let mut total = self.pending_bytes.lock();
-        let next = total.checked_add(n)?;
+        let next = total.bytes.checked_add(n)?;
         if next > limit {
             return None;
         }
-        *total = next;
+        total.bytes = next;
+        total.writes += 1;
         Some(PendingHold {
             total: self.pending_bytes.clone(),
             n,
@@ -1078,6 +1116,7 @@ impl ServerInner {
         mut st: ConnState,
         reserve: bool,
         guard: &OpenGuard<'_>,
+        serving: &ServingMark<'_>,
     ) -> Outcome {
         let name = self.server_name().to_string();
         let mut ctx = RequestCtx::new();
@@ -1283,7 +1322,7 @@ impl ServerInner {
                 st.inner.set_read_deadline(None);
                 st.inner.set_write_deadline(None);
                 self.open.fetch_sub(1, Ordering::SeqCst);
-                st.phase.leave();
+                serving.leave();
                 guard.counted.set(false);
                 let mut hc = HijackConn::new(st.inner.clone(), buffered);
                 h(&mut ctx, &mut hc);
