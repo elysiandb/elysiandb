@@ -16,6 +16,8 @@ use elysiandb::transport::http::api as http_api;
 const RUN: Duration = Duration::from_millis(1500);
 const ACL_ENTITY: &[u8] = b"_elysiandb_core_acl";
 const LISTED: usize = 200;
+const MIN_PHASES: i64 = 40;
+const SAFETY: Duration = Duration::from_secs(60);
 
 fn setup() -> crate::hook::Setup {
     let s = crate::hook::setup_with(|cfg| {
@@ -329,6 +331,7 @@ fn test_a_cached_list_follows_a_change_of_the_access_rules() {
     let stop = Arc::new(AtomicBool::new(false));
     let stale = Arc::new(AtomicUsize::new(0));
     let checked = Arc::new(AtomicUsize::new(0));
+    let verified = Arc::new(AtomicI64::new(0));
 
     let touch = {
         let stop = stop.clone();
@@ -344,12 +347,13 @@ fn test_a_cached_list_follows_a_change_of_the_access_rules() {
 
     let mut readers = Vec::new();
     for _ in 0..4 {
-        let (started, confirmed, stop, stale, checked) = (
+        let (started, confirmed, stop, stale, checked, verified) = (
             started.clone(),
             confirmed.clone(),
             stop.clone(),
             stale.clone(),
             checked.clone(),
+            verified.clone(),
         );
         readers.push(thread::spawn(move || {
             while !stop.load(Ordering::Acquire) {
@@ -362,18 +366,27 @@ fn test_a_cached_list_follows_a_change_of_the_access_rules() {
                 if seen != expected(before) {
                     stale.fetch_add(1, Ordering::Relaxed);
                 }
+                verified.fetch_max(before, Ordering::AcqRel);
             }
         }));
     }
 
     let begun = std::time::Instant::now();
     let mut k = 0;
-    while begun.elapsed() < RUN {
+    let mut timed_out = false;
+    while !timed_out && (begun.elapsed() < RUN || k < MIN_PHASES) {
         k += 1;
         started.store(k, Ordering::Release);
         assert!(api::write_entity(ACL_ENTITY, &mut access(k % 2 == 0)).is_empty());
         confirmed.store(k, Ordering::Release);
         thread::sleep(Duration::from_millis(2));
+        while verified.load(Ordering::Acquire) < k {
+            if begun.elapsed() > SAFETY {
+                timed_out = true;
+                break;
+            }
+            thread::yield_now();
+        }
     }
     stop.store(true, Ordering::Release);
     for r in readers {
@@ -385,10 +398,19 @@ fn test_a_cached_list_follows_a_change_of_the_access_rules() {
         panic!("the writer of the listed documents panicked");
     }
 
+    assert!(
+        !timed_out,
+        "no read ran without a change of the access rules within {SAFETY:?} (phase {k})"
+    );
     let checked = checked.load(Ordering::Relaxed);
     assert!(
         checked > 0,
         "no read ran without a change of the access rules"
+    );
+    assert_eq!(
+        verified.load(Ordering::Acquire),
+        k,
+        "the last access rules were never read without a change"
     );
     assert_eq!(
         stale.load(Ordering::Relaxed),
