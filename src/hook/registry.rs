@@ -67,6 +67,38 @@ fn for_entity(entity: &str) -> Option<Arc<Vec<Arc<Hook>>>> {
     Some(list)
 }
 
+pub(crate) fn declares_event(entity: &str, event: &str) -> bool {
+    let has = |h: &Hook| docpath::match_glob(event.as_bytes(), h.event.as_bytes());
+    let Some(e) = storage::engine() else {
+        return list_hooks_from_engine(entity).iter().any(|h| has(h));
+    };
+
+    let snap = e.snapshot(HOOK_ENTITY.as_bytes());
+
+    let mut g = HOOKS.lock();
+    let r = g.get_or_insert_with(Registry::default);
+
+    if !r.loaded
+        || !same_engine(&r.engine, &e)
+        || r.generation != snap.generation()
+        || r.version != snap.version()
+    {
+        load(r, &e, &snap);
+    }
+
+    if let Some(list) = r.by_entity.get(entity) {
+        return list.iter().any(|h| has(h));
+    }
+
+    r.hooks
+        .iter()
+        .any(|h| docpath::match_glob(entity.as_bytes(), h.hook.entity.as_bytes()) && has(&h.hook))
+}
+
+pub fn registered_entities() -> usize {
+    HOOKS.lock().as_ref().map_or(0, |r| r.by_entity.len())
+}
+
 fn load(r: &mut Registry, e: &Arc<Engine>, snap: &Snapshot) {
     let mut list: Vec<RegisteredHook> = Vec::new();
     snap.ascend(0, |d| {

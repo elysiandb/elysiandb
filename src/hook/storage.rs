@@ -9,7 +9,7 @@ use super::default::{
 use super::hook::{
     HOOK_ENTITY, HOOK_EVENT_POST_READ, HOOK_EVENT_PRE_READ, Hook, HookError, hooks_enabled,
 };
-use super::registry::{hooks_for_entity, hooks_for_event, prepare_indexes};
+use super::registry::{declares_event, hooks_for_entity, hooks_for_event, prepare_indexes};
 
 pub fn get_post_read_hooks_for_entity(entity: &str) -> Vec<Hook> {
     hooks_for_event(entity, HOOK_EVENT_POST_READ)
@@ -137,6 +137,10 @@ fn entity_has_hooks_for(entity: &str, event: &str) -> bool {
 
 pub fn entity_has_post_read_hooks(entity: &str) -> bool {
     entity_has_hooks_for(entity, HOOK_EVENT_POST_READ)
+}
+
+pub fn declares_post_read_hooks(entity: &str) -> bool {
+    declares_event(entity, HOOK_EVENT_POST_READ)
 }
 
 pub fn entity_has_pre_read_hooks(entity: &str) -> bool {

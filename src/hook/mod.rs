@@ -24,11 +24,11 @@ pub use hook::{
     create_hook_entity, hook_entity_schema, init_hooks,
 };
 pub use memo::{OutputMemoStats, output_memo, reset_output_memo};
-pub use registry::prepare_indexes;
+pub use registry::{prepare_indexes, registered_entities};
 pub use results::{QueryCacheStats, query_cache, reset_query_cache};
 pub use storage::{
-    create_hook, delete_hook, entity_has_hooks, entity_has_post_read_hooks,
-    entity_has_pre_read_hooks, get_hook_by_id, get_hooks_for_entity,
+    create_hook, declares_post_read_hooks, delete_hook, entity_has_hooks,
+    entity_has_post_read_hooks, entity_has_pre_read_hooks, get_hook_by_id, get_hooks_for_entity,
     get_post_read_hooks_for_entity, get_pre_read_hooks_for_entity, update_hook,
 };
 pub use view::{FoldStats, folds, set_folds_enabled, views_ready};

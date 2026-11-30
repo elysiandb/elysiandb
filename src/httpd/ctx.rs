@@ -42,6 +42,7 @@ pub struct RequestCtx {
     hijack_handler: Option<HijackHandler>,
     hijack_no_response: bool,
     authenticated: bool,
+    admission_refused: bool,
 }
 
 impl Default for RequestCtx {
@@ -78,6 +79,7 @@ impl RequestCtx {
             hijack_handler: None,
             hijack_no_response: false,
             authenticated: false,
+            admission_refused: false,
         }
     }
 
@@ -117,6 +119,15 @@ impl RequestCtx {
         self.hijack_handler = None;
         self.hijack_no_response = false;
         self.authenticated = false;
+        self.admission_refused = false;
+    }
+
+    pub fn refuse_admission(&mut self) {
+        self.admission_refused = true;
+    }
+
+    pub fn admission_refused(&self) -> bool {
+        self.admission_refused
     }
 
     pub fn set_authenticated(&mut self) {
