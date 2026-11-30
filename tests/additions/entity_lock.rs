@@ -19,6 +19,7 @@ use super::tempdir::TempDir;
 
 const GUARD: Duration = Duration::from_secs(60);
 const HELD: &str = "held-writer";
+const HOLDER: &str = "lock-holder";
 
 struct Armed {
     thread: String,
@@ -43,7 +44,7 @@ fn text(v: impl Into<String>) -> Value {
 #[derive(Clone)]
 struct ReadGate {
     inner: Arc<dyn Fs>,
-    armed: Arc<Mutex<Option<Armed>>>,
+    armed: Arc<Mutex<Vec<Armed>>>,
 }
 
 struct Gate {
@@ -55,40 +56,48 @@ impl ReadGate {
     fn new() -> ReadGate {
         ReadGate {
             inner: Arc::new(OsFs),
-            armed: Arc::new(Mutex::new(None)),
+            armed: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
     fn arm(&self, thread: &str, folder: &str) -> Gate {
         let (reached_tx, reached) = mpsc::sync_channel(1);
         let (release, release_rx) = mpsc::sync_channel(1);
-        *self.armed.lock().unwrap_or_else(|e| e.into_inner()) = Some(Armed {
-            thread: thread.to_string(),
-            folder: folder.to_string(),
-            fail: false,
-            reached: reached_tx,
-            release: release_rx,
-        });
+        self.armed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Armed {
+                thread: thread.to_string(),
+                folder: folder.to_string(),
+                fail: false,
+                reached: reached_tx,
+                release: release_rx,
+            });
         Gate { reached, release }
     }
 
     fn fail_once(&self, thread: &str, folder: &str) {
         let (reached, _) = mpsc::sync_channel(1);
         let (_, release) = mpsc::sync_channel(1);
-        *self.armed.lock().unwrap_or_else(|e| e.into_inner()) = Some(Armed {
-            thread: thread.to_string(),
-            folder: folder.to_string(),
-            fail: true,
-            reached,
-            release,
-        });
-    }
-
-    fn consumed(&self) -> bool {
         self.armed
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .is_none()
+            .push(Armed {
+                thread: thread.to_string(),
+                folder: folder.to_string(),
+                fail: true,
+                reached,
+                release,
+            });
+    }
+
+    fn consumed(&self, thread: &str) -> bool {
+        !self
+            .armed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|a| a.thread == thread)
     }
 
     fn hold(&self, path: &Path) -> Option<FsError> {
@@ -98,17 +107,13 @@ impl ReadGate {
             .to_string();
         let armed = {
             let mut g = self.armed.lock().unwrap_or_else(|e| e.into_inner());
-            match g.as_ref() {
-                Some(a)
-                    if a.thread == name
-                        && path
-                            .components()
-                            .any(|c| c.as_os_str() == a.folder.as_str()) =>
-                {
-                    g.take()
-                }
-                _ => None,
-            }
+            let at = g.iter().position(|a| {
+                a.thread == name
+                    && path
+                        .components()
+                        .any(|c| c.as_os_str() == a.folder.as_str())
+            });
+            at.map(|i| g.remove(i))
         };
 
         let a = armed?;
@@ -368,15 +373,53 @@ fn seeded(background: bool) -> (TempDir, ReadGate, Options, Arc<Engine>) {
     (dir, gate, opts, e)
 }
 
-fn run_held_delete(e: &Arc<Engine>, gate: &ReadGate, folder: &str, other: Map) {
+struct Holder {
+    gate: Gate,
+    done: Receiver<()>,
+}
+
+impl Holder {
+    fn release(self) {
+        let _ = self.gate.release.send(());
+        self.done
+            .recv_timeout(GUARD)
+            .unwrap_or_else(|_| panic!("the lock holder never finished"));
+    }
+}
+
+fn hold_entity(e: &Arc<Engine>, gate: &ReadGate, folder: &str, id: &str) -> Holder {
     e.flush_log().unwrap_or_else(|err| panic!("{err}"));
+    let g = gate.arm(HOLDER, folder);
+    let holder = e.clone();
+    let id = id.to_string();
+    let done = spawn_named(HOLDER, move || delete(&holder, b"t", &id));
+    g.reached
+        .recv_timeout(GUARD)
+        .unwrap_or_else(|_| panic!("the lock holder never read the {folder} folder"));
+    Holder { gate: g, done }
+}
+
+fn wait_consumed(gate: &ReadGate, thread: &str) {
+    let deadline = std::time::Instant::now() + GUARD;
+    while !gate.consumed(thread) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{thread} never reached its read"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn run_held_delete(e: &Arc<Engine>, gate: &ReadGate, folder: &str, other: Map) {
+    let holder = hold_entity(e, gate, folder, "d0000");
     let g = gate.arm(HELD, folder);
 
     let held = e.clone();
     let deleted = spawn_named(HELD, move || delete(&held, b"t", "x"));
     g.reached
         .recv_timeout(GUARD)
-        .unwrap_or_else(|_| panic!("the delete never read the {folder} folder"));
+        .unwrap_or_else(|_| panic!("the delete never read the {folder} folder while warming"));
+    holder.release();
 
     let writer = e.clone();
     let wrote = spawn_named("free-writer", move || put(&writer, b"t", &other));
@@ -417,6 +460,7 @@ fn a_cold_value_read_is_not_under_the_entity_lock() {
 fn a_document_changed_after_warming_uses_the_current_value() {
     let (_dir, gate, _opts, e) = seeded(false);
 
+    let holder = hold_entity(&e, &gate, LOG_FOLDER, "d0000");
     let g = gate.arm(HELD, LOG_FOLDER);
     let held = e.clone();
     let rewritten = spawn_named(HELD, move || {
@@ -424,7 +468,8 @@ fn a_document_changed_after_warming_uses_the_current_value() {
     });
     g.reached
         .recv_timeout(GUARD)
-        .unwrap_or_else(|_| panic!("the rewrite never read the old value"));
+        .unwrap_or_else(|_| panic!("the rewrite never read the old value while warming"));
+    holder.release();
 
     put(&e, b"t", &tagged("x", "two", 2.0));
 
@@ -488,8 +533,7 @@ fn a_failed_read_while_warming_falls_back_to_the_read_under_the_lock() {
         } else {
             e
         };
-        e.flush_log().unwrap_or_else(|err| panic!("{err}"));
-
+        let holder = hold_entity(&e, &gate, folder, "d0000");
         gate.fail_once(HELD, folder);
         let held = e.clone();
         let deleted = spawn_named(HELD, move || {
@@ -499,12 +543,13 @@ fn a_failed_read_while_warming_falls_back_to_the_read_under_the_lock() {
             })
             .map_err(|err| err.to_string())
         });
+        wait_consumed(&gate, HELD);
+        holder.release();
         let res = deleted
             .recv_timeout(GUARD)
             .unwrap_or_else(|_| panic!("the delete never finished ({folder})"));
 
         assert!(res.is_ok(), "the delete failed ({folder}): {res:?}");
-        assert!(gate.consumed(), "the delete never read the {folder} folder");
         assert!(
             e.snapshot(b"t").get(b"x").is_none(),
             "x is deleted ({folder})"
@@ -512,6 +557,30 @@ fn a_failed_read_while_warming_falls_back_to_the_read_under_the_lock() {
         assert_indexes_exact(&e, b"t", &specs(), folder);
         let _ = e.close();
     }
+}
+
+#[test]
+fn a_free_lock_is_taken_without_warming() {
+    let (_dir, gate, _opts, e) = seeded(false);
+
+    let holder = hold_entity(&e, &gate, LOG_FOLDER, "d0000");
+    let writer = e.clone();
+    let wrote = spawn_named("free-writer", move || {
+        put(&writer, b"t", &tagged("fresh", "two", 2.0))
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        wrote.try_recv().is_err(),
+        "an uncontended delete read its old value outside the entity lock"
+    );
+
+    holder.release();
+    wrote
+        .recv_timeout(GUARD)
+        .unwrap_or_else(|_| panic!("the writer never finished"));
+    assert!(e.snapshot(b"t").get(b"d0000").is_none(), "d0000 is deleted");
+    assert_indexes_exact(&e, b"t", &specs(), "free lock");
+    let _ = e.close();
 }
 
 fn cache_counts(e: &Engine) -> (i64, i64) {
@@ -577,8 +646,27 @@ fn warming_leaves_the_value_cache_counters_as_before() {
             LOG_FOLDER,
             tagged("x", "two", 2.0)
         )),
+        (0, 3),
+        "the lock holder, a rewrite and a delete that falls back each miss once"
+    );
+
+    let held = e.clone();
+    assert_eq!(
+        counted(&e, || {
+            let holder = hold_entity(&e, &gate, LOG_FOLDER, "d0002");
+            let g = gate.arm(HELD, LOG_FOLDER);
+            let deleted = spawn_named(HELD, move || delete(&held, b"t", "d0003"));
+            g.reached
+                .recv_timeout(GUARD)
+                .unwrap_or_else(|_| panic!("the delete never warmed"));
+            let _ = g.release.send(());
+            holder.release();
+            deleted
+                .recv_timeout(GUARD)
+                .unwrap_or_else(|_| panic!("the warmed delete never finished"));
+        }),
         (0, 2),
-        "a rewrite and a delete that falls back each miss once"
+        "the lock holder and a warmed delete each miss once"
     );
     let _ = e.close();
 }

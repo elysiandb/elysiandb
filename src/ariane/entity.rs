@@ -193,6 +193,14 @@ impl Entity {
         self.apply.lock()
     }
 
+    pub(crate) fn try_lock_for_commit(&self) -> Option<MutexGuard<'_, EntityState>> {
+        if self.priority.load(Ordering::Acquire) > 0 {
+            return None;
+        }
+
+        self.apply.try_lock()
+    }
+
     pub(crate) fn lock_first(&self) -> MutexGuard<'_, EntityState> {
         let gate = self.gate.lock();
         self.priority.fetch_add(1, Ordering::AcqRel);

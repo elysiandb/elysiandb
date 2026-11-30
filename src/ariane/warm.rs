@@ -122,7 +122,10 @@ impl Engine {
 
     pub(crate) fn warm_backlog(&self, ent: &Entity) {
         let b = &ent.backlog;
-        if !b.lagging.load(Ordering::SeqCst) || b.warming.swap(true, Ordering::AcqRel) {
+        if !b.lagging.load(Ordering::SeqCst) || ent.apply.try_lock().is_some() {
+            return;
+        }
+        if b.warming.swap(true, Ordering::AcqRel) {
             return;
         }
         let _clear = Clear(&b.warming);

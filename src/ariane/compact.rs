@@ -311,9 +311,13 @@ impl Engine {
         while start < recs.len() {
             let end = (start + COMPACTION_BATCH).min(recs.len());
 
-            self.warm_slots(&ent, recs[start..end].iter().map(|rec| rec.key.as_slice()));
-
-            let mut guard = ent.apply.lock();
+            let mut guard = match ent.apply.try_lock() {
+                Some(g) => g,
+                None => {
+                    self.warm_slots(&ent, recs[start..end].iter().map(|rec| rec.key.as_slice()));
+                    ent.apply.lock()
+                }
+            };
             let r = ent.root.load_full();
             let mut batch: Vec<Record> = Vec::new();
             for rec in &recs[start..end] {

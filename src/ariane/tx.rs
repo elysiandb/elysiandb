@@ -59,6 +59,15 @@ fn doc_key(entity: &[u8], id: &[u8]) -> Vec<u8> {
     k
 }
 
+fn try_lock_all(ents: &[Arc<Entity>]) -> Option<Vec<MutexGuard<'_, EntityState>>> {
+    let mut guards = Vec::with_capacity(ents.len());
+    for ent in ents {
+        guards.push(ent.try_lock_for_commit()?);
+    }
+
+    Some(guards)
+}
+
 fn split_doc_key(key: &[u8]) -> (&[u8], &[u8]) {
     match key.iter().position(|&c| c == 0) {
         Some(i) => (&key[..i], &key[i + 1..]),
@@ -302,13 +311,18 @@ impl Engine {
 
         let sorted: Vec<Vec<u8>> = self.written_entities(tx).into_iter().collect();
 
-        let warmed = self.warm_tx(tx);
-
         let ents: Vec<Arc<Entity>> = sorted.iter().map(|n| self.entity_or_create(n)).collect();
-        let mut guards: Vec<MutexGuard<'_, EntityState>> = Vec::with_capacity(ents.len());
-        for ent in &ents {
-            guards.push(ent.lock_for_commit());
-        }
+        let ahead = self.opts.background && tx.ops.len() >= super::backlog::BULK_BATCH_RECORDS;
+        let free = if ahead { None } else { try_lock_all(&ents) };
+        let (guards, warmed) = match free {
+            Some(guards) => (guards, Vec::new()),
+            None => {
+                let warmed = self.warm_tx(tx);
+                let guards: Vec<MutexGuard<'_, EntityState>> =
+                    ents.iter().map(|ent| ent.lock_for_commit()).collect();
+                (guards, warmed)
+            }
+        };
 
         self.commit_held(tx, &sorted, &ents, guards, warmed)
     }

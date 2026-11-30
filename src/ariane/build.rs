@@ -375,9 +375,13 @@ impl Engine {
         jobs: &[Claimed],
         trees: Vec<Tree>,
     ) -> bool {
-        let warmed = self.warm_pass(ent, pass);
-
-        let mut guard = ent.apply.lock();
+        let (mut guard, warmed) = match ent.apply.try_lock() {
+            Some(g) => (g, BTreeMap::new()),
+            None => {
+                let warmed = self.warm_pass(ent, pass);
+                (ent.apply.lock(), warmed)
+            }
+        };
         let st: &mut EntityState = &mut guard;
 
         let before = st.passes.remove(&pass).unwrap_or_default().before;
