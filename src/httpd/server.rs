@@ -151,19 +151,19 @@ pub struct PathView {
     pub poller_thread: Option<u64>,
 }
 
-#[repr(align(64))]
+#[repr(align(128))]
 #[derive(Default)]
 struct PollerCounts {
     dispatched: AtomicU64,
 }
 
-#[repr(align(64))]
+#[repr(align(128))]
 #[derive(Default)]
 struct AcceptCounts {
     accepted: AtomicU64,
 }
 
-#[repr(align(64))]
+#[repr(align(128))]
 #[derive(Default)]
 struct WorkerCounts {
     picked: AtomicU64,
@@ -171,7 +171,7 @@ struct WorkerCounts {
     requeued: AtomicU64,
 }
 
-#[repr(align(64))]
+#[repr(align(128))]
 #[derive(Default)]
 struct ColdCounts {
     handed: AtomicU64,
@@ -290,9 +290,13 @@ struct Pending {
     sent: usize,
     close_after: bool,
     timeout: Duration,
+    timing: Box<PendingTiming>,
+    _hold: PendingHold,
+}
+
+struct PendingTiming {
     times: PathTimes,
     write_from: Instant,
-    _hold: PendingHold,
 }
 
 struct PendingHold {
@@ -1063,8 +1067,8 @@ impl ServerInner {
         }
         let close_after = out.close_after;
         self.observe_path(&PathTimes {
-            write: out.write_from.elapsed(),
-            ..out.times
+            write: out.timing.write_from.elapsed(),
+            ..out.timing.times
         });
         drop(out);
         if close_after {
@@ -1293,8 +1297,10 @@ impl ServerInner {
                                 sent: 0,
                                 close_after: connection_close,
                                 timeout: write_timeout,
-                                times,
-                                write_from: handler_to,
+                                timing: Box::new(PendingTiming {
+                                    times,
+                                    write_from: handler_to,
+                                }),
                                 _hold: hold,
                             });
                             return Outcome::Writing(st);
