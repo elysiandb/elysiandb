@@ -22,6 +22,7 @@ use super::indexkey::{
 use super::trigram::{
     POSTING_CHUNK, POSTING_CHUNK_BITS, Posting, posting_add, posting_key, search_grams,
 };
+use super::warm::pick_old;
 
 pub const SMALL_ENTITY_DOCS: usize = 512;
 pub const MAX_BATCH_ENTRIES: usize = 2_000_000;
@@ -375,6 +376,8 @@ impl Engine {
         jobs: &[Claimed],
         trees: Vec<Tree>,
     ) -> bool {
+        let warmed = self.warm_pass(ent, pass);
+
         let mut guard = ent.apply.lock();
         let st: &mut EntityState = &mut guard;
 
@@ -387,7 +390,10 @@ impl Engine {
                 return d.clone();
             }
             let doc = match cur.slot_by_seq(seq) {
-                Some(s) => self.decode_slot(&s),
+                Some(s) => match pick_old(warmed.get(&seq), &s, cur.gen_) {
+                    Some(d) => d,
+                    None => self.decode_slot(&s),
+                },
                 None => None,
             };
             after.insert(seq, doc.clone());

@@ -22,6 +22,7 @@ use super::indexkey::{
 };
 use super::indexmeta::IndexMeta;
 use super::trigram::{STALE_SEARCH_SLACK, diff_grams, search_grams, update_postings};
+use super::warm::{Warm, pick_old};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Slot {
@@ -243,6 +244,7 @@ pub(crate) struct Prepared {
     pub(crate) doc: DocRef,
     pub(crate) refs: Option<Arc<[RefPath]>>,
     pub(crate) bytes: Option<Arc<[u8]>>,
+    pub(crate) old: Option<Warm>,
 }
 
 pub(crate) struct Draft<'a> {
@@ -364,7 +366,12 @@ impl<'a> Draft<'a> {
     }
 
     pub(crate) fn put(&mut self, rec: &Record, prepared: Prepared, replay: bool) {
-        let Prepared { doc, refs, bytes } = prepared;
+        let Prepared {
+            doc,
+            refs,
+            bytes,
+            old: warm,
+        } = prepared;
         if rec.r#gen != self.r.gen_ {
             return;
         }
@@ -441,7 +448,10 @@ impl<'a> Draft<'a> {
         }
 
         let old_doc = match &old {
-            Some(o) => self.e.decode_old(o),
+            Some(o) => match pick_old(warm.as_ref(), o, self.r.gen_) {
+                Some(d) => d,
+                None => self.e.decode_old(o),
+            },
             None => None,
         };
 
@@ -450,7 +460,7 @@ impl<'a> Draft<'a> {
         self.update_indexes(s.seq, old_doc, doc);
     }
 
-    pub(crate) fn del(&mut self, rec: &Record, replay: bool) {
+    pub(crate) fn del(&mut self, rec: &Record, warm: Option<Warm>, replay: bool) {
         if rec.r#gen != self.r.gen_ {
             return;
         }
@@ -463,7 +473,10 @@ impl<'a> Draft<'a> {
         }
 
         let old_doc = if self.needs_decode() {
-            self.e.decode_old(&old)
+            match pick_old(warm.as_ref(), &old, self.r.gen_) {
+                Some(d) => d,
+                None => self.e.decode_old(&old),
+            }
         } else {
             None
         };

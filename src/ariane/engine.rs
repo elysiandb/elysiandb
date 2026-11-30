@@ -992,7 +992,7 @@ impl Engine {
                         journal::KIND_DOC_PUT | journal::KIND_DOC_MOVE => {
                             d.put(rec, prepared, replay)
                         }
-                        journal::KIND_DOC_DELETE => d.del(rec, replay),
+                        journal::KIND_DOC_DELETE => d.del(rec, prepared.old, replay),
                         _ => d.reset(rec),
                     }
                 }

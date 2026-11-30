@@ -19,6 +19,7 @@ mod pointintime;
 mod release;
 mod trigram;
 mod tx;
+mod warm;
 
 pub use advisor::{
     ADVISOR_FILL_SHARE, ADVISOR_MIN_DOCS, BITMAP_MAX_DISTINCT, ORDERED_MIN_DISTINCT,
