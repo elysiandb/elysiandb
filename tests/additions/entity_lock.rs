@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -22,6 +23,7 @@ const HELD: &str = "held-writer";
 struct Armed {
     thread: String,
     folder: String,
+    fail: bool,
     reached: SyncSender<()>,
     release: Receiver<()>,
 }
@@ -63,13 +65,33 @@ impl ReadGate {
         *self.armed.lock().unwrap_or_else(|e| e.into_inner()) = Some(Armed {
             thread: thread.to_string(),
             folder: folder.to_string(),
+            fail: false,
             reached: reached_tx,
             release: release_rx,
         });
         Gate { reached, release }
     }
 
-    fn hold(&self, path: &Path) {
+    fn fail_once(&self, thread: &str, folder: &str) {
+        let (reached, _) = mpsc::sync_channel(1);
+        let (_, release) = mpsc::sync_channel(1);
+        *self.armed.lock().unwrap_or_else(|e| e.into_inner()) = Some(Armed {
+            thread: thread.to_string(),
+            folder: folder.to_string(),
+            fail: true,
+            reached,
+            release,
+        });
+    }
+
+    fn consumed(&self) -> bool {
+        self.armed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
+    }
+
+    fn hold(&self, path: &Path) -> Option<FsError> {
         let name = std::thread::current()
             .name()
             .unwrap_or_default()
@@ -89,10 +111,17 @@ impl ReadGate {
             }
         };
 
-        if let Some(a) = armed {
-            let _ = a.reached.send(());
-            let _ = a.release.recv_timeout(GUARD);
+        let a = armed?;
+        if a.fail {
+            return Some(FsError::new(
+                "read",
+                path,
+                io::Error::other("injected read failure"),
+            ));
         }
+        let _ = a.reached.send(());
+        let _ = a.release.recv_timeout(GUARD);
+        None
     }
 }
 
@@ -141,7 +170,9 @@ struct GatedFile {
 
 impl File for GatedFile {
     fn read_at(&self, buf: &mut [u8], off: u64) -> (usize, Option<FsError>) {
-        self.gate.hold(&self.path);
+        if let Some(err) = self.gate.hold(&self.path) {
+            return (0, Some(err));
+        }
         self.file.read_at(buf, off)
     }
 
@@ -441,6 +472,46 @@ fn a_cold_page_read_is_not_under_the_entity_lock() {
     assert!(e.snapshot(b"t").get(b"fresh").is_some(), "fresh is written");
     assert_indexes_exact(&e, b"t", &specs(), "cold pages");
     let _ = e.close();
+}
+
+#[test]
+fn a_failed_read_while_warming_falls_back_to_the_read_under_the_lock() {
+    for folder in [LOG_FOLDER, PAGES_FOLDER] {
+        let (_dir, gate, opts, e) = seeded(false);
+        let e = if folder == PAGES_FOLDER {
+            e.checkpoint().unwrap_or_else(|err| panic!("{err}"));
+            e.close().unwrap_or_else(|err| panic!("{err}"));
+            drop(e);
+            let e = open(&opts);
+            wait_ready(&e, b"t", &specs());
+            e
+        } else {
+            e
+        };
+        e.flush_log().unwrap_or_else(|err| panic!("{err}"));
+
+        gate.fail_once(HELD, folder);
+        let held = e.clone();
+        let deleted = spawn_named(HELD, move || {
+            held.update(|tx| {
+                tx.delete(b"t", b"x");
+                Ok(())
+            })
+            .map_err(|err| err.to_string())
+        });
+        let res = deleted
+            .recv_timeout(GUARD)
+            .unwrap_or_else(|_| panic!("the delete never finished ({folder})"));
+
+        assert!(res.is_ok(), "the delete failed ({folder}): {res:?}");
+        assert!(gate.consumed(), "the delete never read the {folder} folder");
+        assert!(
+            e.snapshot(b"t").get(b"x").is_none(),
+            "x is deleted ({folder})"
+        );
+        assert_indexes_exact(&e, b"t", &specs(), folder);
+        let _ = e.close();
+    }
 }
 
 struct Lcg(u64);
