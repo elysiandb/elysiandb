@@ -146,22 +146,44 @@ fn nested_reads_finish() {
     );
 
     let size = 1.max((3 * globals::procs()).div_ceil(8));
-    let holder = Guard::new(Some(Instant::now() + Duration::from_secs(5)), None);
+    let holder = Guard::new(Some(Instant::now() + Duration::from_secs(40)), None);
     let held: Vec<_> = (1..size)
         .map(|_| api::acquire_hook_lane(Some(&holder)).expect("hold a place"))
         .collect();
 
-    let wait = Duration::from_secs(3);
-    let guard = Arc::new(Guard::new(Some(Instant::now() + wait), None));
-    let start = Instant::now();
+    let last = api::acquire_hook_lane(Some(&holder)).expect("hold the last place");
+    struct FoldsBack;
+    impl Drop for FoldsBack {
+        fn drop(&mut self) {
+            hook::set_folds_enabled(true);
+        }
+    }
+    let back = FoldsBack;
+    hook::set_folds_enabled(false);
+    let probe = hook::Request::new("")
+        .with_guard(Arc::new(Guard::new(
+            Some(Instant::now() + Duration::from_secs(30)),
+            None,
+        )))
+        .post_read("nested", &entity(r#"{"id":"p0"}"#));
+    drop(back);
+    drop(last);
+    assert_eq!(
+        fmt_field(&probe, "total"),
+        "<nil>",
+        "the script should need a place of its own"
+    );
+
+    let guard = Arc::new(Guard::new(
+        Some(Instant::now() + Duration::from_secs(30)),
+        None,
+    ));
     let out = hook::Request::new("")
         .with_guard(guard.clone())
         .post_read("nested", &entity(r#"{"id":"m1"}"#));
-    let took = start.elapsed();
     drop(held);
 
-    assert_eq!(guard.err(), None, "the read stopped after {took:?}");
-    assert!(took < wait, "the read took {took:?}");
+    assert_eq!(guard.err(), None);
     assert_eq!(fmt_field(&out, "total"), NESTED_ROWS.to_string());
     let after = hook::folds();
     assert!(

@@ -1763,6 +1763,7 @@ impl Request {
         Ok((st, cold))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn fold(
         &self,
         rt: &mut Runtime,
@@ -1781,6 +1782,7 @@ impl Request {
         Ok(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fold_on_view(
         &self,
         rt: &mut Runtime,
