@@ -316,7 +316,6 @@ struct GateState {
     queue: VecDeque<Deferred>,
     bytes: usize,
     started: bool,
-    stopping: bool,
     closed: bool,
 }
 
@@ -332,10 +331,10 @@ impl GateState {
         Some(d)
     }
 
-    fn take_expired(&mut self, now: Instant, all: bool, out: &mut Vec<Deferred>) {
+    fn take_expired(&mut self, now: Instant, out: &mut Vec<Deferred>) {
         let mut kept = VecDeque::with_capacity(self.queue.len());
         while let Some(d) = self.pop_front() {
-            if all || d.expires.is_some_and(|at| at <= now) {
+            if d.expires.is_some_and(|at| at <= now) {
                 out.push(d);
             } else {
                 self.bytes = self.bytes.saturating_add(d.size);
@@ -365,11 +364,6 @@ struct Gate {
 impl Gate {
     fn close(&self) {
         self.state.lock().closed = true;
-        self.tick.notify_all();
-    }
-
-    fn stop(&self) {
-        self.state.lock().stopping = true;
         self.tick.notify_all();
     }
 }
@@ -1078,8 +1072,7 @@ impl ServerInner {
                     server: self.clone(),
                 }),
             ))
-        } else if gate.stopping
-            || gate.queue.len() >= permits.saturating_mul(ADMISSION_QUEUE_PER_PERMIT)
+        } else if gate.queue.len() >= permits.saturating_mul(ADMISSION_QUEUE_PER_PERMIT)
             || gate.bytes.saturating_add(size) > ADMISSION_QUEUE_BYTES
         {
             st.refused = true;
@@ -1663,7 +1656,6 @@ impl ServerInner {
 
     fn shutdown(self: &Arc<Self>, timeout: Option<Duration>) -> Result<(), ShutdownError> {
         self.stopping.store(true, Ordering::SeqCst);
-        self.gate.stop();
         if let Some(w) = self.wake.lock().clone() {
             w.wake();
         }
@@ -1715,9 +1707,8 @@ fn watch_admissions(gate: &Gate, server: &Weak<ServerInner>) {
         }
         let now = Instant::now();
         let mut released = Released::default();
-        let stopping = state.stopping;
-        if stopping || state.next_due().is_some_and(|at| at <= now) {
-            state.take_expired(now, stopping, &mut released.expired);
+        if state.next_due().is_some_and(|at| at <= now) {
+            state.take_expired(now, &mut released.expired);
         }
         if !released.expired.is_empty() {
             drop(state);

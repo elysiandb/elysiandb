@@ -425,7 +425,7 @@ fn test_the_path_decomposition_of_a_deferred_request_adds_up() {
 }
 
 #[test]
-fn test_shutdown_refuses_waiting_requests_and_ends_once_admitted_ones_finish() {
+fn test_shutdown_serves_waiting_requests_like_queued_ones() {
     let _serial = crate::serial();
     let heavy = Heavy::new();
     let _released = Released(heavy.clone());
@@ -442,13 +442,19 @@ fn test_shutdown_refuses_waiting_requests_and_ends_once_admitted_ones_finish() {
 
     let server = s.server.clone();
     let stop = std::thread::spawn(move || server.shutdown_with_timeout(Duration::from_secs(30)));
-    let reply = read_reply(&mut second);
-    assert_eq!(reply.status, "HTTP/1.1 503 Service Unavailable");
-    assert_eq!(reply.body(), "refused");
+    let addr = s.addr;
+    wait_for("the shutdown closes the listener", || {
+        TcpStream::connect(addr).is_err()
+    });
+    assert_eq!(s.queued(), 1);
     assert_eq!(heavy.entered(), 1);
 
     heavy.release_all();
     assert_eq!(read_reply(&mut first).status, "HTTP/1.1 200 OK");
+    let reply = read_reply(&mut second);
+    assert_eq!(reply.status, "HTTP/1.1 200 OK");
+    assert_eq!(reply.body(), "/slow?n=deferred");
+    assert_eq!(heavy.refused(), 0);
     assert!(stop.join().expect("shutdown thread").is_ok());
 }
 
@@ -698,4 +704,77 @@ fn test_a_refused_admission_still_requires_authentication() {
 
     let ctx = refused(&h, "GET", "/api/books", "");
     assert_eq!(ctx.response.status_code(), 401);
+}
+
+#[test]
+fn test_every_request_that_reaches_a_heavy_controller_is_classified() {
+    let _setup = crate::hook::setup_with(|cfg| {
+        cfg.api.hooks.enabled = true;
+        cfg.security.authentication.enabled = false;
+    });
+    hook::init_hooks();
+    let mut post_read = Hook {
+        name: "shape".to_string(),
+        entity: "hooked".to_string(),
+        event: "post_read".to_string(),
+        language: "javascript".to_string(),
+        script: hook::get_default_hook_script_js_for_post_read(),
+        enabled: true,
+        ..Hook::default()
+    };
+    hook::create_hook(&mut post_read).expect("create the hook");
+    let mut doc = Map::from([("id".to_string(), Value::String("h1".to_string()))]);
+    api::write_entity(b"hooked", &mut doc);
+    let h = boot::new_http_handler(boot::new_router());
+
+    let paths = [
+        "/api/books",
+        "/api//books",
+        "/api/./books",
+        "/api/x/../books",
+        "/api/books/",
+        "/api/books//",
+        "//api/books",
+        "/api/books/.",
+        "/api/books/..",
+        "/./api/books",
+        "/api/books?x=/../y",
+        "/API/books",
+        "/api/%62ooks",
+        "/api/hooked/h1",
+        "/api//hooked/h1",
+        "/api/hooked//h1",
+        "/api/./hooked/h1",
+        "/api/hooked/./h1",
+        "/api/x/../hooked/h1",
+        "/api/hooked/h1/",
+        "/api/hooked/h1/.",
+        "/api/hooked/x/../h1",
+        "/api/hook%65d/h1",
+        "/api/query",
+        "/api//query",
+        "/api/./query",
+    ];
+    let mut reached = 0;
+    for path in paths {
+        for method in ["GET", "POST", "HEAD"] {
+            let body = if method == "POST" {
+                r#"{"entity":"books"}"#
+            } else {
+                ""
+            };
+            let ctx = refused(&h, method, path, body);
+            let heavy = ctx.response.status_code() == 503;
+            let classified = route(&format!("{method} {path} HTTP/1.1"));
+            assert!(
+                !heavy || classified,
+                "{method} {path} reached a heavy controller without being classified"
+            );
+            reached += usize::from(heavy);
+        }
+    }
+    assert!(
+        reached >= 5,
+        "only {reached} requests reached a heavy controller"
+    );
 }
