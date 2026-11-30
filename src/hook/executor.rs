@@ -816,7 +816,7 @@ fn helper_fold(c: &RunCtx, rt: &mut Runtime, call: FunctionCall<'_>) -> JsResult
     let free = &call.arguments[2 + def.regs.len()..];
 
     let paused = c.pause();
-    let out = c.req.fold(rt, &c.hook, &def, tok, regs, free);
+    let out = c.req.fold(rt, &c.hook, &c.run, &def, tok, regs, free);
     c.resume(paused);
     let out = match out? {
         Ok(o) => o,

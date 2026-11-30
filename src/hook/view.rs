@@ -1767,12 +1767,13 @@ impl Request {
         &self,
         rt: &mut Runtime,
         h: &Hook,
+        run: &Guard,
         def: &FoldDef,
         tok: &ViewToken,
         regs: &[Value],
         free: &[Value],
     ) -> JsResult<Result<FoldOut, GuardError>> {
-        let out = self.fold_on_view(rt, h, def, tok, regs, free)?;
+        let out = self.fold_on_view(rt, h, run, def, tok, regs, free)?;
         if matches!(out, Ok(None)) {
             FOLD_COUNTERS.fallbacks.fetch_add(1, Ordering::SeqCst);
         }
@@ -1784,6 +1785,7 @@ impl Request {
         &self,
         rt: &mut Runtime,
         h: &Hook,
+        run: &Guard,
         def: &FoldDef,
         tok: &ViewToken,
         regs: &[Value],
@@ -1850,7 +1852,12 @@ impl Request {
         }
 
         let patient: Option<Guard> = self.inner_guard().map(|g| Guard::until(Some(g), None));
-        let lane = || api::acquire_hook_lane(patient.as_ref());
+        let held = if run.laned {
+            Some(run)
+        } else {
+            patient.as_ref()
+        };
+        let lane = || api::acquire_hook_lane(held);
         let guard = self.guard();
         let check = || api::guard::check(guard);
 
