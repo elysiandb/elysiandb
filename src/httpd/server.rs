@@ -195,13 +195,6 @@ fn poller_now() -> Instant {
     WOKE_AT.with(Cell::get).unwrap_or_else(Instant::now)
 }
 
-fn bump_owned(counter: &AtomicU64) {
-    counter.store(
-        counter.load(Ordering::Relaxed).wrapping_add(1),
-        Ordering::Relaxed,
-    );
-}
-
 fn mark_thread(slot: &AtomicU64) -> u64 {
     let tid = metrics::current_thread_id().unwrap_or(0);
     slot.store(tid, Ordering::Relaxed);
@@ -794,7 +787,7 @@ impl ServerInner {
                 match listener.accept() {
                     Ok((stream, remote)) => {
                         delay = Duration::ZERO;
-                        bump_owned(&self.phases.accept.accepted);
+                        self.phases.accept.accepted.fetch_add(1, Ordering::Relaxed);
                         self.accepted(stream, remote);
                     }
                     Err(e) => match e.kind() {
@@ -912,7 +905,10 @@ impl ServerInner {
     }
 
     pub(crate) fn dispatch(self: &Arc<Self>, st: ConnState, now: Instant) {
-        bump_owned(&self.phases.poller.dispatched);
+        self.phases
+            .poller
+            .dispatched
+            .fetch_add(1, Ordering::Relaxed);
         self.submit_conn(st, now);
     }
 
