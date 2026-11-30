@@ -9,6 +9,7 @@ use super::counters::{
     C_REQUESTS_ABANDONED, C_SLOW, C_TCP, C_TCP_DEL, C_TCP_GET, C_TCP_MGET, C_TCP_OTHER, C_TCP_SET,
     C_UNAUTHORIZED,
 };
+use super::path::PATH_STAGES;
 use super::sampler::Snapshot;
 
 #[repr(usize)]
@@ -113,11 +114,33 @@ pub enum Series {
     BackupBytes,
     BackupAgeSeconds,
     StartupMs,
+    HttpReadMs,
+    HttpReadP95,
+    HttpWorkerWaitMs,
+    HttpWorkerWaitP95,
+    HttpSlotWaitMs,
+    HttpSlotWaitP95,
+    HttpHandlerMs,
+    HttpHandlerP95,
+    HttpWriteMs,
+    HttpWriteP95,
+    HttpConnsWaiting,
+    HttpConnsQueued,
+    HttpConnsServing,
+    HttpConnsWriting,
+    HttpAcceptedRps,
+    WorkerQueued,
+    WorkerReservedQueued,
+    WorkerBusy,
+    SchedDelayP95,
+    SchedDelayMax,
+    HttpAcceptCpuCores,
+    HttpPollerCpuCores,
 }
 
-pub const NUM_SERIES: usize = 99;
+pub const NUM_SERIES: usize = 121;
 
-const _: () = assert!(Series::StartupMs as usize + 1 == NUM_SERIES);
+const _: () = assert!(Series::HttpPollerCpuCores as usize + 1 == NUM_SERIES);
 
 impl Series {
     pub const fn index(self) -> usize {
@@ -229,6 +252,28 @@ pub static SERIES_NAMES: [&str; NUM_SERIES] = [
     "backup_bytes",
     "backup_age_seconds",
     "startup_ms",
+    "http_read_ms",
+    "http_read_p95_ms",
+    "http_worker_wait_ms",
+    "http_worker_wait_p95_ms",
+    "http_slot_wait_ms",
+    "http_slot_wait_p95_ms",
+    "http_handler_ms",
+    "http_handler_p95_ms",
+    "http_write_ms",
+    "http_write_p95_ms",
+    "http_conns_waiting",
+    "http_conns_queued",
+    "http_conns_serving",
+    "http_conns_writing",
+    "http_accepted_rps",
+    "worker_queued",
+    "worker_reserved_queued",
+    "worker_busy",
+    "sched_delay_p95_ms",
+    "sched_delay_max_ms",
+    "http_accept_cpu_cores",
+    "http_poller_cpu_cores",
 ];
 
 pub fn series_names() -> &'static [&'static str] {
@@ -259,6 +304,14 @@ impl Default for Point {
         Point::empty()
     }
 }
+
+const PATH_SERIES: [(Series, Series); PATH_STAGES] = [
+    (Series::HttpReadMs, Series::HttpReadP95),
+    (Series::HttpWorkerWaitMs, Series::HttpWorkerWaitP95),
+    (Series::HttpSlotWaitMs, Series::HttpSlotWaitP95),
+    (Series::HttpHandlerMs, Series::HttpHandlerP95),
+    (Series::HttpWriteMs, Series::HttpWriteP95),
+];
 
 const RATE_SERIES: [(Series, usize); 29] = [
     (Series::HttpRps, C_HTTP),
@@ -335,6 +388,24 @@ pub(super) fn derive(prev: &Snapshot, cur: &Snapshot) -> Point {
     p.v[Series::HookP95.index()] = (cur.hook - prev.hook).quantile(0.95);
     p.v[Series::TcpAuthP95.index()] = (cur.auth - prev.auth).quantile(0.95);
     p.v[Series::HeavyWaitP95.index()] = (cur.wait - prev.wait).quantile(0.95);
+
+    for (i, (mean, p95)) in PATH_SERIES.iter().enumerate() {
+        p.v[mean.index()] = cur.path[i].mean_ms(&prev.path[i]);
+        p.v[p95.index()] = cur.path[i].p95_ms(&prev.path[i]);
+    }
+    p.v[Series::SchedDelayP95.index()] = cur.sched.p95_ms(&prev.sched);
+
+    if let (Some(c), Some(b)) = (&cur.http_path, &prev.http_path) {
+        p.v[Series::HttpAcceptedRps.index()] = if c.accepted < b.accepted {
+            0.0
+        } else {
+            (c.accepted - b.accepted) as f64 / elapsed
+        };
+    }
+    p.v[Series::HttpAcceptCpuCores.index()] =
+        thread_cores(cur.accept_cpu, prev.accept_cpu, elapsed);
+    p.v[Series::HttpPollerCpuCores.index()] =
+        thread_cores(cur.poller_cpu, prev.poller_cpu, elapsed);
 
     let (hits, misses) = (delta(C_KV_HITS), delta(C_KV_MISSES));
     if hits + misses > 0.0 {
@@ -413,6 +484,17 @@ pub(super) fn derive(prev: &Snapshot, cur: &Snapshot) -> Point {
     }
 
     p
+}
+
+fn thread_cores(cur: Option<(u64, f64)>, prev: Option<(u64, f64)>, elapsed: f64) -> f64 {
+    match (cur, prev) {
+        (Some((tid, now)), Some((was_tid, was)))
+            if tid == was_tid && now.is_finite() && was.is_finite() && now >= was =>
+        {
+            (now - was) / elapsed
+        }
+        _ => f64::NAN,
+    }
 }
 
 fn ratio(cur: [i64; 2], prev: [i64; 2]) -> f64 {

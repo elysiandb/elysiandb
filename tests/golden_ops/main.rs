@@ -14,6 +14,7 @@ mod logs;
 mod metrics;
 mod pty;
 mod remote_client;
+mod request_path;
 mod tar_archives;
 mod tcp;
 mod tcp_listener;

@@ -89,6 +89,10 @@ const D17_RENAMES: [(&str, &str); 5] = [
 
 const D17_REMOVED: [&str; 2] = ["gc_pause_p99_ms", "gc_cycles_rps"];
 
+const HOST_DEPENDENT: [&str; 2] = ["http_accept_cpu_cores", "http_poller_cpu_cores"];
+
+const HOST_MASK: &str = "<host>";
+
 const D17_PPROF: &str = ",\"Pprof\":{\"Enabled\":false}";
 
 const DECIDED_STATUS: [(&str, &str, &str); 1] = [(
@@ -320,6 +324,40 @@ fn with_d17_names(golden: &[u8]) -> Vec<u8> {
     out
 }
 
+fn mask_host_keys(v: &Value) -> Value {
+    match v {
+        Value::Object(m) => {
+            let mut out = Map::new();
+            for (k, x) in m {
+                let masked = if HOST_DEPENDENT.contains(&k.as_str()) {
+                    Value::Array(vec![Value::String(HOST_MASK.to_string())])
+                } else {
+                    mask_host_keys(x)
+                };
+                out.insert(k.clone(), masked);
+            }
+            Value::Object(out)
+        }
+        Value::Array(a) => Value::Array(a.iter().map(mask_host_keys).collect()),
+        other => other.clone(),
+    }
+}
+
+fn with_host_mask(response: &[u8]) -> Vec<u8> {
+    let Some(end) = response.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return response.to_vec();
+    };
+    let Ok(value) = json::unmarshal_value(&response[end + 4..]) else {
+        return response.to_vec();
+    };
+    let Ok(masked) = json::marshal(&mask_host_keys(&value)) else {
+        return response.to_vec();
+    };
+    let mut out = response[..end + 4].to_vec();
+    out.extend_from_slice(&masked);
+    out
+}
+
 fn compare(case: &Case, norm: &mut Normalizer, raw: &[u8], closed: bool, logs: &str) {
     let mut want = common::read_golden(&format!("http/{}/{}.resp", case.scenario, case.id));
     if case.compare == "json-shape" {
@@ -337,7 +375,11 @@ fn compare(case: &Case, norm: &mut Normalizer, raw: &[u8], closed: bool, logs: &
                 .into_bytes();
         }
     }
-    let got = norm.normalize(raw, case.head, &case.compare);
+    let mut got = norm.normalize(raw, case.head, &case.compare);
+    if case.compare == "json-shape" {
+        want = with_host_mask(&want);
+        got = with_host_mask(&got);
+    }
     assert_eq!(
         String::from_utf8_lossy(&got),
         String::from_utf8_lossy(&want),

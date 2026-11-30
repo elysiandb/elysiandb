@@ -662,8 +662,8 @@
     },
     {
       "path": "basic/066-monitoring-series.resp",
-      "size": 4502,
-      "sha256": "ea5980068a8b990df45f9b7439c1afc616bd0d52893696ab5aac1ce850a968be"
+      "size": 5454,
+      "sha256": "115b3f1f8a991e3c1ba47839fd005b492b68727a2b3e7e24fedd40d5fe750ece"
     },
     {
       "path": "basic/067-monitoring-details.req",
@@ -1562,8 +1562,8 @@
     },
     {
       "path": "off/062-monitoring-series.resp",
-      "size": 4502,
-      "sha256": "ea5980068a8b990df45f9b7439c1afc616bd0d52893696ab5aac1ce850a968be"
+      "size": 5454,
+      "sha256": "115b3f1f8a991e3c1ba47839fd005b492b68727a2b3e7e24fedd40d5fe750ece"
     },
     {
       "path": "off/063-monitoring-details.req",

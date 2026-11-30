@@ -1320,7 +1320,9 @@ impl Lane {
         let mut tick = start + HEAVY_LANE_POLL_INTERVAL;
         loop {
             if slots.take_until(tick) {
-                metrics::heavy_query(start.elapsed());
+                let waited = start.elapsed();
+                metrics::heavy_query(waited);
+                metrics::slot_wait_add(waited);
                 return Ok(LaneSlot(Some(slots)));
             }
 
@@ -1330,12 +1332,16 @@ impl Lane {
             }
 
             if let Err(err) = guard::check(guard) {
-                metrics::heavy_query(start.elapsed());
+                let waited = start.elapsed();
+                metrics::heavy_query(waited);
+                metrics::slot_wait_add(waited);
                 return Err(err);
             }
 
-            if timeout.0 >= 0 && start.elapsed() >= StdDuration::from_nanos(timeout.0 as u64) {
+            let waited = start.elapsed();
+            if timeout.0 >= 0 && waited >= StdDuration::from_nanos(timeout.0 as u64) {
                 metrics::heavy_rejected();
+                metrics::slot_wait_add(waited);
                 return Err(guard::reject(guard));
             }
         }

@@ -17,7 +17,7 @@ use crate::storage;
 use crate::transaction;
 
 use super::init::{BOOT_LOG, config, listener};
-use super::server::http_connections;
+use super::server::{http_connections, http_path};
 
 fn count(n: usize) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
@@ -39,6 +39,7 @@ pub fn monitoring_sources() -> Sources {
             (count(open), oldest)
         })),
         http_connections: Some(Arc::new(http_connections)),
+        http_path: Some(Arc::new(http_path)),
         cache_entries: Some(Arc::new(|| {
             cache::cache_store().map_or(0, |store| count(store.entries()))
         })),

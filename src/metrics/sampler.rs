@@ -24,6 +24,9 @@ use super::counters::{
 };
 use super::histogram::{Hist, nanos};
 use super::overview::IndexState;
+use super::path::{
+    HTTP_PATH, PATH_STAGES, Probe, SCHED_DELAY, Timed, take_sched_max_ms, thread_cpu_seconds,
+};
 use super::series::{NUM_SERIES, Point, SERIES_NAMES, Series, derive, round};
 use super::status;
 
@@ -108,6 +111,21 @@ pub struct Sources {
     pub indexes: Source<Vec<IndexState>>,
     pub disk: Source<DiskSample>,
     pub backup: Source<BackupSample>,
+    pub http_path: Source<HttpPathSample>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HttpPathSample {
+    pub conns_waiting: i64,
+    pub conns_queued: i64,
+    pub conns_serving: i64,
+    pub conns_writing: i64,
+    pub accepted: u64,
+    pub worker_queued: i64,
+    pub worker_reserved_queued: i64,
+    pub worker_busy: i64,
+    pub accept_thread: Option<u64>,
+    pub poller_thread: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -164,6 +182,7 @@ struct Resolution {
     next: usize,
     size: usize,
     prev: Option<Arc<Snapshot>>,
+    sched_max: f64,
 }
 
 impl Resolution {
@@ -175,6 +194,7 @@ impl Resolution {
             next: 0,
             size: 0,
             prev: None,
+            sched_max: f64::NAN,
         }
     }
 
@@ -219,6 +239,12 @@ pub(super) struct Snapshot {
     pub(super) hook_fold: [i64; 2],
     pub(super) disk: DiskSample,
     pub(super) backup: BackupSample,
+    pub(super) path: [Timed; PATH_STAGES],
+    pub(super) sched: Timed,
+    pub(super) sched_max: f64,
+    pub(super) http_path: Option<HttpPathSample>,
+    pub(super) accept_cpu: Option<(u64, f64)>,
+    pub(super) poller_cpu: Option<(u64, f64)>,
 }
 
 impl Snapshot {
@@ -290,6 +316,7 @@ static STATE: LazyLock<RwLock<Sampler>> = LazyLock::new(|| RwLock::new(Sampler::
 struct Runner {
     stop: Arc<Stop>,
     handle: JoinHandle<()>,
+    probe: Probe,
 }
 
 static RUNNER: Mutex<Option<Runner>> = Mutex::new(None);
@@ -315,7 +342,13 @@ pub fn start() {
         }
     });
 
-    *runner = Some(Runner { stop, handle });
+    let probe = Probe::start();
+
+    *runner = Some(Runner {
+        stop,
+        handle,
+        probe,
+    });
 }
 
 pub fn stop() {
@@ -325,6 +358,7 @@ pub fn stop() {
 
     runner.stop.stop();
     let _ = runner.handle.join();
+    runner.probe.stop();
 }
 
 pub fn reset() {
@@ -351,12 +385,22 @@ pub fn tick(now: Moment) {
         for r in &mut s.resolutions {
             let Some(prev) = r.prev.clone() else {
                 r.prev = Some(cur.clone());
+                r.sched_max = f64::NAN;
                 continue;
             };
 
+            r.sched_max = r.sched_max.max(cur.sched_max);
+
             if now.sub(&prev.at) >= r.step - Duration(r.step.0 / 10) {
-                r.push(derive(&prev, &cur));
+                let mut p = derive(&prev, &cur);
+                p.v[Series::SchedDelayMax.index()] = r.sched_max;
+                let p95 = &mut p.v[Series::SchedDelayP95.index()];
+                if r.sched_max.is_finite() && *p95 > r.sched_max {
+                    *p95 = r.sched_max;
+                }
+                r.push(p);
                 r.prev = Some(cur.clone());
+                r.sched_max = f64::NAN;
             }
         }
 
@@ -435,6 +479,12 @@ fn take_snapshot(now: &Moment, src: &Sources, slow: &SlowValues) -> Snapshot {
         hook_fold: [0; 2],
         disk: DiskSample::default(),
         backup: BackupSample::default(),
+        path: std::array::from_fn(|i| Timed::of(&HTTP_PATH[i])),
+        sched: Timed::of(&SCHED_DELAY),
+        sched_max: take_sched_max_ms(),
+        http_path: None,
+        accept_cpu: None,
+        poller_cpu: None,
     };
 
     for (i, c) in COUNTERS.iter().enumerate() {
@@ -526,6 +576,23 @@ fn take_snapshot(now: &Moment, src: &Sources, slow: &SlowValues) -> Snapshot {
             s.set(Series::BackupBytes, s.backup.bytes as f64);
             s.set(Series::BackupAgeSeconds, now.sub(&last_at).seconds());
         }
+    }
+
+    if let Some(f) = &src.http_path {
+        let h = f();
+        s.set(Series::HttpConnsWaiting, h.conns_waiting as f64);
+        s.set(Series::HttpConnsQueued, h.conns_queued as f64);
+        s.set(Series::HttpConnsServing, h.conns_serving as f64);
+        s.set(Series::HttpConnsWriting, h.conns_writing as f64);
+        s.set(Series::WorkerQueued, h.worker_queued as f64);
+        s.set(
+            Series::WorkerReservedQueued,
+            h.worker_reserved_queued as f64,
+        );
+        s.set(Series::WorkerBusy, h.worker_busy as f64);
+        s.accept_cpu = h.accept_thread.map(|t| (t, thread_cpu_seconds(t)));
+        s.poller_cpu = h.poller_thread.map(|t| (t, thread_cpu_seconds(t)));
+        s.http_path = Some(h);
     }
 
     let took = counters::startup();
