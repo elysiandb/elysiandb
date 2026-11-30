@@ -825,3 +825,37 @@ fn test_every_request_that_reaches_a_heavy_controller_is_classified() {
         "only {reached} requests reached a heavy controller"
     );
 }
+
+#[test]
+fn test_classification_leaves_the_hook_registry_unchanged() {
+    let _setup = crate::hook::setup_with(|cfg| {
+        cfg.api.hooks.enabled = true;
+        cfg.security.authentication.enabled = false;
+    });
+    hook::init_hooks();
+    let mut post_read = Hook {
+        name: "shape".to_string(),
+        entity: "hooked".to_string(),
+        event: "post_read".to_string(),
+        language: "javascript".to_string(),
+        script: hook::get_default_hook_script_js_for_post_read(),
+        enabled: true,
+        ..Hook::default()
+    };
+    hook::create_hook(&mut post_read).expect("create the hook");
+    assert!(route("GET /api/hooked/1 HTTP/1.1"));
+    assert!(hook::entity_has_post_read_hooks("hooked"));
+
+    let before = hook::registered_entities();
+    for i in 0..500 {
+        for line in [
+            format!("GET /api/books{i}/1 HTTP/1.1"),
+            format!("GET /api/u.{i}-x_y/{i} HTTP/1.1"),
+            format!("GET /api/{}/1 HTTP/1.1", "e".repeat(i % 50 + 1)),
+        ] {
+            assert!(!route(&line), "{line:?}");
+        }
+    }
+    assert!(route("GET /api/hooked/1 HTTP/1.1"));
+    assert_eq!(hook::registered_entities(), before);
+}

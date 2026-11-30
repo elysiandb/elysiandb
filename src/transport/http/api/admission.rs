@@ -1,6 +1,7 @@
 use crate::api;
+use crate::hook;
 
-use super::list::{entity_has_post_read_hooks, hooks_enabled};
+use super::list::hooks_enabled;
 
 const API_PREFIX: &[u8] = b"/api/";
 const QUERY_PATH: &[u8] = b"/api/query";
@@ -35,7 +36,9 @@ fn may_take_a_slot(rest: &[u8]) -> bool {
         return true;
     }
 
-    hooks_enabled() && (entity.contains(&b'%') || entity_has_post_read_hooks(entity))
+    hooks_enabled()
+        && (entity.contains(&b'%')
+            || std::str::from_utf8(entity).is_ok_and(hook::declares_post_read_hooks))
 }
 
 fn request_line(raw: &[u8]) -> Option<(&[u8], &[u8])> {
