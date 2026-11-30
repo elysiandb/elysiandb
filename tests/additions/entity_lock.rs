@@ -352,25 +352,46 @@ fn spawn_named<T: Send + 'static>(
     rx
 }
 
+fn seed(e: &Engine) {
+    for i in 0..400 {
+        put(
+            e,
+            b"t",
+            &tagged(&format!("d{i:04}"), &format!("v{}", i % 7), i as f64),
+        );
+    }
+    put(e, b"t", &tagged("x", "one", 1.0));
+    for spec in specs() {
+        e.ensure_index(b"t", &spec);
+    }
+    wait_ready(e, b"t", &specs());
+    e.flush_log().unwrap_or_else(|err| panic!("{err}"));
+}
+
 fn seeded(background: bool) -> (TempDir, ReadGate, Options, Arc<Engine>) {
     let dir = TempDir::new();
     let gate = ReadGate::new();
     let opts = gated_options(dir.path(), &gate, background);
     let e = open(&opts);
-    for i in 0..400 {
-        put(
-            &e,
-            b"t",
-            &tagged(&format!("d{i:04}"), &format!("v{}", i % 7), i as f64),
-        );
-    }
-    put(&e, b"t", &tagged("x", "one", 1.0));
-    for spec in specs() {
-        e.ensure_index(b"t", &spec);
-    }
+    seed(&e);
+    (dir, gate, opts, e)
+}
+
+fn reopened() -> (TempDir, ReadGate, Arc<Engine>) {
+    let dir = TempDir::new();
+    let gate = ReadGate::new();
+    let mut opts = gated_options(dir.path(), &gate, false);
+    opts.cache_bytes = 64 << 20;
+    let e = open(&opts);
+    seed(&e);
+    e.checkpoint().unwrap_or_else(|err| panic!("{err}"));
+    e.close().unwrap_or_else(|err| panic!("{err}"));
+    drop(e);
+
+    let e = open(&opts);
     wait_ready(&e, b"t", &specs());
     e.flush_log().unwrap_or_else(|err| panic!("{err}"));
-    (dir, gate, opts, e)
+    (dir, gate, e)
 }
 
 struct Holder {
@@ -387,15 +408,21 @@ impl Holder {
     }
 }
 
-fn hold_entity(e: &Arc<Engine>, gate: &ReadGate, folder: &str, id: &str) -> Holder {
+fn hold_entity(e: &Arc<Engine>, gate: &ReadGate, id: &str) -> Holder {
+    let pre = e
+        .snapshot(b"t")
+        .get(id.as_bytes())
+        .map(|d| d.decode().is_ok());
+    assert_eq!(pre, Some(true), "{id} is readable before it is held");
     e.flush_log().unwrap_or_else(|err| panic!("{err}"));
-    let g = gate.arm(HOLDER, folder);
+
+    let g = gate.arm(HOLDER, PAGES_FOLDER);
     let holder = e.clone();
     let id = id.to_string();
     let done = spawn_named(HOLDER, move || delete(&holder, b"t", &id));
     g.reached
         .recv_timeout(GUARD)
-        .unwrap_or_else(|_| panic!("the lock holder never read the {folder} folder"));
+        .unwrap_or_else(|_| panic!("the lock holder never read a cold index page"));
     Holder { gate: g, done }
 }
 
@@ -411,7 +438,7 @@ fn wait_consumed(gate: &ReadGate, thread: &str) {
 }
 
 fn run_held_delete(e: &Arc<Engine>, gate: &ReadGate, folder: &str, other: Map) {
-    let holder = hold_entity(e, gate, folder, "d0000");
+    let holder = hold_entity(e, gate, "d0000");
     let g = gate.arm(HELD, folder);
 
     let held = e.clone();
@@ -437,7 +464,7 @@ fn run_held_delete(e: &Arc<Engine>, gate: &ReadGate, folder: &str, other: Map) {
 
 #[test]
 fn a_cold_value_read_is_not_under_the_entity_lock() {
-    let (_dir, gate, _opts, e) = seeded(false);
+    let (_dir, gate, e) = reopened();
 
     run_held_delete(&e, &gate, LOG_FOLDER, tagged("x", "two", 2.0));
 
@@ -458,9 +485,9 @@ fn a_cold_value_read_is_not_under_the_entity_lock() {
 
 #[test]
 fn a_document_changed_after_warming_uses_the_current_value() {
-    let (_dir, gate, _opts, e) = seeded(false);
+    let (_dir, gate, e) = reopened();
 
-    let holder = hold_entity(&e, &gate, LOG_FOLDER, "d0000");
+    let holder = hold_entity(&e, &gate, "d0000");
     let g = gate.arm(HELD, LOG_FOLDER);
     let held = e.clone();
     let rewritten = spawn_named(HELD, move || {
@@ -503,13 +530,7 @@ fn a_document_changed_after_warming_uses_the_current_value() {
 
 #[test]
 fn a_cold_page_read_is_not_under_the_entity_lock() {
-    let (_dir, gate, opts, e) = seeded(false);
-    e.checkpoint().unwrap_or_else(|err| panic!("{err}"));
-    e.close().unwrap_or_else(|err| panic!("{err}"));
-    drop(e);
-
-    let e = open(&opts);
-    wait_ready(&e, b"t", &specs());
+    let (_dir, gate, e) = reopened();
 
     run_held_delete(&e, &gate, PAGES_FOLDER, tagged("fresh", "two", 2.0));
 
@@ -522,18 +543,8 @@ fn a_cold_page_read_is_not_under_the_entity_lock() {
 #[test]
 fn a_failed_read_while_warming_falls_back_to_the_read_under_the_lock() {
     for folder in [LOG_FOLDER, PAGES_FOLDER] {
-        let (_dir, gate, opts, e) = seeded(false);
-        let e = if folder == PAGES_FOLDER {
-            e.checkpoint().unwrap_or_else(|err| panic!("{err}"));
-            e.close().unwrap_or_else(|err| panic!("{err}"));
-            drop(e);
-            let e = open(&opts);
-            wait_ready(&e, b"t", &specs());
-            e
-        } else {
-            e
-        };
-        let holder = hold_entity(&e, &gate, folder, "d0000");
+        let (_dir, gate, e) = reopened();
+        let holder = hold_entity(&e, &gate, "d0000");
         gate.fail_once(HELD, folder);
         let held = e.clone();
         let deleted = spawn_named(HELD, move || {
@@ -560,10 +571,40 @@ fn a_failed_read_while_warming_falls_back_to_the_read_under_the_lock() {
 }
 
 #[test]
-fn a_free_lock_is_taken_without_warming() {
-    let (_dir, gate, _opts, e) = seeded(false);
+fn a_cold_entity_warms_even_with_a_free_lock() {
+    let (_dir, gate, e) = reopened();
 
-    let holder = hold_entity(&e, &gate, LOG_FOLDER, "d0000");
+    let g = gate.arm(HELD, PAGES_FOLDER);
+    let held = e.clone();
+    let deleted = spawn_named(HELD, move || delete(&held, b"t", "x"));
+    g.reached
+        .recv_timeout(GUARD)
+        .unwrap_or_else(|_| panic!("the delete never read a cold page"));
+
+    let writer = e.clone();
+    let wrote = spawn_named("free-writer", move || {
+        put(&writer, b"t", &tagged("fresh", "two", 2.0))
+    });
+    let done = wrote.recv_timeout(GUARD);
+
+    let _ = g.release.send(());
+    deleted
+        .recv_timeout(GUARD)
+        .unwrap_or_else(|_| panic!("the held delete never finished"));
+    assert!(
+        done.is_ok(),
+        "a write waited for an uncontended delete reading cold pages"
+    );
+    assert!(e.snapshot(b"t").get(b"x").is_none(), "x is deleted");
+    assert_indexes_exact(&e, b"t", &specs(), "cold entity, free lock");
+    let _ = e.close();
+}
+
+#[test]
+fn a_free_lock_is_taken_without_warming() {
+    let (_dir, gate, e) = reopened();
+
+    let holder = hold_entity(&e, &gate, "d0000");
     let writer = e.clone();
     let wrote = spawn_named("free-writer", move || {
         put(&writer, b"t", &tagged("fresh", "two", 2.0))
@@ -571,7 +612,7 @@ fn a_free_lock_is_taken_without_warming() {
     std::thread::sleep(Duration::from_millis(200));
     assert!(
         wrote.try_recv().is_err(),
-        "an uncontended delete read its old value outside the entity lock"
+        "an uncontended delete of a warm document read outside the entity lock"
     );
 
     holder.release();
@@ -633,27 +674,19 @@ fn warming_leaves_the_value_cache_counters_as_before() {
     );
     let _ = e.close();
 
-    let (_dir, gate, _opts, e) = seeded(false);
+    let (_dir, _gate, _opts, e) = seeded(false);
     assert_eq!(
         counted(&e, || delete(&e, b"t", "d0001")),
         (0, 1),
         "an indexed delete of a cold document misses once"
     );
-    assert_eq!(
-        counted(&e, || run_held_delete(
-            &e,
-            &gate,
-            LOG_FOLDER,
-            tagged("x", "two", 2.0)
-        )),
-        (0, 3),
-        "the lock holder, a rewrite and a delete that falls back each miss once"
-    );
+    let _ = e.close();
 
+    let (_dir, gate, e) = reopened();
+    let holder = hold_entity(&e, &gate, "d0002");
     let held = e.clone();
     assert_eq!(
         counted(&e, || {
-            let holder = hold_entity(&e, &gate, LOG_FOLDER, "d0002");
             let g = gate.arm(HELD, LOG_FOLDER);
             let deleted = spawn_named(HELD, move || delete(&held, b"t", "d0003"));
             g.reached
@@ -665,8 +698,28 @@ fn warming_leaves_the_value_cache_counters_as_before() {
                 .recv_timeout(GUARD)
                 .unwrap_or_else(|_| panic!("the warmed delete never finished"));
         }),
-        (0, 2),
-        "the lock holder and a warmed delete each miss once"
+        (0, 1),
+        "a warmed delete misses once, under the lock"
+    );
+
+    let holder = hold_entity(&e, &gate, "d0004");
+    let held = e.clone();
+    assert_eq!(
+        counted(&e, || {
+            let g = gate.arm(HELD, LOG_FOLDER);
+            let deleted = spawn_named(HELD, move || delete(&held, b"t", "x"));
+            g.reached
+                .recv_timeout(GUARD)
+                .unwrap_or_else(|_| panic!("the delete never warmed"));
+            holder.release();
+            put(&e, b"t", &tagged("x", "two", 2.0));
+            let _ = g.release.send(());
+            deleted
+                .recv_timeout(GUARD)
+                .unwrap_or_else(|_| panic!("the held delete never finished"));
+        }),
+        (1, 1),
+        "a rewrite misses its dropped old value, the delete that falls back hits the new one"
     );
     let _ = e.close();
 }

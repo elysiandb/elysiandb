@@ -313,7 +313,11 @@ impl Engine {
 
         let ents: Vec<Arc<Entity>> = sorted.iter().map(|n| self.entity_or_create(n)).collect();
         let ahead = self.opts.background && tx.ops.len() >= super::backlog::BULK_BATCH_RECORDS;
-        let free = if ahead { None } else { try_lock_all(&ents) };
+        let free = if ahead || self.tx_looks_cold(tx, &ents) {
+            None
+        } else {
+            try_lock_all(&ents)
+        };
         let (guards, warmed) = match free {
             Some(guards) => (guards, Vec::new()),
             None => {
@@ -325,6 +329,21 @@ impl Engine {
         };
 
         self.commit_held(tx, &sorted, &ents, guards, warmed)
+    }
+
+    fn tx_looks_cold(&self, tx: &Tx<'_>, ents: &[Arc<Entity>]) -> bool {
+        if tx.clear {
+            return false;
+        }
+
+        tx.ops.iter().any(|op| {
+            (op.kind == journal::KIND_DOC_PUT || op.kind == journal::KIND_DOC_DELETE)
+                && !tx.resets.contains(&op.entity)
+                && ents.iter().any(|ent| {
+                    ent.name == op.entity
+                        && self.looks_cold(ent, &op.id, op.kind == journal::KIND_DOC_PUT)
+                })
+        })
     }
 
     fn warm_tx(&self, tx: &Tx<'_>) -> Vec<Option<Warm>> {
