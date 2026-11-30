@@ -55,8 +55,9 @@ pub use request::{
 };
 pub use response::{Response, StreamWriter, StreamWriterFn};
 pub use server::{
-    DEFAULT_CONCURRENCY, Handler, HeaderReceived, MSG_SERVER_BUSY, MSG_TOO_MANY_CONNECTIONS,
-    PathObserver, PathView, RequestConfig, Reserved, Server, ServerConfig, ShutdownError, handler,
+    Admission, DEFAULT_CONCURRENCY, Handler, HeaderReceived, MSG_SERVER_BUSY,
+    MSG_TOO_MANY_CONNECTIONS, PathObserver, PathView, RequestConfig, Reserved, Server,
+    ServerConfig, ShutdownError, handler,
 };
 pub use status::*;
 pub(crate) use sys::{TCP_KEEPIDLE_OPTION, somaxconn};

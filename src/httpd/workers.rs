@@ -171,6 +171,20 @@ impl Pool {
             self.shared.watch.notify_one();
         }
     }
+
+    pub(crate) fn submit_first(&self, job: Job, expires: Option<Instant>) {
+        let mut st = self.shared.state.lock();
+        st.ordinary.push_front(Waiting { job, expires });
+        let worker = st.idle.pop();
+        let watch = expires.is_some() && worker.is_none() && st.idle_reserve > 0;
+        drop(st);
+        if let Some(i) = worker {
+            self.shared.wake[i].notify_one();
+        }
+        if watch {
+            self.shared.watch.notify_one();
+        }
+    }
 }
 
 fn spawn(name: &'static str, stack_size: usize, shared: &Arc<Shared>, slot: Option<usize>) -> bool {

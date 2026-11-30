@@ -1,10 +1,11 @@
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, RawFd};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use super::bufio::BufReader;
@@ -22,7 +23,7 @@ use super::workers::{Pool, PoolView, RESERVE_WORKERS, Turn, pool, started_pool};
 use crate::kv;
 use crate::log::{self, Logger, Throttle, for_component};
 use crate::metrics::{self, PathTimes};
-use crate::sync::Mutex;
+use crate::sync::{Condvar, Mutex};
 
 pub type Handler = Arc<dyn Fn(&mut RequestCtx) + Send + Sync>;
 pub type HeaderReceived = fn(&mut RequestHeader) -> RequestConfig;
@@ -42,6 +43,8 @@ const CHUNKED_SLACK: usize = 64 << 10;
 const REFUSAL_WRITE_WINDOW: Duration = Duration::from_secs(1);
 const ACCEPT_RETRY_MIN: Duration = Duration::from_millis(5);
 const ACCEPT_RETRY_MAX: Duration = Duration::from_secs(1);
+const ADMISSION_QUEUE_PER_PERMIT: usize = 64;
+const ADMISSION_QUEUE_BYTES: usize = 64 << 20;
 
 static ACCEPT_THROTTLE: Throttle = Throttle::new(Duration::from_secs(60));
 
@@ -68,11 +71,18 @@ pub struct RequestConfig {
     pub max_request_body_size: Option<usize>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct Admission {
+    pub classify: fn(&[u8]) -> bool,
+    pub permits: fn() -> usize,
+}
+
 #[derive(Clone)]
 pub struct ServerConfig {
     pub handler: Handler,
     pub header_received: Option<HeaderReceived>,
     pub reserved: Option<Reserved>,
+    pub admission: Option<Admission>,
     pub workers: usize,
     pub queue_timeout: Duration,
     pub name: String,
@@ -93,6 +103,7 @@ impl ServerConfig {
             handler,
             header_received: None,
             reserved: None,
+            admission: None,
             workers: 0,
             queue_timeout: Duration::ZERO,
             name: String::new(),
@@ -260,6 +271,10 @@ pub(crate) struct ConnState {
     out: Option<Pending>,
     read_at: Option<Instant>,
     queued_at: Option<Instant>,
+    whole: bool,
+    pass: Option<Pass>,
+    refused: bool,
+    admission_wait: Duration,
 }
 
 impl ConnState {
@@ -276,6 +291,93 @@ impl ConnState {
             ),
         }
     }
+}
+
+pub(crate) struct Pass {
+    server: Arc<ServerInner>,
+}
+
+impl Drop for Pass {
+    fn drop(&mut self) {
+        self.server.leave_admission();
+    }
+}
+
+struct Deferred {
+    st: ConnState,
+    at: Instant,
+    expires: Option<Instant>,
+    size: usize,
+}
+
+#[derive(Default)]
+struct GateState {
+    running: usize,
+    queue: VecDeque<Deferred>,
+    bytes: usize,
+    started: bool,
+    stopping: bool,
+    closed: bool,
+}
+
+impl GateState {
+    fn push(&mut self, d: Deferred) {
+        self.bytes = self.bytes.saturating_add(d.size);
+        self.queue.push_back(d);
+    }
+
+    fn pop_front(&mut self) -> Option<Deferred> {
+        let d = self.queue.pop_front()?;
+        self.bytes = self.bytes.saturating_sub(d.size);
+        Some(d)
+    }
+
+    fn take_expired(&mut self, now: Instant, all: bool, out: &mut Vec<Deferred>) {
+        let mut kept = VecDeque::with_capacity(self.queue.len());
+        while let Some(d) = self.pop_front() {
+            if all || d.expires.is_some_and(|at| at <= now) {
+                out.push(d);
+            } else {
+                self.bytes = self.bytes.saturating_add(d.size);
+                kept.push_back(d);
+            }
+        }
+        self.queue = kept;
+    }
+
+    fn next_due(&self) -> Option<Instant> {
+        self.queue.iter().filter_map(|d| d.expires).min()
+    }
+}
+
+enum Ticket {
+    Free,
+    Late,
+    Held(Pass),
+}
+
+#[derive(Default)]
+struct Gate {
+    state: Mutex<GateState>,
+    tick: Condvar,
+}
+
+impl Gate {
+    fn close(&self) {
+        self.state.lock().closed = true;
+        self.tick.notify_all();
+    }
+
+    fn stop(&self) {
+        self.state.lock().stopping = true;
+        self.tick.notify_all();
+    }
+}
+
+#[derive(Default)]
+struct Released {
+    handed: Vec<Deferred>,
+    expired: Vec<Deferred>,
 }
 
 struct Pending {
@@ -337,6 +439,13 @@ pub(crate) struct ServerInner {
     own_pool: Option<Pool>,
     pending_bytes: Arc<Mutex<PendingTotal>>,
     phases: Phases,
+    gate: Arc<Gate>,
+}
+
+impl Drop for ServerInner {
+    fn drop(&mut self) {
+        self.gate.close();
+    }
 }
 
 #[derive(Clone)]
@@ -371,6 +480,7 @@ enum Outcome {
     Requeue(ConnState),
     Writing(ConnState),
     Close(ConnState),
+    Deferred,
     Detached,
 }
 
@@ -402,6 +512,7 @@ impl Server {
                 last_overflow_log: Mutex::new(None),
                 pending_bytes: Arc::new(Mutex::new(PendingTotal::default())),
                 phases: Phases::default(),
+                gate: Arc::new(Gate::default()),
             }),
         }
     }
@@ -587,6 +698,7 @@ impl ServerInner {
         st.stage = Stage::Head;
         st.reserved = false;
         st.hooked = false;
+        st.whole = false;
     }
 
     fn fill(&self, st: &mut ConnState, now: Instant) -> Filled {
@@ -599,6 +711,7 @@ impl ServerInner {
             };
             let room = limit.saturating_sub(st.leftover.len());
             if room == 0 {
+                st.whole = matches!(st.stage, Stage::Fixed { .. });
                 st.stage = Stage::Ready;
                 return Filled::Go;
             }
@@ -643,6 +756,7 @@ impl ServerInner {
                 },
                 Stage::Fixed { total } => {
                     if st.leftover.len() >= total {
+                        st.whole = true;
                         Verdict::Go
                     } else {
                         Verdict::More
@@ -685,7 +799,11 @@ impl ServerInner {
             }
             st.reserved = self.cfg.reserved.is_some_and(|f| f(h));
             let length = h.content_length();
-            if h.may_continue() || length != declared || length == -2 {
+            if h.may_continue() || length != declared {
+                return Some(Verdict::Go);
+            }
+            if length == -2 {
+                st.whole = h.ignore_body();
                 return Some(Verdict::Go);
             }
             if length >= 0 {
@@ -730,6 +848,7 @@ impl ServerInner {
             let p = poller.clone();
             crate::sync::spawn("http-poller", move || server.run_poller(&p));
         }
+        self.start_admission_watch();
         let tid = mark_thread(&self.phases.cold.accept_thread);
         let res = self.accept_loop(&listener, &wake);
         unmark_thread(&self.phases.cold.accept_thread, tid);
@@ -755,6 +874,7 @@ impl ServerInner {
             crate::sync::spawn("http-poller", move || server.run_poller(&poller));
         }
         drop(current);
+        self.start_admission_watch();
         self.phases.cold.handed.fetch_add(1, Ordering::Relaxed);
         self.accepted(stream, peer_addr);
         Ok(())
@@ -859,6 +979,10 @@ impl ServerInner {
             out: None,
             read_at: None,
             queued_at: None,
+            whole: false,
+            pass: None,
+            refused: false,
+            admission_wait: Duration::ZERO,
         };
         self.register(st, None, Some(now + NEW_CONN_CLOSABLE_AFTER));
     }
@@ -917,6 +1041,148 @@ impl ServerInner {
         self.submit_conn(st, Instant::now());
     }
 
+    fn admission_permits(&self, admission: Admission) -> usize {
+        let workers = self.pool().threads().saturating_sub(RESERVE_WORKERS).max(1);
+        let cap = (workers - workers / 4).max(1);
+        (admission.permits)().clamp(1, cap)
+    }
+
+    fn admit(
+        self: &Arc<Self>,
+        admission: Admission,
+        mut st: ConnState,
+    ) -> Option<(ConnState, Ticket)> {
+        if st.refused {
+            return Some((st, Ticket::Free));
+        }
+        if let Some(pass) = st.pass.take() {
+            return Some((st, Ticket::Held(pass)));
+        }
+        if !(admission.classify)(&st.leftover) {
+            return Some((st, Ticket::Free));
+        }
+        if !st.whole {
+            return Some((st, Ticket::Late));
+        }
+        let permits = self.admission_permits(admission);
+        let now = Instant::now();
+        let mut released = Released::default();
+        let mut gate = self.gate.state.lock();
+        sweep(&mut gate, permits, now, &mut released);
+        let size = st.leftover.capacity();
+        let admitted = if gate.running < permits && gate.queue.is_empty() {
+            gate.running += 1;
+            Some((
+                st,
+                Ticket::Held(Pass {
+                    server: self.clone(),
+                }),
+            ))
+        } else if gate.stopping
+            || gate.queue.len() >= permits.saturating_mul(ADMISSION_QUEUE_PER_PERMIT)
+            || gate.bytes.saturating_add(size) > ADMISSION_QUEUE_BYTES
+        {
+            st.refused = true;
+            Some((st, Ticket::Free))
+        } else {
+            let expires = (!self.cfg.queue_timeout.is_zero())
+                .then(|| st.queued_at.unwrap_or(now) + self.cfg.queue_timeout);
+            self.phases.workers.requeued.fetch_add(1, Ordering::Relaxed);
+            gate.push(Deferred {
+                st,
+                at: now,
+                expires,
+                size,
+            });
+            self.gate.tick.notify_all();
+            None
+        };
+        drop(gate);
+        self.resume(released);
+        admitted
+    }
+
+    fn admit_now(self: &Arc<Self>, admission: Admission) -> Option<Pass> {
+        let permits = self.admission_permits(admission);
+        let mut released = Released::default();
+        let pass = {
+            let mut gate = self.gate.state.lock();
+            sweep(&mut gate, permits, Instant::now(), &mut released);
+            if gate.running < permits && gate.queue.is_empty() {
+                gate.running += 1;
+                true
+            } else {
+                false
+            }
+        };
+        self.resume(released);
+        pass.then(|| Pass {
+            server: self.clone(),
+        })
+    }
+
+    fn leave_admission(self: &Arc<Self>) {
+        let permits = self.cfg.admission.map_or(1, |a| self.admission_permits(a));
+        let mut released = Released::default();
+        {
+            let mut gate = self.gate.state.lock();
+            gate.running = gate.running.saturating_sub(1);
+            sweep(&mut gate, permits, Instant::now(), &mut released);
+        }
+        self.resume(released);
+    }
+
+    fn resume(self: &Arc<Self>, released: Released) {
+        for d in released.expired.into_iter().rev() {
+            self.hand_back(d, None);
+        }
+        for d in released.handed.into_iter().rev() {
+            let pass = Pass {
+                server: self.clone(),
+            };
+            self.hand_back(d, Some(pass));
+        }
+    }
+
+    fn hand_back(self: &Arc<Self>, d: Deferred, pass: Option<Pass>) {
+        let now = Instant::now();
+        let Deferred {
+            mut st,
+            at,
+            expires,
+            ..
+        } = d;
+        let waited = now.saturating_duration_since(at);
+        st.admission_wait = st.admission_wait.saturating_add(waited);
+        st.read_at = st.read_at.map(|r| r + waited);
+        st.queued_at = Some(st.queued_at.map_or(now, |q| q + waited));
+        let expires = match pass {
+            Some(_) => expires,
+            None => (!self.cfg.queue_timeout.is_zero()).then(|| now + self.cfg.queue_timeout),
+        };
+        st.refused = pass.is_none();
+        st.pass = pass;
+        let server = self.clone();
+        self.pool()
+            .submit_first(Box::new(move |turn| server.run_conn(st, &turn)), expires);
+    }
+
+    fn start_admission_watch(self: &Arc<Self>) {
+        if self.cfg.admission.is_none() {
+            return;
+        }
+        {
+            let mut gate = self.gate.state.lock();
+            if gate.started || gate.closed {
+                return;
+            }
+            gate.started = true;
+        }
+        let gate = self.gate.clone();
+        let server = Arc::downgrade(self);
+        crate::sync::spawn("http-gate", move || watch_admissions(&gate, &server));
+    }
+
     fn submit_conn(self: &Arc<Self>, mut st: ConnState, now: Instant) {
         let server = self.clone();
         let reserved = st.reserved;
@@ -934,6 +1200,7 @@ impl ServerInner {
     }
 
     fn refuse(&self, mut st: ConnState) {
+        drop(st.pass.take());
         let picked = Instant::now();
         let (read, worker_wait) = st.queue_times(picked);
         let mut ctx = RequestCtx::new();
@@ -980,7 +1247,7 @@ impl ServerInner {
             Outcome::Requeue(st) => self.requeue(st),
             Outcome::Writing(st) => self.park_writing(st),
             Outcome::Close(st) => self.close_conn(st),
-            Outcome::Detached => {}
+            Outcome::Deferred | Outcome::Detached => {}
         }
     }
 
@@ -1143,6 +1410,21 @@ impl ServerInner {
         );
         let read_buffer_size = self.read_buffer_size();
         loop {
+            let mut pass = None;
+            let mut late = false;
+            if let Some(admission) = self.cfg.admission {
+                let Some((next, ticket)) = self.admit(admission, st) else {
+                    return Outcome::Deferred;
+                };
+                st = next;
+                match ticket {
+                    Ticket::Free => {}
+                    Ticket::Late => late = true,
+                    Ticket::Held(granted) => pass = Some(granted),
+                }
+            }
+            let mut refused = std::mem::take(&mut st.refused);
+            let admission_wait = std::mem::take(&mut st.admission_wait);
             let begin = Instant::now();
             let (queued_read, worker_wait) = st.queue_times(begin);
             st.request_num += 1;
@@ -1217,16 +1499,24 @@ impl ServerInner {
                 ctx.response.header.set_server(&name);
             }
             ctx.start(st.request_num);
+            if late && let Some(admission) = self.cfg.admission {
+                pass = self.admit_now(admission);
+                refused = pass.is_none();
+            }
+            if refused {
+                ctx.refuse_admission();
+            }
 
             metrics::slot_wait_take();
             let handler_from = Instant::now();
             (self.cfg.handler)(&mut ctx);
             let handler_to = Instant::now();
+            drop(pass);
             let slot_wait = metrics::slot_wait_take();
             let times = PathTimes {
                 read: queued_read.saturating_add(handler_from.saturating_duration_since(begin)),
                 worker_wait,
-                slot_wait,
+                slot_wait: slot_wait.saturating_add(admission_wait),
                 handler: handler_to
                     .saturating_duration_since(handler_from)
                     .saturating_sub(slot_wait),
@@ -1373,6 +1663,7 @@ impl ServerInner {
 
     fn shutdown(self: &Arc<Self>, timeout: Option<Duration>) -> Result<(), ShutdownError> {
         self.stopping.store(true, Ordering::SeqCst);
+        self.gate.stop();
         if let Some(w) = self.wake.lock().clone() {
             w.wake();
         }
@@ -1382,6 +1673,7 @@ impl ServerInner {
         let deadline = timeout.map(|t| Instant::now() + t);
         loop {
             if self.open.load(Ordering::SeqCst) <= 0 && self.accept_done() {
+                self.gate.close();
                 return Ok(());
             }
             let now = Instant::now();
@@ -1394,5 +1686,51 @@ impl ServerInner {
             let wait = deadline.map_or(tick, |d| tick.min(d - now));
             std::thread::sleep(wait);
         }
+    }
+}
+
+fn sweep(gate: &mut GateState, permits: usize, now: Instant, out: &mut Released) {
+    while let Some(front) = gate.queue.front() {
+        if front.expires.is_some_and(|at| at <= now) {
+            if let Some(d) = gate.pop_front() {
+                out.expired.push(d);
+            }
+            continue;
+        }
+        if gate.running >= permits {
+            break;
+        }
+        if let Some(d) = gate.pop_front() {
+            gate.running += 1;
+            out.handed.push(d);
+        }
+    }
+}
+
+fn watch_admissions(gate: &Gate, server: &Weak<ServerInner>) {
+    let mut state = gate.state.lock();
+    loop {
+        if state.closed {
+            return;
+        }
+        let now = Instant::now();
+        let mut released = Released::default();
+        let stopping = state.stopping;
+        if stopping || state.next_due().is_some_and(|at| at <= now) {
+            state.take_expired(now, stopping, &mut released.expired);
+        }
+        if !released.expired.is_empty() {
+            drop(state);
+            match server.upgrade() {
+                Some(server) => server.resume(released),
+                None => return,
+            }
+            state = gate.state.lock();
+            continue;
+        }
+        state = match state.next_due() {
+            Some(at) => gate.tick.wait_until(state, at).0,
+            None => gate.tick.wait(state),
+        };
     }
 }
