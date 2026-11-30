@@ -62,7 +62,11 @@ impl Timed {
     }
 
     pub(super) fn p95_ms(&self, prev: &Timed) -> f64 {
-        (self.hist - prev.hist).quantile(0.95)
+        let hist = self.hist - prev.hist;
+        if hist.total() > 0 && self.sum == prev.sum {
+            return 0.0;
+        }
+        hist.quantile(0.95)
     }
 }
 
@@ -78,7 +82,7 @@ pub fn slot_wait_take() -> Duration {
     SLOT_WAIT.with(|w| w.replace(Duration::ZERO))
 }
 
-fn sched_delay(late: Duration) {
+pub fn observe_sched_delay(late: Duration) {
     SCHED_DELAY.observe(late);
     let n = u64::try_from(nanos(late)).unwrap_or(0).saturating_add(1);
     SCHED_MAX.fetch_max(n, Ordering::SeqCst);
@@ -114,7 +118,7 @@ impl Probe {
                 if signal.wait_until(target) {
                     return;
                 }
-                sched_delay(Instant::now().saturating_duration_since(target));
+                observe_sched_delay(Instant::now().saturating_duration_since(target));
             }
         });
         Probe { stop, handle }

@@ -303,3 +303,38 @@ fn sched_probe_publishes_a_delay() {
         }
     }
 }
+
+#[test]
+fn path_p95_is_zero_when_a_step_takes_no_time() {
+    let _s = setup(Sources::default(), |_| {});
+    let t0 = Moment::now();
+
+    metrics::tick(t0.clone());
+    metrics::observe_http_path(&path_times(2, 4, 0, 8, 10));
+    metrics::observe_http_path(&path_times(4, 8, 0, 16, 20));
+    metrics::tick(t0.add(Duration::SECOND));
+
+    let s = series("15m", 0);
+    assert_eq!(last(&s, "http_slot_wait_ms"), Some(0.0));
+    assert_eq!(last(&s, "http_slot_wait_p95_ms"), Some(0.0));
+    assert!(last(&s, "http_handler_p95_ms").is_some_and(|v| v > 0.0));
+}
+
+#[test]
+fn sched_p95_never_exceeds_the_max_of_its_step() {
+    let _s = setup(Sources::default(), |_| {});
+    let t0 = Moment::now();
+
+    metrics::tick(t0.clone());
+    metrics::path::observe_sched_delay(StdDuration::from_micros(1200));
+    metrics::tick(t0.add(Duration::SECOND));
+
+    let s = series("15m", 0);
+    assert_eq!(last(&s, "sched_delay_max_ms"), Some(1.2));
+    assert_eq!(last(&s, "sched_delay_p95_ms"), Some(1.2));
+
+    metrics::tick(t0.add(Duration::SECOND * 10));
+    let s = series("1h", 0);
+    assert_eq!(last(&s, "sched_delay_max_ms"), Some(1.2));
+    assert_eq!(last(&s, "sched_delay_p95_ms"), Some(1.2));
+}

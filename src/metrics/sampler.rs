@@ -394,6 +394,10 @@ pub fn tick(now: Moment) {
             if now.sub(&prev.at) >= r.step - Duration(r.step.0 / 10) {
                 let mut p = derive(&prev, &cur);
                 p.v[Series::SchedDelayMax.index()] = r.sched_max;
+                let p95 = &mut p.v[Series::SchedDelayP95.index()];
+                if r.sched_max.is_finite() && *p95 > r.sched_max {
+                    *p95 = r.sched_max;
+                }
                 r.push(p);
                 r.prev = Some(cur.clone());
                 r.sched_max = f64::NAN;
