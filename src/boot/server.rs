@@ -8,8 +8,9 @@ use crate::api::{self, WriteFailure};
 use crate::ariane::{self, ERR_WRITE_FAILED};
 use crate::gocompat::json::append_string;
 use crate::httpd::{
-    DEFAULT_MAX_REQUEST_BODY_SIZE, Handler, RequestCtx, RequestHeader, STATUS_INSUFFICIENT_STORAGE,
-    STATUS_INTERNAL_SERVER_ERROR, STATUS_SERVICE_UNAVAILABLE, Server, ServerConfig, bind_tcp4,
+    Admission, DEFAULT_MAX_REQUEST_BODY_SIZE, Handler, RequestCtx, RequestHeader,
+    STATUS_INSUFFICIENT_STORAGE, STATUS_INTERNAL_SERVER_ERROR, STATUS_SERVICE_UNAVAILABLE, Server,
+    ServerConfig, bind_tcp4,
 };
 use crate::httprouter::Router;
 use crate::kv;
@@ -181,6 +182,10 @@ pub fn new_http_server() -> Server {
     )));
     sc.header_received = Some(http_api::streaming_routes);
     sc.reserved = Some(reserved_route);
+    sc.admission = Some(Admission {
+        classify: http_api::admission_route,
+        permits: http_api::admission_permits,
+    });
     sc.queue_timeout = queue_timeout(cfg.server.http.queue_timeout_ms);
     sc.name = "ElysianDB".to_string();
     sc.concurrency = CONCURRENCY;

@@ -10,7 +10,7 @@ use crate::httpd::{
 use crate::security;
 use crate::transport::http::observe;
 
-use super::guard::{guard_stopped, request_guard};
+use super::guard::{admission_refused, guard_stopped, request_guard};
 use super::list::{
     entity_has_hooks, entity_has_post_read_hooks, hook_entity, hook_request, hooks_enabled,
 };
@@ -75,6 +75,9 @@ pub fn get_by_id_controller(ctx: &mut RequestCtx) {
     }
 
     let response = if hooks_enabled() && entity_has_post_read_hooks(&entity) {
+        if admission_refused(ctx) {
+            return;
+        }
         let guard = request_guard(ctx);
         let doc = hook_request(&username).with_guard(guard.clone()).post_read(
             hook_entity(&entity).unwrap_or_default(),

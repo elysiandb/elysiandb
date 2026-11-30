@@ -19,7 +19,9 @@ use crate::security;
 use crate::transport::http::observe;
 
 use super::core_entity::send_core_entity_forbidden;
-use super::guard::{execute_query, guard_stopped, request_guard, send_guard_error};
+use super::guard::{
+    admission_refused, execute_query, guard_stopped, request_guard, send_guard_error,
+};
 use super::list::{
     entity_has_hooks, entity_has_post_read_hooks, entity_has_pre_read_hooks, hook_entity,
     hook_request, hooks_enabled,
@@ -254,6 +256,9 @@ pub fn query_controller(ctx: &mut RequestCtx) {
     let hooks_enabled = hooks_enabled();
     let pre_read_hooks = hooks_enabled && entity_has_pre_read_hooks(&entity);
     let post_read_hooks = hooks_enabled && entity_has_post_read_hooks(&entity);
+    if admission_refused(ctx) {
+        return;
+    }
     let guard = request_guard(ctx);
     let hooks = hook_request(&current_user).with_guard(guard.clone());
 

@@ -1206,6 +1206,10 @@ fn hook_lane_size() -> usize {
     1.max((3 * globals::procs()).div_ceil(8))
 }
 
+pub fn lane_slots() -> usize {
+    heavy_lane_size().saturating_add(hook_lane_size())
+}
+
 pub fn heavy_lane_size() -> usize {
     if let Some(cfg) = globals::config()
         && cfg.api.query.workers > 0
