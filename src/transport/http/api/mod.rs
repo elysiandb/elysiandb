@@ -1,4 +1,5 @@
 pub mod acl;
+mod admission;
 mod backup;
 mod core_entity;
 mod count;
@@ -32,6 +33,7 @@ pub mod security;
 pub mod transactions;
 mod update;
 
+pub use admission::{admission_permits, admission_route};
 pub use backup::backup_controller;
 pub use core_entity::{
     references_core_entity, reject_core_entity, reject_core_entity_references,
@@ -49,7 +51,9 @@ pub use exists::exists_controller;
 pub use export::{ACCOUNTS_NOT_IMPORTED_MESSAGE, export_controller};
 pub use get_by_id::get_by_id_controller;
 pub use get_schema::get_schema_controller;
-pub use guard::{STATUS_CLIENT_CLOSED_REQUEST, guard_stopped, request_guard, send_guard_error};
+pub use guard::{
+    STATUS_CLIENT_CLOSED_REQUEST, admission_refused, guard_stopped, request_guard, send_guard_error,
+};
 pub use import::import_controller;
 pub use list::{list_controller, parse_filter_param, parse_sort_param};
 pub use migrate::migrate_controller;

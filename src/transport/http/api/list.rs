@@ -10,7 +10,9 @@ use crate::query::Filters;
 use crate::security;
 use crate::transport::http::observe;
 
-use super::guard::{guard_stopped, list_entities, request_guard, send_guard_error};
+use super::guard::{
+    admission_refused, guard_stopped, list_entities, request_guard, send_guard_error,
+};
 use super::pre_read::{Documents, lazy_pre_read_page};
 use super::response::{cache_enabled, cache_stamp, count_planned, write_count, write_documents};
 
@@ -101,6 +103,9 @@ pub fn list_controller(ctx: &mut RequestCtx) {
     let pre_read_hooks = hooks_enabled && entity_has_pre_read_hooks(&entity);
     let post_read_hooks = hooks_enabled && entity_has_post_read_hooks(&entity);
     let paginate_after_hooks = pre_read_hooks && !filters.is_empty();
+    if admission_refused(ctx) {
+        return;
+    }
     let guard = request_guard(ctx);
     let hooks = hook_request(&current_user).with_guard(guard.clone());
 

@@ -29,6 +29,17 @@ pub fn request_guard(ctx: &mut RequestCtx) -> Arc<Guard> {
     g
 }
 
+pub fn admission_refused(ctx: &mut RequestCtx) -> bool {
+    if !ctx.admission_refused() {
+        return false;
+    }
+
+    metrics::heavy_rejected();
+    send_guard_error(ctx, GuardError::Busy);
+
+    true
+}
+
 pub fn send_guard_error(ctx: &mut RequestCtx, err: GuardError) {
     ctx.response.header.set("Content-Type", "application/json");
 
