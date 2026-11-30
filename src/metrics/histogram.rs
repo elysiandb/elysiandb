@@ -51,6 +51,13 @@ impl Histogram {
         self.sum.load(Ordering::SeqCst) as f64 / 1_000_000_000.0
     }
 
+    pub(super) fn zero(&self) {
+        for c in &self.counts {
+            c.store(0, Ordering::SeqCst);
+        }
+        self.sum.store(0, Ordering::SeqCst);
+    }
+
     pub fn snapshot(&self) -> Hist {
         let mut out = Hist::default();
         for (i, c) in self.counts.iter().enumerate() {

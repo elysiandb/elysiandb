@@ -813,6 +813,7 @@ pub(super) fn reset_counters() {
     zero(&TCP_AUTH);
     zero(&HEAVY_WAIT);
     zero(&HOOK_LATENCY);
+    super::path::reset_path();
     TCP_OPEN.store(0, Ordering::SeqCst);
     *ROUTE_STATS.write() = BTreeMap::new();
     *HOOK_STATS.write() = BTreeMap::new();

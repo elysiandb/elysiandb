@@ -55,10 +55,21 @@ pub(crate) struct Pool {
     threads: usize,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PoolView {
+    pub ordinary_queue: usize,
+    pub reserved_queue: usize,
+    pub busy: usize,
+}
+
 static POOL: OnceLock<Pool> = OnceLock::new();
 
 pub(crate) fn pool() -> &'static Pool {
     POOL.get_or_init(|| Pool::new("worker", WORKER_STACK_SIZE, worker_limit(), RESERVE_WORKERS))
+}
+
+pub(crate) fn started_pool() -> Option<&'static Pool> {
+    POOL.get()
 }
 
 impl Drop for Pool {
@@ -116,6 +127,18 @@ impl Pool {
 
     pub(crate) fn threads(&self) -> usize {
         self.threads
+    }
+
+    pub(crate) fn view(&self) -> PoolView {
+        let st = self.shared.state.lock();
+        PoolView {
+            ordinary_queue: st.ordinary.len(),
+            reserved_queue: st.reserved.len(),
+            busy: self
+                .threads
+                .saturating_sub(st.idle.len())
+                .saturating_sub(st.idle_reserve),
+        }
     }
 
     pub(crate) fn submit(&self, job: Job, reserved: bool, expires: Option<Instant>) {

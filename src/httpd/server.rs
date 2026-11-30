@@ -4,7 +4,7 @@ use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use super::bufio::BufReader;
@@ -18,14 +18,16 @@ use super::intake::{Chunks, Stage, Verdict, with_scratch};
 use super::listener::{Wait, WakePipe, configure_accepted, wait_readable};
 use super::poller::{Host, Interest, Parked, Poller};
 use super::request::{DEFAULT_MAX_REQUEST_BODY_SIZE, HeadError, RequestError, quiet_io};
-use super::workers::{Pool, RESERVE_WORKERS, Turn, pool};
+use super::workers::{Pool, PoolView, RESERVE_WORKERS, Turn, pool, started_pool};
 use crate::kv;
 use crate::log::{self, Logger, Throttle, for_component};
+use crate::metrics::{self, PathTimes};
 use crate::sync::Mutex;
 
 pub type Handler = Arc<dyn Fn(&mut RequestCtx) + Send + Sync>;
 pub type HeaderReceived = fn(&mut RequestHeader) -> RequestConfig;
 pub type Reserved = fn(&RequestHeader) -> bool;
+pub type PathObserver = Arc<dyn Fn(&PathTimes) + Send + Sync>;
 
 pub const DEFAULT_CONCURRENCY: usize = 256 * 1024;
 pub const MSG_TOO_MANY_CONNECTIONS: &str = "too many connections";
@@ -82,6 +84,7 @@ pub struct ServerConfig {
     pub idle_timeout: Duration,
     pub max_request_body_size: usize,
     pub max_pending_write_bytes: usize,
+    pub observe_path: Option<PathObserver>,
 }
 
 impl ServerConfig {
@@ -101,6 +104,7 @@ impl ServerConfig {
             idle_timeout: Duration::ZERO,
             max_request_body_size: DEFAULT_MAX_REQUEST_BODY_SIZE,
             max_pending_write_bytes: DEFAULT_MAX_PENDING_WRITE_BYTES,
+            observe_path: None,
         }
     }
 }
@@ -135,6 +139,96 @@ impl fmt::Display for ShutdownError {
 
 impl std::error::Error for ShutdownError {}
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PathView {
+    pub waiting: i64,
+    pub queued: i64,
+    pub serving: i64,
+    pub writing: i64,
+    pub accepted: u64,
+    pub pool: PoolView,
+    pub accept_thread: Option<u64>,
+    pub poller_thread: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Waiting = 0,
+    Queued = 1,
+    Serving = 2,
+    Writing = 3,
+}
+
+#[derive(Default)]
+struct Phases {
+    counts: [AtomicI64; 4],
+    accepted: AtomicU64,
+    accept_thread: AtomicU64,
+    poller_thread: AtomicU64,
+}
+
+impl Phases {
+    fn count(&self, p: Phase) -> i64 {
+        self.counts[p as usize].load(Ordering::Relaxed)
+    }
+}
+
+fn mark_thread(slot: &AtomicU64) -> u64 {
+    let tid = metrics::current_thread_id().unwrap_or(0);
+    slot.store(tid, Ordering::Relaxed);
+    tid
+}
+
+fn unmark_thread(slot: &AtomicU64, tid: u64) {
+    let _ = slot.compare_exchange(tid, 0, Ordering::Relaxed, Ordering::Relaxed);
+}
+
+fn thread_of(slot: &AtomicU64) -> Option<u64> {
+    match slot.load(Ordering::Relaxed) {
+        0 => None,
+        tid => Some(tid),
+    }
+}
+
+struct PhaseMark {
+    phases: Arc<Phases>,
+    current: Option<Phase>,
+}
+
+impl PhaseMark {
+    fn new(phases: Arc<Phases>, current: Phase) -> PhaseMark {
+        phases.counts[current as usize].fetch_add(1, Ordering::Relaxed);
+        PhaseMark {
+            phases,
+            current: Some(current),
+        }
+    }
+
+    fn set(&mut self, next: Phase) {
+        let Some(current) = self.current else {
+            return;
+        };
+        if next == current {
+            return;
+        }
+        self.phases.counts[current as usize].fetch_sub(1, Ordering::Relaxed);
+        self.phases.counts[next as usize].fetch_add(1, Ordering::Relaxed);
+        self.current = Some(next);
+    }
+
+    fn leave(&mut self) {
+        if let Some(current) = self.current.take() {
+            self.phases.counts[current as usize].fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for PhaseMark {
+    fn drop(&mut self) {
+        self.leave();
+    }
+}
+
 pub(crate) struct ConnState {
     pub(crate) inner: Arc<ConnInner>,
     leftover: Vec<u8>,
@@ -148,6 +242,25 @@ pub(crate) struct ConnState {
     hooked: bool,
     parked: (Option<Instant>, Option<Instant>),
     out: Option<Pending>,
+    phase: PhaseMark,
+    read_at: Option<Instant>,
+    queued_at: Option<Instant>,
+}
+
+impl ConnState {
+    fn queue_times(&mut self, picked: Instant) -> (Duration, Duration) {
+        let read_at = self.read_at.take();
+        match self.queued_at.take() {
+            Some(queued) => (
+                read_at.map_or(Duration::ZERO, |r| queued.saturating_duration_since(r)),
+                picked.saturating_duration_since(queued),
+            ),
+            None => (
+                read_at.map_or(Duration::ZERO, |r| picked.saturating_duration_since(r)),
+                Duration::ZERO,
+            ),
+        }
+    }
 }
 
 struct Pending {
@@ -155,6 +268,8 @@ struct Pending {
     sent: usize,
     close_after: bool,
     timeout: Duration,
+    times: PathTimes,
+    write_from: Instant,
     _hold: PendingHold,
 }
 
@@ -201,6 +316,7 @@ pub(crate) struct ServerInner {
     last_overflow_log: Mutex<Option<Instant>>,
     own_pool: Option<Pool>,
     pending_bytes: Arc<Mutex<usize>>,
+    phases: Arc<Phases>,
 }
 
 #[derive(Clone)]
@@ -265,6 +381,7 @@ impl Server {
                 poller: Mutex::new(None),
                 last_overflow_log: Mutex::new(None),
                 pending_bytes: Arc::new(Mutex::new(0)),
+                phases: Arc::new(Phases::default()),
             }),
         }
     }
@@ -279,6 +396,24 @@ impl Server {
 
     pub fn worker_threads(&self) -> usize {
         self.inner.pool().threads()
+    }
+
+    pub fn path_view(&self) -> PathView {
+        let phases = &self.inner.phases;
+        PathView {
+            waiting: phases.count(Phase::Waiting),
+            queued: phases.count(Phase::Queued),
+            serving: phases.count(Phase::Serving),
+            writing: phases.count(Phase::Writing),
+            accepted: phases.accepted.load(Ordering::Relaxed),
+            pool: self
+                .inner
+                .started_pool()
+                .map(Pool::view)
+                .unwrap_or_default(),
+            accept_thread: thread_of(&phases.accept_thread),
+            poller_thread: thread_of(&phases.poller_thread),
+        }
     }
 
     pub fn serve(&self, listener: TcpListener) -> io::Result<()> {
@@ -373,6 +508,20 @@ impl ServerInner {
         }
     }
 
+    fn observe_path(&self, times: &PathTimes) {
+        match &self.cfg.observe_path {
+            Some(f) => f(times),
+            None => metrics::observe_http_path(times),
+        }
+    }
+
+    fn started_pool(&self) -> Option<&Pool> {
+        match &self.own_pool {
+            Some(p) => Some(p),
+            None => started_pool(),
+        }
+    }
+
     fn read_buffer_size(&self) -> usize {
         self.cfg.read_buffer_size.max(16)
     }
@@ -386,9 +535,11 @@ impl ServerInner {
     }
 
     fn start_request(&self, st: &mut ConnState) {
+        let now = Instant::now();
+        st.read_at = Some(now);
         if !self.cfg.read_timeout.is_zero() {
             st.inner
-                .set_read_deadline(Some(Instant::now() + self.cfg.read_timeout));
+                .set_read_deadline(Some(now + self.cfg.read_timeout));
         } else if !self.cfg.idle_timeout.is_zero() && st.request_num > 0 {
             st.inner.set_read_deadline(None);
         }
@@ -536,9 +687,11 @@ impl ServerInner {
         {
             let server = self.clone();
             let p = poller.clone();
-            crate::sync::spawn("http-poller", move || p.run(&server));
+            crate::sync::spawn("http-poller", move || server.run_poller(&p));
         }
+        let tid = mark_thread(&self.phases.accept_thread);
         let res = self.accept_loop(&listener, &wake);
+        unmark_thread(&self.phases.accept_thread, tid);
         drop(listener);
         self.accept_running.store(false, Ordering::SeqCst);
         poller.wake();
@@ -558,11 +711,17 @@ impl ServerInner {
             let poller = Arc::new(Poller::new()?);
             *current = Some(poller.clone());
             let server = self.clone();
-            crate::sync::spawn("http-poller", move || poller.run(&server));
+            crate::sync::spawn("http-poller", move || server.run_poller(&poller));
         }
         drop(current);
         self.accepted(stream, peer_addr);
         Ok(())
+    }
+
+    fn run_poller(self: &Arc<Self>, poller: &Arc<Poller<ConnState>>) {
+        let tid = mark_thread(&self.phases.poller_thread);
+        poller.run(self);
+        unmark_thread(&self.phases.poller_thread, tid);
     }
 
     fn accept_loop(self: &Arc<Self>, listener: &TcpListener, wake: &WakePipe) -> io::Result<()> {
@@ -624,6 +783,7 @@ impl ServerInner {
     }
 
     fn accepted(self: &Arc<Self>, stream: std::net::TcpStream, remote: SocketAddr) {
+        self.phases.accepted.fetch_add(1, Ordering::Relaxed);
         configure_accepted(&stream);
         let local = stream.local_addr().unwrap_or(remote);
         let open = self.open.fetch_add(1, Ordering::SeqCst) + 1;
@@ -655,6 +815,9 @@ impl ServerInner {
             hooked: false,
             parked: (None, None),
             out: None,
+            phase: PhaseMark::new(self.phases.clone(), Phase::Waiting),
+            read_at: None,
+            queued_at: None,
         };
         self.register(st, None, Some(now + NEW_CONN_CLOSABLE_AFTER));
     }
@@ -684,6 +847,11 @@ impl ServerInner {
             return;
         };
         st.parked = (deadline, closable_at);
+        st.phase.set(if st.out.is_some() {
+            Phase::Writing
+        } else {
+            Phase::Waiting
+        });
         if let Err(st) = poller.register(st, deadline, closable_at) {
             self.close_conn(st);
         }
@@ -700,13 +868,16 @@ impl ServerInner {
         self.open.fetch_sub(1, Ordering::SeqCst);
     }
 
-    pub(crate) fn dispatch(self: &Arc<Self>, st: ConnState) {
+    pub(crate) fn dispatch(self: &Arc<Self>, mut st: ConnState) {
         let server = self.clone();
         let reserved = st.reserved;
+        let now = Instant::now();
+        st.queued_at = Some(now);
+        st.phase.set(Phase::Queued);
         let expires = if self.cfg.queue_timeout.is_zero() {
             None
         } else {
-            Some(Instant::now() + self.cfg.queue_timeout)
+            Some(now + self.cfg.queue_timeout)
         };
         self.pool().submit(
             Box::new(move |turn| server.run_conn(st, &turn)),
@@ -715,7 +886,9 @@ impl ServerInner {
         );
     }
 
-    fn refuse(&self, st: ConnState) {
+    fn refuse(&self, mut st: ConnState) {
+        let picked = Instant::now();
+        let (read, worker_wait) = st.queue_times(picked);
         let mut ctx = RequestCtx::new();
         ctx.response.header.set("Content-Type", "application/json");
         ctx.response.header.set("Retry-After", "1");
@@ -728,12 +901,21 @@ impl ServerInner {
         st.inner
             .set_write_deadline(Some(Instant::now() + REFUSAL_WRITE_WINDOW));
         let mut w = ConnWriter::new(st.inner.clone(), self.cfg.write_buffer_size);
-        let _ = ctx.response.write(&mut w);
-        let _ = w.flush();
+        let wrote = ctx.response.write(&mut w);
+        let flushed = w.flush();
+        if wrote.is_ok() && flushed.is_ok() {
+            self.observe_path(&PathTimes {
+                read,
+                worker_wait,
+                write: picked.elapsed(),
+                ..PathTimes::default()
+            });
+        }
         self.close_conn(st);
     }
 
-    fn run_conn(self: &Arc<Self>, st: ConnState, turn: &Turn) {
+    fn run_conn(self: &Arc<Self>, mut st: ConnState, turn: &Turn) {
+        st.phase.set(Phase::Serving);
         if turn.expired {
             self.refuse(st);
             return;
@@ -831,6 +1013,10 @@ impl ServerInner {
             }
         }
         let close_after = out.close_after;
+        self.observe_path(&PathTimes {
+            write: out.write_from.elapsed(),
+            ..out.times
+        });
         drop(out);
         if close_after {
             self.close_conn(st);
@@ -906,6 +1092,8 @@ impl ServerInner {
         );
         let read_buffer_size = self.read_buffer_size();
         loop {
+            let begin = Instant::now();
+            let (queued_read, worker_wait) = st.queue_times(begin);
             st.request_num += 1;
             let first_request = st.request_num == 1;
             let hooked = st.hooked;
@@ -979,7 +1167,20 @@ impl ServerInner {
             }
             ctx.start(st.request_num);
 
+            metrics::slot_wait_take();
+            let handler_from = Instant::now();
             (self.cfg.handler)(&mut ctx);
+            let handler_to = Instant::now();
+            let slot_wait = metrics::slot_wait_take();
+            let times = PathTimes {
+                read: queued_read.saturating_add(handler_from.saturating_duration_since(begin)),
+                worker_wait,
+                slot_wait,
+                handler: handler_to
+                    .saturating_duration_since(handler_from)
+                    .saturating_sub(slot_wait),
+                write: Duration::ZERO,
+            };
 
             if ctx.is_head() {
                 ctx.response.skip_body = true;
@@ -1041,6 +1242,8 @@ impl ServerInner {
                                 sent: 0,
                                 close_after: connection_close,
                                 timeout: write_timeout,
+                                times,
+                                write_from: handler_to,
                                 _hold: hold,
                             });
                             return Outcome::Writing(st);
@@ -1057,6 +1260,10 @@ impl ServerInner {
                         }
                     }
                 }
+                self.observe_path(&PathTimes {
+                    write: handler_to.elapsed(),
+                    ..times
+                });
                 if connection_close {
                     return Outcome::Close(st);
                 }
@@ -1076,6 +1283,7 @@ impl ServerInner {
                 st.inner.set_read_deadline(None);
                 st.inner.set_write_deadline(None);
                 self.open.fetch_sub(1, Ordering::SeqCst);
+                st.phase.leave();
                 guard.counted.set(false);
                 let mut hc = HijackConn::new(st.inner.clone(), buffered);
                 h(&mut ctx, &mut hc);

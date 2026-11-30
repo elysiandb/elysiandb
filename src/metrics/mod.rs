@@ -5,6 +5,7 @@ mod cpu_other;
 mod cpu_unix;
 pub mod histogram;
 pub mod overview;
+pub mod path;
 pub mod prometheus;
 pub mod sampler;
 pub mod series;
@@ -24,10 +25,11 @@ pub use overview::{
     RUST_VERSION, Routes, RuntimeInfo, Traffic, auth_mode, current_details, current_instance,
     current_overview,
 };
+pub use path::{PathTimes, current_thread_id, observe_http_path, slot_wait_add, slot_wait_take};
 pub use prometheus::prometheus;
 pub use sampler::{
-    BackupSample, DiskSample, EngineSample, HookCacheSample, Moment, SeriesResponse, Source,
-    Sources, reset, series, set_sources, start, stop, tick,
+    BackupSample, DiskSample, EngineSample, HookCacheSample, HttpPathSample, Moment,
+    SeriesResponse, Source, Sources, reset, series, set_sources, start, stop, tick,
 };
 pub use series::{NUM_SERIES, Number, Point, SERIES_NAMES, Series, series_names};
 pub use status::{

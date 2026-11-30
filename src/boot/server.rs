@@ -14,6 +14,7 @@ use crate::httpd::{
 use crate::httprouter::Router;
 use crate::kv;
 use crate::log::{self, Logger};
+use crate::metrics::HttpPathSample;
 use crate::routing;
 use crate::security;
 use crate::storage;
@@ -265,6 +266,26 @@ pub fn stop_http(timeout: Duration) {
         let nanos = i64::try_from(timeout.as_nanos()).unwrap_or(i64::MAX);
         let err = format!("timed out after {}", crate::gocompat::time::Duration(nanos));
         HTTP_LOG.warn("http requests still running at shutdown", kv!["err" => err]);
+    }
+}
+
+pub fn http_path() -> HttpPathSample {
+    let Some(srv) = HTTP_SERVER.lock().clone() else {
+        return HttpPathSample::default();
+    };
+    let view = srv.path_view();
+    let count = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
+    HttpPathSample {
+        conns_waiting: view.waiting,
+        conns_queued: view.queued,
+        conns_serving: view.serving,
+        conns_writing: view.writing,
+        accepted: view.accepted,
+        worker_queued: count(view.pool.ordinary_queue),
+        worker_reserved_queued: count(view.pool.reserved_queue),
+        worker_busy: count(view.pool.busy),
+        accept_thread: view.accept_thread,
+        poller_thread: view.poller_thread,
     }
 }
 
