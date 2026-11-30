@@ -1,4 +1,8 @@
-use elysiandb::api;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use elysiandb::api::{self, Guard};
+use elysiandb::globals;
 use elysiandb::hook::{self, Hook};
 
 use super::{entity, fmt_field, obj, s, setup, write};
@@ -94,4 +98,96 @@ fn dotted_filters_reach_plain_nested_objects() {
     }
     assert_eq!(fmt_field(&e, "ids"), "d1");
     assert_eq!(fmt_field(&e, "n"), "1");
+}
+
+const NESTED_ROWS: usize = 16_400;
+
+const NESTED_SCRIPT: &str = r#"function postRead(ctx) {
+  var spin = 0
+  for (var j = 0; j < 400000; j++) { spin += j % 7 }
+  var tag = ctx.entity.id
+  var rows = ctx.query("item", {})
+  var total = 0
+  for (var i = 0; i < rows.length; i++) {
+    if (rows[i].tag !== tag) { total += rows[i].v || 0 }
+  }
+  ctx.entity.total = total
+  ctx.entity.spin = spin
+}"#;
+
+#[test]
+fn nested_reads_finish() {
+    let _s = setup(true);
+    hook::init_hooks();
+    hook::set_folds_enabled(true);
+    api::create_entity_type(b"item").expect("create item");
+    for i in 0..NESTED_ROWS {
+        write(
+            "item",
+            obj(vec![
+                ("id", s(&format!("i{i:05}"))),
+                ("tag", s("t")),
+                ("v", elysiandb::gocompat::json::Value::Number(1.0)),
+            ]),
+        );
+    }
+
+    let mut h = chain_hook("nested", 1, NESTED_SCRIPT);
+    h.entity = "nested".to_string();
+    hook::create_hook(&mut h).expect("nested hook");
+
+    let before = hook::folds();
+    let out = hook::apply_post_read_hooks_for_entity("", "nested", &entity(r#"{"id":"w0"}"#));
+    assert_eq!(fmt_field(&out, "total"), NESTED_ROWS.to_string());
+    let warmed = hook::folds();
+    assert!(
+        warmed.full_passes > before.full_passes,
+        "the script should run on the view, stats {warmed:?}"
+    );
+
+    let size = 1.max((3 * globals::procs()).div_ceil(8));
+    let holder = Guard::new(Some(Instant::now() + Duration::from_secs(40)), None);
+    let held: Vec<_> = (1..size)
+        .map(|_| api::acquire_hook_lane(Some(&holder)).expect("hold a place"))
+        .collect();
+
+    let last = api::acquire_hook_lane(Some(&holder)).expect("hold the last place");
+    struct FoldsBack;
+    impl Drop for FoldsBack {
+        fn drop(&mut self) {
+            hook::set_folds_enabled(true);
+        }
+    }
+    let back = FoldsBack;
+    hook::set_folds_enabled(false);
+    let probe = hook::Request::new("")
+        .with_guard(Arc::new(Guard::new(
+            Some(Instant::now() + Duration::from_secs(30)),
+            None,
+        )))
+        .post_read("nested", &entity(r#"{"id":"p0"}"#));
+    drop(back);
+    drop(last);
+    assert_eq!(
+        fmt_field(&probe, "total"),
+        "<nil>",
+        "the script should need a place of its own"
+    );
+
+    let guard = Arc::new(Guard::new(
+        Some(Instant::now() + Duration::from_secs(30)),
+        None,
+    ));
+    let out = hook::Request::new("")
+        .with_guard(guard.clone())
+        .post_read("nested", &entity(r#"{"id":"m1"}"#));
+    drop(held);
+
+    assert_eq!(guard.err(), None);
+    assert_eq!(fmt_field(&out, "total"), NESTED_ROWS.to_string());
+    let after = hook::folds();
+    assert!(
+        after.full_passes > warmed.full_passes,
+        "the read should run on the view, stats {after:?}"
+    );
 }
