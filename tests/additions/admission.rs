@@ -170,7 +170,7 @@ impl Drop for Released {
 }
 
 fn slow_requests(raw: &[u8]) -> bool {
-    raw.starts_with(b"GET /slow") || raw.starts_with(b"POST /slow")
+    raw.starts_with(b"GET /slow") || raw.starts_with(b"POST /slow") || admission_route(raw)
 }
 
 fn one_permit() -> usize {
@@ -200,7 +200,7 @@ fn start(
             return;
         }
         let uri = String::from_utf8_lossy(ctx.request.header.request_uri()).into_owned();
-        if uri.starts_with("/slow") {
+        if uri.starts_with("/slow") || uri.starts_with("/api/query") {
             h.serve(uri.clone());
         }
         ctx.set_body_string(&uri);
@@ -562,6 +562,53 @@ fn test_the_admission_queue_is_bounded_in_bytes() {
     for conn in &mut waiting {
         assert_eq!(read_reply(conn).status, "HTTP/1.1 200 OK");
     }
+}
+
+fn post_chunked_query(s: &Running) -> TcpStream {
+    let mut conn = s.connect();
+    conn.write_all(
+        b"POST /api/query HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+    )
+    .expect("send a chunked query");
+    conn
+}
+
+#[test]
+fn test_a_chunked_query_is_admitted_when_a_permit_is_free() {
+    let _serial = crate::serial();
+    let heavy = Heavy::new();
+    let _released = Released(heavy.clone());
+    let s = server(&heavy, one_permit, Duration::from_secs(60));
+
+    let mut conn = post_chunked_query(&s);
+    wait_for("the chunked query is admitted", || heavy.entered() == 1);
+    heavy.release_all();
+    let reply = read_reply(&mut conn);
+    assert_eq!(reply.status, "HTTP/1.1 200 OK");
+    assert_eq!(reply.body(), "/api/query");
+}
+
+#[test]
+fn test_a_chunked_query_never_waits_for_admission() {
+    let _serial = crate::serial();
+    let heavy = Heavy::new();
+    let _released = Released(heavy.clone());
+    let s = server(&heavy, one_permit, Duration::from_secs(60));
+
+    let mut first = s.send("/slow?n=held");
+    wait_for("the first heavy request is admitted", || {
+        heavy.entered() == 1
+    });
+
+    let mut conn = post_chunked_query(&s);
+    let reply = read_reply(&mut conn);
+    assert_eq!(reply.status, "HTTP/1.1 503 Service Unavailable");
+    assert_eq!(reply.body(), "refused");
+    assert_eq!(s.queued(), 0);
+    assert_eq!(heavy.entered(), 1);
+
+    heavy.release_all();
+    assert_eq!(read_reply(&mut first).status, "HTTP/1.1 200 OK");
 }
 
 fn route(line: &str) -> bool {
