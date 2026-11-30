@@ -22,7 +22,7 @@ use super::indexkey::{
 };
 use super::indexmeta::IndexMeta;
 use super::trigram::{STALE_SEARCH_SLACK, diff_grams, search_grams, update_postings};
-use super::warm::{Warm, pick_old};
+use super::warm::Warm;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Slot {
@@ -448,7 +448,7 @@ impl<'a> Draft<'a> {
         }
 
         let old_doc = match &old {
-            Some(o) => match pick_old(warm.as_ref(), o, self.r.gen_) {
+            Some(o) => match self.e.warmed_doc(warm.as_ref(), o, self.r.gen_) {
                 Some(d) => d,
                 None => self.e.decode_old(o),
             },
@@ -473,7 +473,7 @@ impl<'a> Draft<'a> {
         }
 
         let old_doc = if self.needs_decode() {
-            match pick_old(warm.as_ref(), &old, self.r.gen_) {
+            match self.e.warmed_doc(warm.as_ref(), &old, self.r.gen_) {
                 Some(d) => d,
                 None => self.e.decode_old(&old),
             }

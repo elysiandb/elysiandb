@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::gocompat::json::Value;
 
@@ -23,13 +23,6 @@ impl Warm {
     }
 }
 
-pub(crate) fn pick_old(warm: Option<&Warm>, s: &Slot, gen_: u64) -> Option<DocRef> {
-    match warm {
-        Some(w) if w.valid(s, gen_) => Some(w.doc.clone()),
-        _ => None,
-    }
-}
-
 pub(crate) fn quietly(f: impl FnOnce()) {
     let _ = catch_unwind(AssertUnwindSafe(f));
 }
@@ -40,9 +33,23 @@ pub(crate) struct WarmDoc<'a> {
     pub(crate) new: Option<&'a Value>,
 }
 
+struct Clear<'a>(&'a AtomicBool);
+
+impl Drop for Clear<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 impl Engine {
+    pub(crate) fn warmed_doc(&self, warm: Option<&Warm>, s: &Slot, gen_: u64) -> Option<DocRef> {
+        let w = warm.filter(|w| w.valid(s, gen_))?;
+        let _ = self.cache.get(s.lsn);
+        Some(w.doc.clone())
+    }
+
     pub(crate) fn warm_old(&self, s: &Slot, gen_: u64) -> Option<Warm> {
-        let doc = match self.cache.get(s.lsn) {
+        let doc = match self.cache.peek(s.lsn) {
             Some(b) => decode_doc(&b),
             None => decode_doc(&self.journal().read_value(s.loc).ok()?),
         };
@@ -118,6 +125,7 @@ impl Engine {
         if !b.lagging.load(Ordering::SeqCst) || b.warming.swap(true, Ordering::AcqRel) {
             return;
         }
+        let _clear = Clear(&b.warming);
 
         let mut keys: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
         {
@@ -151,8 +159,6 @@ impl Engine {
                 }
             }
         });
-
-        b.warming.store(false, Ordering::Release);
     }
 
     pub(crate) fn warm_pass(&self, ent: &Entity, pass: u64) -> BTreeMap<u32, Warm> {

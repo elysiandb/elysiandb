@@ -514,6 +514,75 @@ fn a_failed_read_while_warming_falls_back_to_the_read_under_the_lock() {
     }
 }
 
+fn cache_counts(e: &Engine) -> (i64, i64) {
+    let s = e.stats();
+    (s.value_cache_hits, s.value_cache_misses)
+}
+
+fn counted(e: &Engine, f: impl FnOnce()) -> (i64, i64) {
+    let (hits, misses) = cache_counts(e);
+    f();
+    let (h, m) = cache_counts(e);
+    (h - hits, m - misses)
+}
+
+#[test]
+fn warming_leaves_the_value_cache_counters_as_before() {
+    let dir = TempDir::new();
+    let gate = ReadGate::new();
+    let mut opts = gated_options(dir.path(), &gate, false);
+    opts.cache_bytes = 64 << 20;
+    let e = open(&opts);
+    for id in ["x", "y", "z"] {
+        put(&e, b"t", &tagged(id, "old", 1.0));
+    }
+    put(&e, b"plain", &tagged("p", "old", 1.0));
+    for spec in specs() {
+        e.ensure_index(b"t", &spec);
+    }
+    wait_ready(&e, b"t", &specs());
+
+    assert_eq!(
+        counted(&e, || delete(&e, b"t", "x")),
+        (1, 0),
+        "an indexed delete of a cached document looks it up once"
+    );
+    assert_eq!(
+        counted(&e, || put(&e, b"t", &tagged("y", "new", 2.0))),
+        (0, 1),
+        "an indexed rewrite drops the old value from the cache before it looks it up"
+    );
+    assert_eq!(
+        counted(&e, || put(&e, b"t", &tagged("w", "new", 2.0))),
+        (0, 0),
+        "a new document looks nothing up"
+    );
+    assert_eq!(
+        counted(&e, || delete(&e, b"plain", "p")),
+        (0, 0),
+        "a delete without index or watch looks nothing up"
+    );
+    let _ = e.close();
+
+    let (_dir, gate, _opts, e) = seeded(false);
+    assert_eq!(
+        counted(&e, || delete(&e, b"t", "d0001")),
+        (0, 1),
+        "an indexed delete of a cold document misses once"
+    );
+    assert_eq!(
+        counted(&e, || run_held_delete(
+            &e,
+            &gate,
+            LOG_FOLDER,
+            tagged("x", "two", 2.0)
+        )),
+        (0, 2),
+        "a rewrite and a delete that falls back each miss once"
+    );
+    let _ = e.close();
+}
+
 struct Lcg(u64);
 
 impl Lcg {
