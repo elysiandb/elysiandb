@@ -14,6 +14,7 @@ const WAIT_LIMIT: Duration = Duration::from_secs(10);
 const SLOT_WAIT: Duration = Duration::from_millis(5);
 const IDLE_GAP: Duration = Duration::from_millis(100);
 const QUEUE_TIMEOUT: Duration = Duration::from_millis(50);
+const LARGE_BODY: usize = 32 << 20;
 
 type Collected = Arc<Mutex<Vec<PathTimes>>>;
 
@@ -60,6 +61,10 @@ fn handler(gate: Arc<Gate>) -> impl Fn(&mut RequestCtx) + Send + Sync + 'static 
         }
         if path == b"/block" {
             gate.wait();
+        }
+        if path == b"/large" {
+            ctx.set_body(vec![b'x'; LARGE_BODY]);
+            return;
         }
         if path == b"/hijack" {
             let gate = gate.clone();
@@ -294,5 +299,52 @@ fn hijacked_connection_leaves_the_connection_states() {
         (v.waiting, v.queued, v.serving, v.writing) == (0, 0, 0, 0)
     });
     assert_states_add_up(&ts.server);
+    ts.stop();
+}
+
+#[test]
+fn deferred_write_is_timed_until_the_poller_sends_the_last_byte() {
+    let (mut ts, seen, _gate) = server(0, Duration::ZERO);
+    let mut conn = ts.connect();
+    let sent = Instant::now();
+    conn.write_all(&get("/large")).expect("write");
+    wait_until("an answer left to the poller", || {
+        view(&ts.server).writing == 1
+    });
+    assert_states_add_up(&ts.server);
+    assert!(seen.lock().is_empty(), "the write is not over yet");
+
+    let _ = conn.set_read_timeout(Some(WAIT_LIMIT));
+    let mut got = 0usize;
+    let mut head = Vec::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut body_from = None;
+    loop {
+        let n = conn.read(&mut buf).expect("read");
+        assert!(n > 0, "closed after {got} bytes");
+        got += n;
+        if body_from.is_none() {
+            head.extend_from_slice(&buf[..n]);
+            body_from = head
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map(|p| p + 4);
+        }
+        if body_from.is_some_and(|b| got >= b + LARGE_BODY) {
+            break;
+        }
+    }
+    let rtt = sent.elapsed();
+
+    let times = collected(&seen, 1)[0];
+    assert!(times.write > Duration::ZERO, "{times:?}");
+    assert!(total(&times) <= rtt, "{times:?} longer than {rtt:?}");
+    wait_until("the connection back to waiting", || {
+        let v = view(&ts.server);
+        v.writing == 0 && v.waiting == 1
+    });
+    assert_states_add_up(&ts.server);
+
+    drop(conn);
     ts.stop();
 }
