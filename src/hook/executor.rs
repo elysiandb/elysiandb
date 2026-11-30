@@ -282,6 +282,14 @@ pub(crate) fn query_version(target: &str, filters: &Filters, bypass_acl: bool) -
     version
 }
 
+fn inline_guard(run: &Arc<Guard>) -> Guard {
+    let probe = run.clone();
+    let mut g = Guard::until(None, run.deadline);
+    g.abandoned = Some(Box::new(move || probe.stopped()));
+    g.unmetered = true;
+    g
+}
+
 pub(crate) fn query_key(target: &str, owner: &str, filters: &Filters) -> Vec<u8> {
     let mut key = Vec::with_capacity(target.len() + owner.len() + 32);
     key.extend_from_slice(target.as_bytes());
@@ -325,13 +333,18 @@ impl Request {
             filters.clone(),
             self.inner.username.clone(),
         );
-        let mut bound = Guard::until(Some(guard.clone()), None);
-        bound.unmetered = true;
+        let inline = version
+            .is_empty()
+            .then(|| (inline_guard(guard), guard.clone()));
         let got = RESULTS.get(
             &key,
             &version,
-            Some(&bound),
-            Box::new(move |prev, g| build_result(&t, &f, &owner, bypass_acl, g, prev)),
+            Some(guard),
+            Box::new(move |prev| match &inline {
+                Some((bound, run)) => build_result(&t, &f, &owner, bypass_acl, Some(bound), prev)
+                    .map_err(|e| run.err().unwrap_or(e)),
+                None => build_result(&t, &f, &owner, bypass_acl, None, prev),
+            }),
         );
         let (res, hit) = match got {
             Ok(v) => v,
