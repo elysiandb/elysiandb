@@ -39,6 +39,7 @@ pub struct Guard {
     pub abandoned: Option<AbandonedProbe>,
     pub admitted: bool,
     pub laned: bool,
+    pub(crate) unmetered: bool,
     parent: Option<Arc<Guard>>,
     err: OnceLock<GuardError>,
     reserved: AtomicI64,
@@ -83,6 +84,10 @@ impl Guard {
     }
 
     pub fn charge(&self, n: i64) -> Result<(), GuardError> {
+        if self.unmetered {
+            return Ok(());
+        }
+
         let r = self.root();
         if n <= 0 || memory::REQUESTS.limit() <= 0 {
             return Ok(());
@@ -112,6 +117,10 @@ impl Guard {
     }
 
     pub fn reserve(&self, n: i64) -> Result<(), GuardError> {
+        if self.unmetered {
+            return Ok(());
+        }
+
         let r = self.root();
         if memory::REQUESTS.limit() <= 0 {
             return Ok(());

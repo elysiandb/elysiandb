@@ -243,8 +243,9 @@ const REFUSED_FOR: Duration = Duration::from_secs(30);
 
 static OVERSIZED: Throttle = Throttle::new(Duration::from_secs(60));
 
-pub(crate) type BuildFn =
-    Box<dyn FnOnce(Option<Arc<QueryResult>>) -> Result<QueryResult, GuardError> + Send>;
+pub(crate) type BuildFn = Box<
+    dyn FnOnce(Option<Arc<QueryResult>>, Option<&Guard>) -> Result<QueryResult, GuardError> + Send,
+>;
 
 impl ResultCache {
     fn lookup(&self, key: &[u8], version: &str) -> Option<Arc<QueryResult>> {
@@ -355,7 +356,7 @@ impl ResultCache {
     ) -> Result<(Arc<QueryResult>, bool), GuardError> {
         ensure_init();
         if version.is_empty() {
-            let res = build(None)?;
+            let res = build(None, guard)?;
             return Ok((Arc::new(res), false));
         }
 
@@ -424,7 +425,7 @@ impl ResultCache {
             st.items.get(key).map(|it| it.res.clone())
         };
 
-        let mut out: Result<Arc<QueryResult>, GuardError> = match build(prev) {
+        let mut out: Result<Arc<QueryResult>, GuardError> = match build(prev, None) {
             Ok(mut res) => {
                 res.version = version.to_string();
                 Ok(Arc::new(res))

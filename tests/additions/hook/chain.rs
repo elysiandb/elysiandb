@@ -375,3 +375,43 @@ fn crossing_filters_finish() {
     assert_eq!(err, None, "the reader should not run out of time");
     assert!(got, "the reader should get the last hook place");
 }
+
+#[test]
+fn crossing_filters_charge_nothing_to_the_request() {
+    use elysiandb::memory;
+
+    struct Budget;
+    impl Drop for Budget {
+        fn drop(&mut self) {
+            memory::configure(0);
+        }
+    }
+
+    let _s = crossing_setup();
+    let mut h = chain_hook(
+        "plain",
+        1,
+        r#"function postRead(ctx) {
+  ctx.entity.n = ctx.query("item", { "author.name": { eq: "n" } }).length
+}"#,
+    );
+    h.entity = "plain".to_string();
+    hook::create_hook(&mut h).expect("plain hook");
+
+    let _budget = Budget;
+    memory::configure(1 << 40);
+    let before = memory::REQUESTS.used();
+    let guard = Arc::new(Guard::new(
+        Some(Instant::now() + Duration::from_secs(30)),
+        None,
+    ));
+    let out = hook::Request::new("")
+        .with_guard(guard.clone())
+        .post_read("plain", &entity(r#"{"id":"m"}"#));
+    let after = memory::REQUESTS.used();
+    guard.release_memory();
+
+    assert_eq!(guard.err(), None);
+    assert_eq!(fmt_field(&out, "n"), CROSSING_ROWS.to_string());
+    assert_eq!(after, before, "the hook query should charge nothing");
+}

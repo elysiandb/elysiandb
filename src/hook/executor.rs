@@ -325,11 +325,13 @@ impl Request {
             filters.clone(),
             self.inner.username.clone(),
         );
+        let mut bound = Guard::until(Some(guard.clone()), None);
+        bound.unmetered = true;
         let got = RESULTS.get(
             &key,
             &version,
-            Some(guard),
-            Box::new(move |prev| build_result(&t, &f, &owner, bypass_acl, None, prev)),
+            Some(&bound),
+            Box::new(move |prev, g| build_result(&t, &f, &owner, bypass_acl, g, prev)),
         );
         let (res, hit) = match got {
             Ok(v) => v,
