@@ -157,6 +157,10 @@ pub fn write_refusal() -> Option<ariane::Error> {
     None
 }
 
+pub fn refuses_deletes() -> bool {
+    CURRENT.load_full().is_some_and(|e| e.refuses_deletes())
+}
+
 pub fn note_refused_write() {
     if let Some(e) = CURRENT.load_full() {
         e.note_refused_write();

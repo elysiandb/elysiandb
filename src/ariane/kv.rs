@@ -282,6 +282,10 @@ impl Engine {
         if self.closed.load(Ordering::SeqCst) {
             return false;
         }
+        if self.refuses_deletes() {
+            let _ = self.refuse(self.write_refusal().unwrap_or(Error::WriteFailed));
+            return false;
+        }
 
         let mut sh = self.kv.shard(key).write();
         let Some(entry) = sh.get(key) else {
@@ -313,6 +317,9 @@ impl Engine {
     pub fn kv_reset(&self) -> Result<(), BoxError> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(Box::new(Error::Closed));
+        }
+        if self.refuses_deletes() {
+            return Err(self.refuse(self.write_refusal().unwrap_or(Error::WriteFailed)));
         }
 
         let mut guards = self.kv.lock_all();

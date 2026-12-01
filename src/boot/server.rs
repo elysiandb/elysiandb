@@ -73,13 +73,15 @@ pub fn changes_data(ctx: &RequestCtx) -> bool {
 
 pub fn refuse_writes_without_disk(next: Handler) -> Handler {
     Arc::new(move |ctx: &mut RequestCtx| {
-        if !changes_data(ctx) {
+        let reset = ctx.is_post() && ctx.path() == b"/reset";
+        if !changes_data(ctx) && !reset {
             next(ctx);
             return;
         }
 
+        let deletes = ctx.is_delete() || reset;
         if let Some(err) = storage::write_refusal()
-            && !ctx.is_delete()
+            && (!deletes || storage::refuses_deletes())
         {
             storage::note_refused_write();
             send_refused_write(ctx, err);
