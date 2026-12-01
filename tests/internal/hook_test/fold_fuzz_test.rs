@@ -87,7 +87,33 @@ impl ScriptGen<'_> {
             if i >= bound {
                 break;
             }
-            match self.intn(6) {
+            match self.intn(9) {
+                8 => {
+                    let name = format!("v{}", self.locals.len());
+                    let e = self.expr(2);
+                    let f = ["a", "b", "c", "group"][self.intn(4)];
+                    let op = ["<", ">", "<=", "!=="][self.intn(4)];
+                    b.push_str(&format!("    var {name} = {e}\n"));
+                    b.push_str(&format!("    if (p.{f} {op} month) {{ continue }}\n"));
+                    b.push_str(&format!("    total += {name}\n"));
+                    self.locals.push(name);
+                }
+                6 => {
+                    let f = ["a", "b", "c", "group"][self.intn(4)];
+                    let free = ["month", "ctx.entity.key"][self.intn(2)];
+                    if self.intn(2) == 0 {
+                        b.push_str(&format!("    if (p.{f} !== {free}) {{ continue }}\n"));
+                    } else {
+                        b.push_str(&format!("    if ({free} !== p.{f}) {{ continue }}\n"));
+                    }
+                }
+                7 => {
+                    let f = ["a", "b", "c", "group"][self.intn(4)];
+                    let e = self.expr(1);
+                    b.push_str(&format!(
+                        "    if (p.{f} !== month) {{ if ({e}) {{ continue }} }} else {{ count++ }}\n"
+                    ));
+                }
                 0 => {
                     let name = format!("v{}", self.locals.len());
                     let e = self.expr(2);
@@ -123,7 +149,13 @@ impl ScriptGen<'_> {
 
     fn script(&mut self, filter: &str) -> String {
         self.locals.clear();
-        let body = self.body();
+        let mut body = self.body();
+        if self.intn(4) == 0 {
+            let f = ["a", "b", "c", "group"][self.intn(4)];
+            let free = ["month", "ctx.entity.key"][self.intn(2)];
+            let e = self.expr(1);
+            body.push_str(&format!("    if (p.{f} === {free}) {{ total += {e} }}\n"));
+        }
         format!(
             r#"function first(s) {{
   var parts = s.split("-")
@@ -189,12 +221,23 @@ fn regular_doc(r: &mut Rand, id: &str) -> Map {
     doc
 }
 
-fn run_both(script: &str, id: &str) -> (String, String) {
+const PARENTS: [&str; 8] = [
+    r#"{"id":"2026-03","adjust":2.5,"key":"x"}"#,
+    r#"{"id":"2026-04","adjust":2.5,"key":10}"#,
+    r#"{"id":"10","adjust":2.5,"key":"10"}"#,
+    r#"{"id":"","adjust":2.5,"key":true}"#,
+    r#"{"id":"G1","adjust":2.5,"key":null}"#,
+    r#"{"id":"g1","adjust":2.5}"#,
+    r#"{"id":"x","adjust":2.5,"key":0}"#,
+    r#"{"id":"é-x","adjust":2.5,"key":"2026-03"}"#,
+];
+
+fn run_both(script: &str, parent: &str) -> (String, String) {
     let run = |enabled: bool| -> String {
         hook::reset_output_memo();
         hook::set_folds_enabled(enabled);
 
-        let out = entity(&format!(r#"{{"id":"{id}","adjust":2.5}}"#));
+        let out = entity(parent);
         let res = hook::apply_post_read_script("", script, &out, true);
         hook::set_folds_enabled(true);
         if res.is_err() {
@@ -227,11 +270,13 @@ fn fold_matches_the_script_on_random_scripts() {
                 locals: Vec::new(),
             }
             .script(f);
-            let (fast, slow) = run_both(&script, "2026-03");
-            assert!(
-                fast == slow,
-                "{label}: fold {fast:?}, script {slow:?}\n{script}"
-            );
+            for parent in PARENTS {
+                let (fast, slow) = run_both(&script, parent);
+                assert!(
+                    fast == slow,
+                    "{label} {parent}: fold {fast:?}, script {slow:?}\n{script}"
+                );
+            }
         }
     };
 
@@ -254,11 +299,13 @@ fn fold_matches_the_script_on_random_scripts() {
     let scripts = make2(&mut r, &filters, 30);
     for round in 0..60 {
         for script in &scripts {
-            let (fast, slow) = run_both(script, "2026-03");
-            assert!(
-                fast == slow,
-                "round {round}: fold {fast:?}, script {slow:?}\n{script}"
-            );
+            for parent in [PARENTS[round % 8], PARENTS[(round + 3) % 8]] {
+                let (fast, slow) = run_both(script, parent);
+                assert!(
+                    fast == slow,
+                    "round {round} {parent}: fold {fast:?}, script {slow:?}\n{script}"
+                );
+            }
         }
 
         let id = format!("d{:04}", r.intn(400));
