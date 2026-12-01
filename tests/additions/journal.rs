@@ -625,6 +625,54 @@ fn journal_flush_fails_while_storage_fails() {
 }
 
 #[test]
+fn journal_counts_held_bytes() {
+    let tmp = TempDir::new();
+    let fs = FaultyFs::new();
+    let opts = journal::Options {
+        mode: journal::Mode::Write,
+        fs: Some(Arc::new(fs.clone())),
+        ..journal::Options::default()
+    };
+    let j = journal::open(tmp.path(), opts).unwrap_or_else(|err| panic!("{err}"));
+    j.start();
+    let write = |key: String| {
+        let t = j
+            .append(&mut [record(&key, b"value")])
+            .unwrap_or_else(|err| panic!("{err}"));
+        t.wait().unwrap_or_else(|err| panic!("{err}"));
+    };
+    let check = |what: &str| {
+        let (counted, held) = j.held_bytes();
+        assert_eq!(counted, held, "{what}");
+        held
+    };
+
+    for i in 0..20 {
+        write(format!("a{i}"));
+    }
+    assert!(check("after writes") > 0);
+
+    j.flush_written().unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(check("after a sync"), 0);
+
+    for i in 0..20 {
+        write(format!("b{i}"));
+    }
+    assert!(check("before a failure") > 0);
+    fs.st.fail_next.store(1, Ordering::SeqCst);
+    assert!(j.flush_written().is_err(), "the storage error is reported");
+    check("after a failure");
+
+    wait_for("the recovery", || j.failure().is_none());
+    check("after the recovery");
+    for i in 0..20 {
+        write(format!("c{i}"));
+    }
+    assert!(check("after the recovery and writes") > 0);
+    j.close().unwrap_or_else(|err| panic!("{err}"));
+}
+
+#[test]
 fn journal_keeps_expiring_keys_while_storage_fails() {
     let tmp = TempDir::new();
     let fs = FaultyFs::new();

@@ -76,6 +76,7 @@ struct State {
     attempts: u64,
     closed: bool,
     held: Vec<Arc<Chunk>>,
+    held_len: usize,
     rewrite: bool,
     failures: u64,
 }
@@ -184,6 +185,7 @@ pub fn open(dir: &Path, mut opts: Options) -> Result<Arc<Journal>, FsError> {
             pending_len: 0,
             write_err: None,
             held: Vec::new(),
+            held_len: 0,
             rewrite: false,
             failures: 0,
             attempts: 0,
@@ -523,7 +525,11 @@ impl Journal {
     fn sync_dirty(&self) -> Result<(), BoxError> {
         let _sync = self.sync_mu.lock();
 
-        let kept = std::mem::take(&mut self.mu.lock().held);
+        let kept = {
+            let mut st = self.mu.lock();
+            st.held_len = 0;
+            std::mem::take(&mut st.held)
+        };
         match self.flush_files() {
             Ok(()) => {
                 self.done.notify_all();
@@ -537,6 +543,7 @@ impl Journal {
                 let mut st = self.mu.lock();
                 let mut again = kept;
                 again.append(&mut st.held);
+                st.held_len = 0;
                 let len = bytes_of(&again);
                 again.append(&mut st.pending);
                 st.pending = again;
@@ -588,6 +595,12 @@ impl Journal {
     #[doc(hidden)]
     pub fn flush_written(&self) -> Result<(), BoxError> {
         self.sync_dirty()
+    }
+
+    #[doc(hidden)]
+    pub fn held_bytes(&self) -> (usize, usize) {
+        let st = self.mu.lock();
+        (st.held_len, bytes_of(&st.held))
     }
 
     pub fn failure(&self) -> Option<BoxError> {
@@ -670,14 +683,6 @@ impl Journal {
         }
     }
 
-    fn wait_for_room(&self) {
-        let mut st = self.mu.lock();
-        while bytes_of(&st.held) > HELD_HARD_LIMIT && !st.closed && !self.stop.is_stopped() {
-            self.sync_kick.kick();
-            st = self.done.wait_until(st, Instant::now() + HELD_WAIT).0;
-        }
-    }
-
     fn fail_attempt(&self, err: Option<BoxError>) -> BoxError {
         let mut st = self.mu.lock();
         st.attempts += 1;
@@ -715,10 +720,12 @@ impl Journal {
     }
 
     fn write_once(&self) -> Result<(), BoxError> {
-        self.wait_for_room();
-
         let (chunks, target, pending_len, again, seen) = {
             let mut st = self.mu.lock();
+            while st.held_len > HELD_HARD_LIMIT && !st.closed && !self.stop.is_stopped() {
+                self.sync_kick.kick();
+                st = self.done.wait_until(st, Instant::now() + HELD_WAIT).0;
+            }
             if st.pending.is_empty() {
                 let again = st.rewrite;
                 drop(st);
@@ -766,6 +773,7 @@ impl Journal {
                 drop(st);
                 return Err(self.fail_attempt(None));
             }
+            st.held_len += bytes_of(&chunks);
             st.held.extend(chunks.iter().cloned());
         }
 
@@ -891,11 +899,12 @@ impl Journal {
         }
 
         let end = (u64::from(loc.segment) << 32) | u64::from(loc.offset.wrapping_add(loc.length));
-        if end > self.flushed.load(Ordering::SeqCst) || self.degraded.load(Ordering::SeqCst) {
+        let degraded = self.degraded.load(Ordering::SeqCst);
+        if end > self.flushed.load(Ordering::SeqCst) || degraded {
             let st = self.mu.lock();
-            let found = copy_from_chunks(&mut out, loc, &st.held)
-                || copy_from_chunks(&mut out, loc, &st.pending)
-                || copy_from_chunks(&mut out, loc, &st.inflight);
+            let found = copy_from_chunks(&mut out, loc, &st.pending)
+                || copy_from_chunks(&mut out, loc, &st.inflight)
+                || (degraded && copy_from_chunks(&mut out, loc, &st.held));
             drop(st);
             if found {
                 return Ok(out);
