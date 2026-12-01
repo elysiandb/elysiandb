@@ -75,6 +75,10 @@ struct State {
     write_err: Option<Arc<dyn StdError + Send + Sync>>,
     attempts: u64,
     closed: bool,
+    held: Vec<Arc<Chunk>>,
+    held_len: usize,
+    rewrite: bool,
+    failures: u64,
 }
 
 #[derive(Default)]
@@ -91,8 +95,10 @@ pub struct Journal {
 
     mu: Mutex<State>,
     done: Condvar,
+    room: Condvar,
     started: AtomicBool,
     flushed: AtomicU64,
+    degraded: AtomicBool,
 
     kick: Signal,
     stop: Stop,
@@ -136,6 +142,14 @@ fn shared(err: &Arc<dyn StdError + Send + Sync>) -> BoxError {
     Box::new(SharedError(err.clone()))
 }
 
+const HELD_LIMIT: u64 = 8 << 20;
+pub const HELD_HARD_LIMIT: usize = 64 << 20;
+const HELD_WAIT: Duration = Duration::from_millis(100);
+
+fn bytes_of(chunks: &[Arc<Chunk>]) -> usize {
+    chunks.iter().map(|c| c.data.len()).sum()
+}
+
 pub fn segment_name(id: u32) -> String {
     format!("{id:06}{SEGMENT_SUFFIX}")
 }
@@ -171,12 +185,18 @@ pub fn open(dir: &Path, mut opts: Options) -> Result<Arc<Journal>, FsError> {
             written: 0,
             pending_len: 0,
             write_err: None,
+            held: Vec::new(),
+            held_len: 0,
+            rewrite: false,
+            failures: 0,
             attempts: 0,
             closed: false,
         }),
         done: Condvar::new(),
+        room: Condvar::new(),
         started: AtomicBool::new(false),
         flushed: AtomicU64::new(0),
+        degraded: AtomicBool::new(false),
         kick: Signal::new(),
         stop: Stop::new(),
         threads: Mutex::new(Vec::new()),
@@ -466,13 +486,88 @@ impl Journal {
 
         self.signal();
         self.wait_written(target)?;
+        let seen = self.wait_recovered()?;
 
-        self.sync_dirty()
+        self.sync_dirty()?;
+
+        let st = self.mu.lock();
+        if st.failures != seen
+            && let Some(e) = &st.write_err
+        {
+            return Err(shared(e));
+        }
+
+        Ok(())
+    }
+
+    fn wait_recovered(&self) -> Result<u64, BoxError> {
+        let mut st = self.mu.lock();
+        let start = st.attempts;
+        while st.rewrite && !st.closed {
+            if st.attempts > start
+                && let Some(e) = &st.write_err
+            {
+                return Err(shared(e));
+            }
+            drop(st);
+            self.signal();
+            st = self.mu.lock();
+            if !st.rewrite || st.closed {
+                break;
+            }
+            st = self.done.wait_until(st, Instant::now() + HELD_WAIT).0;
+        }
+
+        match (&st.write_err, st.rewrite) {
+            (Some(e), true) => Err(shared(e)),
+            _ => Ok(st.failures),
+        }
     }
 
     fn sync_dirty(&self) -> Result<(), BoxError> {
         let _sync = self.sync_mu.lock();
 
+        let (kept, full) = {
+            let mut st = self.mu.lock();
+            let full = st.held_len > HELD_HARD_LIMIT;
+            st.held_len = 0;
+            (std::mem::take(&mut st.held), full)
+        };
+        match self.flush_files() {
+            Ok(()) => {
+                if full {
+                    self.room.notify_all();
+                }
+                Ok(())
+            }
+            Err(e) => {
+                if let Some(hook) = &self.opts.on_write_error {
+                    hook(&*e);
+                }
+                let err: Arc<dyn StdError + Send + Sync> = Arc::from(e);
+                let mut st = self.mu.lock();
+                let mut again = kept;
+                again.append(&mut st.held);
+                st.held_len = 0;
+                let len = bytes_of(&again);
+                again.append(&mut st.pending);
+                st.pending = again;
+                st.pending_len += len;
+                st.write_err = Some(err.clone());
+                st.rewrite = true;
+                st.failures = st.failures.wrapping_add(1);
+                self.degraded.store(true, Ordering::SeqCst);
+                self.done.notify_all();
+                self.room.notify_all();
+                drop(st);
+                self.signal();
+
+                Err(Box::new(SharedError(err)))
+            }
+        }
+    }
+
+    fn flush_files(&self) -> Result<(), BoxError> {
         let (mut ids, files) = {
             let mut f = self.files.write();
             let mut ids = Vec::with_capacity(f.dirty.len());
@@ -503,6 +598,17 @@ impl Journal {
         }
     }
 
+    #[doc(hidden)]
+    pub fn flush_written(&self) -> Result<(), BoxError> {
+        self.sync_dirty()
+    }
+
+    #[doc(hidden)]
+    pub fn held_bytes(&self) -> (usize, usize) {
+        let st = self.mu.lock();
+        (st.held_len, bytes_of(&st.held))
+    }
+
     pub fn failure(&self) -> Option<BoxError> {
         self.mu.lock().write_err.as_ref().map(shared)
     }
@@ -518,12 +624,17 @@ impl Journal {
     }
 
     fn note_written(&self, n: u64) {
-        if self.opts.mode == Mode::Sync || self.opts.sync_bytes <= 0 {
+        if self.opts.mode == Mode::Sync {
             return;
         }
 
+        let every = if self.opts.sync_bytes > 0 {
+            self.opts.sync_bytes as u64
+        } else {
+            HELD_LIMIT
+        };
         let unsynced = self.unsynced.load(Ordering::Relaxed) + n;
-        if unsynced < self.opts.sync_bytes as u64 {
+        if unsynced < every {
             self.unsynced.store(unsynced, Ordering::Relaxed);
             return;
         }
@@ -550,14 +661,14 @@ impl Journal {
             }
 
             if self.stop.is_stopped() {
-                let _ = self.write_once();
+                self.write_last();
                 return;
             }
 
             if self.write_once().is_err() {
                 backoff = (backoff * 2).clamp(Duration::from_millis(50), Duration::from_secs(2));
                 if self.stop.wait_timeout(backoff) {
-                    let _ = self.write_once();
+                    self.write_last();
                     return;
                 }
                 self.signal();
@@ -569,10 +680,64 @@ impl Journal {
         }
     }
 
+    fn write_last(&self) {
+        if let Err(err) = self.write_once() {
+            crate::log::error(
+                "cannot flush the log at shutdown",
+                crate::kv!["component" => "storage", "err" => crate::log::display(&err)],
+            );
+        }
+    }
+
+    fn fail_attempt(&self, err: Option<BoxError>) -> BoxError {
+        let mut st = self.mu.lock();
+        st.attempts += 1;
+        st.inflight.clear();
+        self.done.notify_all();
+        match err {
+            Some(err) => err,
+            None => match &st.write_err {
+                Some(e) => shared(e),
+                None => Box::new(Error::Closed),
+            },
+        }
+    }
+
+    fn recover_empty(&self) -> Result<(), BoxError> {
+        let seen = self.mu.lock().failures;
+        if let Err(err) = self.sync_dirty() {
+            return Err(self.fail_attempt(Some(err)));
+        }
+
+        let mut st = self.mu.lock();
+        st.attempts += 1;
+        let recovered = st.failures == seen && st.pending.is_empty();
+        if recovered {
+            st.rewrite = false;
+            st.write_err = None;
+            self.degraded.store(false, Ordering::SeqCst);
+        }
+        self.done.notify_all();
+        drop(st);
+        if !recovered {
+            self.signal();
+        }
+        Ok(())
+    }
+
     fn write_once(&self) -> Result<(), BoxError> {
-        let (chunks, target, pending_len) = {
+        let (chunks, target, pending_len, again, seen) = {
             let mut st = self.mu.lock();
+            while st.held_len > HELD_HARD_LIMIT && !st.closed && !self.stop.is_stopped() {
+                self.sync_kick.kick();
+                st = self.room.wait_until(st, Instant::now() + HELD_WAIT).0;
+            }
             if st.pending.is_empty() {
+                let again = st.rewrite;
+                drop(st);
+                if again {
+                    return self.recover_empty();
+                }
                 return Ok(());
             }
 
@@ -581,53 +746,85 @@ impl Journal {
             let target = st.appended;
             let pending_len = st.pending_len;
             st.pending_len = 0;
-            (chunks, target, pending_len)
+            (chunks, target, pending_len, st.rewrite, st.failures)
         };
 
-        let mut res = self.write_chunks(&chunks);
-        if res.is_ok() && self.opts.mode == Mode::Sync {
-            res = self.sync_dirty();
-        }
-        if res.is_ok() {
-            self.note_written(pending_len as u64);
+        if let Err(e) = self.write_chunks(&chunks) {
+            if let Some(hook) = &self.opts.on_write_error {
+                hook(&*e);
+            }
+            let mut st = self.mu.lock();
+            st.attempts += 1;
+            st.inflight.clear();
+            let mut pending = chunks;
+            pending.append(&mut st.pending);
+            st.pending = pending;
+            st.pending_len += pending_len;
+            let err: Arc<dyn StdError + Send + Sync> = Arc::from(e);
+            st.write_err = Some(err.clone());
+            self.done.notify_all();
+            drop(st);
+
+            return Err(Box::new(SharedError(err)));
         }
 
-        if let (Err(e), Some(hook)) = (&res, &self.opts.on_write_error) {
-            hook(&**e);
+        {
+            let mut st = self.mu.lock();
+            if st.failures != seen {
+                let len = bytes_of(&chunks);
+                let mut pending = chunks;
+                pending.append(&mut st.pending);
+                st.pending = pending;
+                st.pending_len += len;
+                drop(st);
+                return Err(self.fail_attempt(None));
+            }
+            st.held_len += bytes_of(&chunks);
+            st.held.extend(chunks.iter().cloned());
+        }
+
+        let synced = self.opts.mode == Mode::Sync || again;
+        if synced && let Err(err) = self.sync_dirty() {
+            return Err(self.fail_attempt(Some(err)));
+        }
+
+        if !synced {
+            self.note_written(pending_len as u64);
         }
 
         let mut st = self.mu.lock();
         st.attempts += 1;
-        match res {
-            Err(e) => {
-                st.inflight.clear();
-                let mut pending = chunks;
-                pending.append(&mut st.pending);
-                st.pending = pending;
-                st.pending_len += pending_len;
-                let err: Arc<dyn StdError + Send + Sync> = Arc::from(e);
-                st.write_err = Some(err.clone());
-                self.done.notify_all();
-                drop(st);
-
-                Err(Box::new(SharedError(err)))
-            }
-            Ok(()) => {
-                st.inflight.clear();
-                st.written = target;
-                st.write_err = None;
-                if let Some(last) = chunks.last() {
-                    self.flushed.store(
-                        (u64::from(last.segment) << 32)
-                            | u64::from(last.offset.wrapping_add(last.data.len() as u32)),
-                        Ordering::SeqCst,
-                    );
-                }
-                self.done.notify_all();
-
-                Ok(())
-            }
+        st.inflight.clear();
+        if synced && st.failures != seen {
+            self.done.notify_all();
+            return Err(match &st.write_err {
+                Some(e) => shared(e),
+                None => Box::new(Error::Closed),
+            });
         }
+        st.written = target;
+        if synced && again && st.failures == seen {
+            st.rewrite = false;
+        }
+        if !st.rewrite {
+            st.write_err = None;
+            self.degraded.store(false, Ordering::SeqCst);
+        }
+        if let Some(last) = chunks.last() {
+            self.flushed.store(
+                (u64::from(last.segment) << 32)
+                    | u64::from(last.offset.wrapping_add(last.data.len() as u32)),
+                Ordering::SeqCst,
+            );
+        }
+        self.done.notify_all();
+        drop(st);
+
+        if synced {
+            self.note_written(pending_len as u64);
+        }
+
+        Ok(())
     }
 
     fn write_chunks(&self, chunks: &[Arc<Chunk>]) -> Result<(), BoxError> {
@@ -717,10 +914,12 @@ impl Journal {
         }
 
         let end = (u64::from(loc.segment) << 32) | u64::from(loc.offset.wrapping_add(loc.length));
-        if end > self.flushed.load(Ordering::SeqCst) {
+        let degraded = self.degraded.load(Ordering::SeqCst);
+        if end > self.flushed.load(Ordering::SeqCst) || degraded {
             let st = self.mu.lock();
             let found = copy_from_chunks(&mut out, loc, &st.pending)
-                || copy_from_chunks(&mut out, loc, &st.inflight);
+                || copy_from_chunks(&mut out, loc, &st.inflight)
+                || (degraded && copy_from_chunks(&mut out, loc, &st.held));
             drop(st);
             if found {
                 return Ok(out);
@@ -749,6 +948,7 @@ impl Journal {
         if loc.length == 0
             || loc.length as usize > w.buf.len()
             || end > self.flushed.load(Ordering::SeqCst)
+            || self.degraded.load(Ordering::SeqCst)
         {
             return self.read_value(loc).map(Cow::Owned);
         }
@@ -1113,6 +1313,7 @@ impl Journal {
                 err = Some(Box::new(Error::UnwrittenAtClose) as BoxError);
             }
             self.done.notify_all();
+            self.room.notify_all();
             (err, st.active)
         };
 
@@ -1162,6 +1363,7 @@ impl Journal {
             st.pending.clear();
             st.pending_len = 0;
             self.done.notify_all();
+            self.room.notify_all();
         }
 
         self.stop_writer();

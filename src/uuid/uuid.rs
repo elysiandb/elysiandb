@@ -29,3 +29,24 @@ pub fn new_v4() -> String {
 
     format(&b)
 }
+
+fn unix_millis() -> u64 {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => u64::try_from(d.as_millis()).unwrap_or(u64::MAX),
+        Err(_) => 0,
+    }
+}
+
+pub fn new_v7() -> String {
+    new_v7_at(unix_millis())
+}
+
+pub fn new_v7_at(unix_ms: u64) -> String {
+    let mut b = random_bytes();
+    let ms = unix_ms & 0xffff_ffff_ffff;
+    b[..6].copy_from_slice(&ms.to_be_bytes()[2..]);
+    b[6] = (b[6] & 0x0f) | 0x70;
+    b[8] = (b[8] & 0x3f) | 0x80;
+
+    format(&b)
+}

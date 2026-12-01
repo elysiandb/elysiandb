@@ -78,7 +78,7 @@ fn perform(r: &Router, method: &str, path: &str) -> bool {
     ctx.init(&req, Some(local_addr()));
     r.handler(&mut ctx);
 
-    !ctx.response.header.peek("X-Elysian-Version").is_empty()
+    r.lookup(method, path.as_bytes(), None).0.is_some()
 }
 
 #[test]
@@ -91,6 +91,17 @@ fn version_wrapper() {
     req.set_request_uri("/x");
     let mut ctx = RequestCtx::new();
     ctx.init(&req, None);
+    h(&mut ctx);
+    if ctx.response.body_bytes() != b"ok" {
+        panic!("body mismatch");
+    }
+    if !ctx.response.header.peek("X-Elysian-Version").is_empty() {
+        panic!("unexpected version header on an unauthenticated request");
+    }
+
+    let mut ctx = RequestCtx::new();
+    ctx.init(&req, None);
+    ctx.set_authenticated();
     h(&mut ctx);
     if ctx.response.body_bytes() != b"ok" {
         panic!("body mismatch");

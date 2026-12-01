@@ -4,7 +4,9 @@ use std::panic::panic_any;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use super::page::{MAX_BYTES, MAX_ENTRIES, MIN_ENTRIES, Page, Ref, Token};
+use super::page::{
+    EDGE_BYTES, EDGE_ENTRIES, MAX_BYTES, MAX_ENTRIES, MIN_ENTRIES, Page, Ref, Token,
+};
 use crate::gocompat::errors::{self, BoxError};
 
 pub trait Loader: Send + Sync {
@@ -348,13 +350,18 @@ impl Tree {
         }
     }
 
-    fn split_if_full(&self, mut c: Owned, replaced: bool) -> (Arc<Ref>, Option<Arc<Ref>>, bool) {
+    fn split_if_full(
+        &self,
+        mut c: Owned,
+        replaced: bool,
+        edge: bool,
+    ) -> (Arc<Ref>, Option<Arc<Ref>>, bool) {
         let cp = c.page();
         if !cp.full() {
             return (c.finish(), None, replaced);
         }
 
-        let right = cp.split(self.owner());
+        let right = cp.split(self.owner(), edge);
 
         (c.finish(), Some(self.fresh(right)), replaced)
     }
@@ -370,13 +377,19 @@ impl Tree {
             return (t, false);
         };
 
-        let (r, split, replaced) = self.put_at(root, key, val);
+        let (r, split, replaced) = self.put_at(root, key, val, true);
         t.root = Some(self.grow(r, split));
 
         (t, replaced)
     }
 
-    fn put_at(&self, r: &Arc<Ref>, key: &[u8], val: &[u8]) -> (Arc<Ref>, Option<Arc<Ref>>, bool) {
+    fn put_at(
+        &self,
+        r: &Arc<Ref>,
+        key: &[u8],
+        val: &[u8],
+        edge: bool,
+    ) -> (Arc<Ref>, Option<Arc<Ref>>, bool) {
         let p = self.fetch(r);
         if p.leaf {
             let (i, found) = p.search(key);
@@ -391,12 +404,13 @@ impl Tree {
             cp.insert_val(i, val);
             cp.total += 1;
 
-            return self.split_if_full(c, false);
+            return self.split_if_full(c, false, edge);
         }
 
         let i = p.child_index(key);
         let child = p.kids[i].clone();
-        let (kid, split, replaced) = self.put_at(&child, key, val);
+        let last = edge && i + 1 == p.kids.len();
+        let (kid, split, replaced) = self.put_at(&child, key, val, last);
 
         let mut c = self.own(r, p);
         let cp = c.page();
@@ -411,7 +425,7 @@ impl Tree {
         }
         self.link(cp, i, split.as_ref());
 
-        self.split_if_full(c, replaced)
+        self.split_if_full(c, replaced, edge)
     }
 
     pub fn upsert<F>(&self, key: &[u8], f: F) -> Tree
@@ -432,13 +446,19 @@ impl Tree {
             return t;
         };
 
-        let (r, split, _) = self.upsert_at(root, key, f);
+        let (r, split, _) = self.upsert_at(root, key, f, true);
         t.root = Some(self.grow(r, split));
 
         t
     }
 
-    fn upsert_at<F>(&self, r: &Arc<Ref>, key: &[u8], f: F) -> (Arc<Ref>, Option<Arc<Ref>>, bool)
+    fn upsert_at<F>(
+        &self,
+        r: &Arc<Ref>,
+        key: &[u8],
+        f: F,
+        edge: bool,
+    ) -> (Arc<Ref>, Option<Arc<Ref>>, bool)
     where
         F: FnOnce(Option<&mut [u8]>) -> UpsertOut,
     {
@@ -461,12 +481,13 @@ impl Tree {
                 cp.total += 1;
             }
 
-            return self.split_if_full(c, found);
+            return self.split_if_full(c, found, edge);
         }
 
         let i = p.child_index(key);
         let child = p.kids[i].clone();
-        let (kid, split, found) = self.upsert_at(&child, key, f);
+        let last = edge && i + 1 == p.kids.len();
+        let (kid, split, found) = self.upsert_at(&child, key, f, last);
 
         if Arc::ptr_eq(&kid, &child) && split.is_none() && found && self.owns(&p) {
             return (r.clone(), None, true);
@@ -485,7 +506,7 @@ impl Tree {
         }
         self.link(cp, i, split.as_ref());
 
-        self.split_if_full(c, found)
+        self.split_if_full(c, found, edge)
     }
 
     pub fn update<F>(&self, key: &[u8], f: F) -> (Tree, bool)
@@ -496,7 +517,7 @@ impl Tree {
             return (self.clone(), false);
         };
 
-        let (r, split, found) = self.update_at(root, key, f);
+        let (r, split, found) = self.update_at(root, key, f, true);
         if !found {
             return (self.clone(), false);
         }
@@ -507,7 +528,13 @@ impl Tree {
         (t, true)
     }
 
-    fn update_at<F>(&self, r: &Arc<Ref>, key: &[u8], f: F) -> (Arc<Ref>, Option<Arc<Ref>>, bool)
+    fn update_at<F>(
+        &self,
+        r: &Arc<Ref>,
+        key: &[u8],
+        f: F,
+        edge: bool,
+    ) -> (Arc<Ref>, Option<Arc<Ref>>, bool)
     where
         F: FnOnce(&mut [u8]) -> UpsertOut,
     {
@@ -524,12 +551,13 @@ impl Tree {
                 cp.set_val(i, &next);
             }
 
-            return self.split_if_full(c, true);
+            return self.split_if_full(c, true, edge);
         }
 
         let i = p.child_index(key);
         let child = p.kids[i].clone();
-        let (kid, split, found) = self.update_at(&child, key, f);
+        let last = edge && i + 1 == p.kids.len();
+        let (kid, split, found) = self.update_at(&child, key, f, last);
         if !found {
             return (r.clone(), None, false);
         }
@@ -544,7 +572,7 @@ impl Tree {
         cp.kids[i] = kid.clone();
         self.link(cp, i, split.as_ref());
 
-        self.split_if_full(c, true)
+        self.split_if_full(c, true, edge)
     }
 
     pub fn delete(&self, key: &[u8]) -> (Tree, bool) {
@@ -651,10 +679,15 @@ impl Tree {
 
         let (a, b) = if i < j { (i, j) } else { (j, i) };
 
+        let (entries, bytes) = if b + 1 == c.kids.len() {
+            (EDGE_ENTRIES, EDGE_BYTES)
+        } else {
+            (MAX_ENTRIES, MAX_BYTES)
+        };
         let left = self.fetch(&c.kids[a]);
         let right = self.fetch(&c.kids[b]);
-        if left.len() + right.len() > MAX_ENTRIES
-            || left.keys.len() + left.vals.len() + right.keys.len() + right.vals.len() > MAX_BYTES
+        if left.len() + right.len() > entries
+            || left.keys.len() + left.vals.len() + right.keys.len() + right.vals.len() > bytes
         {
             return;
         }

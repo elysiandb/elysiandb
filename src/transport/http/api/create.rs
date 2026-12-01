@@ -89,7 +89,7 @@ fn owner_fields(username: &[u8]) -> ByteFields {
 fn ensure_id(data: &mut Map) {
     let has_id = matches!(data.get("id"), Some(Value::String(id)) if !id.is_empty());
     if !has_id {
-        data.insert("id".to_string(), Value::String(uuid::new_v4()));
+        data.insert("id".to_string(), Value::String(uuid::new_v7()));
     }
 }
 

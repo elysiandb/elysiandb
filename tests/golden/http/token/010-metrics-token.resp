@@ -3,7 +3,6 @@ Server: ElysianDB
 Date: <DATE>
 Content-Type: text/plain; version=0.0.4; charset=utf-8
 Content-Length: <LEN>
-X-Elysian-Version: <VER>
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 Referrer-Policy: no-referrer

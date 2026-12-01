@@ -13,7 +13,7 @@ pub use storage::{
     get_json_by_key_no_copy, get_key_expiration, hooks, key_has_expired, list_json_keys, list_keys,
     load_db, load_json_db, note_refused_write, open, options, page_cache_bytes, parse_document_key,
     put_json_value, put_key_value, put_key_value_with_expiration, put_key_value_with_ttl,
-    refused_writes, release_indexes, reset_store, set_hooks, value_cache_bytes, wake_indexes,
-    write_json_db, write_refusal, write_store_db, write_to_db,
+    refused_writes, refuses_deletes, release_indexes, reset_store, set_hooks, value_cache_bytes,
+    wake_indexes, write_json_db, write_refusal, write_store_db, write_to_db,
 };
 pub use wildcard::match_glob;

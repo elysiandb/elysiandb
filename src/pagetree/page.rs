@@ -21,6 +21,8 @@ fn written_page(msg: &str) {
 pub(super) const MAX_ENTRIES: usize = 64;
 pub(super) const MIN_ENTRIES: usize = 16;
 pub(super) const MAX_BYTES: usize = 8 << 10;
+pub(super) const EDGE_ENTRIES: usize = MAX_ENTRIES * 3 / 4;
+pub(super) const EDGE_BYTES: usize = MAX_BYTES * 3 / 4;
 
 const MAX_VARINT_LEN64: usize = 10;
 
@@ -460,8 +462,25 @@ impl Page {
             || (self.keys.len() + self.vals.len() > MAX_BYTES && self.len() > 2)
     }
 
-    pub(super) fn split(&mut self, owner: u64) -> Page {
-        let mid = self.len() / 2;
+    fn prefix_bytes(&self, n: usize) -> usize {
+        let vals = if self.leaf { self.voff[n] } else { 0 };
+        (self.koff[n] + vals) as usize
+    }
+
+    fn edge_cut(&self) -> usize {
+        let mut n = 1;
+        while n < EDGE_ENTRIES && n + 1 < self.len() && self.prefix_bytes(n + 1) <= EDGE_BYTES {
+            n += 1;
+        }
+        n
+    }
+
+    pub(super) fn split(&mut self, owner: u64, edge: bool) -> Page {
+        let mid = if edge {
+            self.edge_cut()
+        } else {
+            self.len() / 2
+        };
         let mut right = Page::blank(self.leaf, owner);
 
         let kmid = self.koff[mid];

@@ -33,11 +33,8 @@ fn health_does_not_require_credentials() {
 
         let resp = s.must_do(200, "GET", "/health", "", &[]);
         let got = resp.header("X-Elysian-Version");
-        if got != globals::version() {
-            panic!(
-                "{mode}: expected X-Elysian-Version {:?}, got {got:?}",
-                globals::version()
-            );
+        if !got.is_empty() {
+            panic!("{mode}: expected no X-Elysian-Version on /health, got {got:?}");
         }
 
         s.must_do(401, "GET", "/api/book", "", &[]);
@@ -49,10 +46,10 @@ fn version_header_reports_build_version() {
     let _restore = VersionGuard(None);
     globals::set_version(Some("1.2.3-test".to_string()));
 
-    let s = start_api_server(None);
+    let s = start_admin_session(None);
 
     let got = s
-        .must_do(200, "GET", "/health", "", &[])
+        .must_do(200, "GET", "/api/book", "", &[])
         .header("X-Elysian-Version");
     if got != "1.2.3-test" {
         panic!("expected the injected version, got {got:?}");

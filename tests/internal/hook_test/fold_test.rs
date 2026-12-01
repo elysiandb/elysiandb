@@ -192,7 +192,7 @@ fn budget_fold_answers_like_the_script() {
     }
 
     let before = hook::folds();
-    compare_budget(36, "initial");
+    compare_budget(120, "initial");
     let got = hook::folds();
     assert!(
         got.full_passes != before.full_passes,
@@ -213,7 +213,10 @@ fn budget_fold_answers_like_the_script() {
             }
         }
 
-        compare_budget(6, &format!("round {round}"));
+        compare_budget(
+            if round % 10 == 9 { 120 } else { 48 },
+            &format!("round {round}"),
+        );
     }
 
     let stats = hook::folds();

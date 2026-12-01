@@ -878,6 +878,10 @@ impl Engine {
         self.journal().flush()
     }
 
+    pub fn refuses_deletes(&self) -> bool {
+        self.journal().failure().is_some()
+    }
+
     #[doc(hidden)]
     pub fn smoothing_counters(&self) -> SmoothingCounters {
         SmoothingCounters {
@@ -1114,7 +1118,7 @@ impl Engine {
         let mut nr = (*r).clone();
         let mut indexes = (*r.indexes).clone();
         if r.slots.is_empty() {
-            indexes.insert(key, Index::ready(spec.clone(), Tree::default()));
+            indexes.insert(key, Index::ready(spec.clone(), self.new_tree()));
             nr.indexes = Arc::new(indexes);
             ent.root.store(Arc::new(nr));
             return true;

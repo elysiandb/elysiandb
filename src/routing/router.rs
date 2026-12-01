@@ -126,8 +126,14 @@ pub fn version(next: Handler) -> Handler {
         }
 
         next(ctx);
-        ctx.response
-            .header
-            .add("X-Elysian-Version", globals::version());
+        if sends_version(ctx) {
+            ctx.response
+                .header
+                .add("X-Elysian-Version", globals::version());
+        }
     })
+}
+
+fn sends_version(ctx: &RequestCtx) -> bool {
+    ctx.authenticated()
 }

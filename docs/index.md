@@ -105,7 +105,7 @@ Every key added after 0.2.4 is optional. Their defaults keep the 0.2.4 answers, 
 | **store.folder**                     | Path where data is persisted to disk. One ElysianDB process at a time can open it (see Storage engine internals) |
 | **store.shards**                     | Number of shards of the KV keys and of the write locks (rounded up to a power of two) |
 | **store.flushIntervalSeconds**       | Period of the checkpoints, and of the log writes when crash recovery is off. `0` writes only at `/save`, `SAVE` and shutdown |
-| **store.crashRecovery.enabled**      | Writes each change to the log before answering, so that it survives a `kill -9`. On when the key is not set |
+| **store.crashRecovery.enabled**      | Writes each change to the log before answering, so that it survives a `kill -9` (see Durability). On when the key is not set |
 | **store.crashRecovery.maxLogMB**     | Log written since the last checkpoint that triggers a new checkpoint                  |
 | **store.durability**                 | `default`, or `fsync` to sync the log once per group of writes, so that acknowledged writes survive a power cut |
 | **store.minFreeDiskMB**              | Free disk space under which writes are refused (see Degraded cases below). `0` (default) means 64, `-1` turns the check off |
@@ -249,7 +249,7 @@ The status is `healthy`, `warning` or `critical`, with these problems:
 | Code | Severity | Condition |
 | ---- | -------- | --------- |
 | `flush_failing` | critical | The last checkpoint failed |
-| `recovery_write_failing` | critical | A log write failed in the last 5 minutes, for example on a full disk. The writers wait, unanswered, until the write succeeds: no change is acknowledged before it is in the log |
+| `recovery_write_failing` | critical | A log write failed in the last 5 minutes, for example on a full disk. The write in progress is answered with an error and the next ones are refused until the log write succeeds: no change is acknowledged before it is in the log. Keep the server running while it is raised (see Degraded cases) |
 | `error_rate_high` | warning | More than 1 % of at least 20 HTTP requests answered `5xx` over 5 minutes |
 | `latency_high` | warning | p95 above `log.slowRequestMs` over 5 minutes |
 | `hook_failing` | warning | A hook script failed in the last 5 minutes |
@@ -286,7 +286,7 @@ The memory budget adds `memory_budget_bytes`, `memory_live_bytes` (memory alloca
 ## REST API
 
 ElysianDB automatically exposes REST endpoints per entity. Entities are inferred from the URL.
-(All HTTP requests return a `X-Elysian-Version` header with the version the binary was built with, see Versioning below)
+`X-Elysian-Version` is sent on responses to requests that passed authentication, and on every API response when authentication is disabled. `/health`, `/ready`, `/api/security/login`, and `/metrics` when it is read with the Prometheus token, do not send it. Administrators can read the version from `GET /monitoring/overview`, and from `GET /stats` when `stats.enabled` is set.
 For some requests, there is a `X-Elysian-Cache` header with values : `HIT` or `MISS`
 
 ### CRUD Operations
@@ -326,6 +326,8 @@ For some requests, there is a `X-Elysian-Cache` header with values : `HIT` or `M
 | `GET`    | `/api/acl/<user_name>`                    | Retrieve ACL for username and all entity types              |
 | `PUT`    | `/api/acl/<user_name>/<entity>`           | Update ACL for username and entity type                     |
 | `PUT`    | `/api/acl/<user_name>/<entity>/default`   | restore default ACL for username and entity type            |
+
+When a document is created without an `id`, including a nested sub-entity, the server generates a UUID v7 (RFC 9562, 36 lowercase characters). It starts with its creation time, so generated ids sort roughly by creation date, but that order is not guaranteed, and in an entity that holds older UUID v4 ids, sorting by id interleaves old and new ids.
 
 ### Entity Types
 
@@ -677,19 +679,20 @@ This section describes Ariane, the ElysianDB storage engine (`engine.name: inter
 
 | Setting | Guarantee |
 | ------- | --------- |
-| `store.crashRecovery.enabled: true`, or not set | A change is written to the log before the answer: it survives a `kill -9`, not a power cut |
-| `store.crashRecovery.enabled: false` | Changes are written in the background every `store.flushIntervalSeconds`: up to that window is lost in a crash |
+| `store.crashRecovery.enabled: true`, or not set | A change is written to the log before the answer: it survives a `kill -9`, not a power cut. While a disk error on the log lasts, stopping the server has the effect of a power cut (see Degraded cases) |
+| `store.crashRecovery.enabled: false` | Changes are written in the background every `store.flushIntervalSeconds`: a crash loses what was not written yet, up to that window while the disk answers |
 | `store.durability: fsync` | The log is synced once per group of writes before the answer: it survives a power cut |
 | `POST /save`, TCP `SAVE` | Writes a checkpoint and syncs it, without blocking other requests |
 
-A change is acknowledged only once the log has accepted it. Every file the engine writes goes through one durability layer (log segments, page segments, `MANIFEST` and the key-value checkpoint), which syncs a file before the directory entry that names it and names a new file only once it is complete. Its tests cut the power at every single write, sync and rename of a workload with checkpoints and compaction, and check that every acknowledged write is there after the restart; they also damage, truncate or remove each kind of file, fill the disk, and restart the engine many times in a row.
+With `store.crashRecovery.enabled` on, a change is acknowledged only once the log has accepted it. Every file the engine writes goes through one durability layer (log segments, page segments, `MANIFEST` and the key-value checkpoint), which syncs a file before the directory entry that names it and names a new file only once it is complete. Its tests cut the power at every single write, sync and rename of a workload with checkpoints and compaction, and check that every acknowledged write is there after the restart; they also damage, truncate or remove each kind of file, fill the disk, and restart the engine many times in a row.
 
 What each case gives:
 
 | Event | `store.crashRecovery.enabled` | With `store.durability: fsync` too |
 | ----- | ------------------------------ | ---------------------------------- |
-| `kill -9`, at any moment (mass insert, checkpoint, compaction, backup, migration, cleaning, shutdown) | No confirmed write lost, no corruption, automatic recovery | Same |
+| `kill -9`, at any moment while the disk answers (mass insert, checkpoint, compaction, backup, migration, cleaning, shutdown) | No confirmed write lost, no corruption, automatic recovery | Same |
 | Power cut | No corruption, automatic recovery; the last confirmed writes that were not synced yet are lost (the log is synced in the background every 8 MB) | No confirmed write lost, no corruption, automatic recovery |
+| Stop of the server (`kill -9`, `SIGTERM`, restart) during a disk error on the log | Same as a power cut | No confirmed write lost, no corruption, automatic recovery |
 
 With `fsync`, concurrent writers share one sync, which covers all of them: its cost does not grow with the number of requests, even on a mechanical disk, but each write waits for one sync. Files are synced before the directory entry that names them, and the directory is synced after each rename.
 
@@ -722,7 +725,7 @@ The API cache keeps its own limit, `api.cache.maxMB` (128 MB by default), and re
 
 **One process per folder.** The engine locks `elysiandb.lock` in the data folder. A second process on the same folder, `elysiandb backup` on the folder of a running server for example, stops with an error.
 
-**Shutdown.** On `SIGTERM`, ElysianDB stops accepting requests, lets the requests in flight finish (up to 5 seconds), writes the log, then writes a last checkpoint for up to 3 seconds. It therefore leaves within the 10 seconds that `docker stop` gives it. When the checkpoint cannot finish in time, a `WARN` says so and the next start replays the log without any loss.
+**Shutdown.** On `SIGTERM`, ElysianDB stops accepting requests, lets the requests in flight finish (up to 5 seconds), writes the log, then writes a last checkpoint for up to 3 seconds. It therefore leaves within the 10 seconds that `docker stop` gives it. When the checkpoint cannot finish in time, a `WARN` says so and the next start replays the log, which is already written, without any loss. When the log itself cannot be written, an `ERROR` `cannot flush the log at shutdown` says so: it happens during a disk error on the log, when the server should be kept running (see Degraded cases).
 
 **Starting.** A start reads the last checkpoint, then replays the log written since. The log is bounded: a checkpoint starts at `store.crashRecovery.maxLogMB`, and another one follows at once if the log reaches twice that value, or 256 MB when that is more. The index changes of a replay are grouped like those of a mass insert, so the duration of a start follows the size of this log, not the volume of the data. The logs announce it: `replaying the log` with the size and an estimate, `log replay in progress` every 5 seconds, `log replayed` with the duration, and `ready to serve` with the total. `GET /health` answers `503` until then, for at most 5 minutes while the hook views are computed for the first time.
 
@@ -730,12 +733,14 @@ The API cache keeps its own limit, `api.cache.maxMB` (128 MB by default), and re
 
 | Case | Behaviour |
 | ---- | --------- |
-| Free space under `store.minFreeDiskMB`, or the disk answers that it is full | Writes that add data are refused with `507` `{"error":"disk full"}` and `Retry-After: 30`, TCP answers `ERR`, an `ERROR` is logged and `refused_writes_rps` counts them. Reads, queries and deletions are served, since deleting is how space comes back. Writes resume by themselves once the space is back |
-| Disk error on the log | Writes are refused with `503` `{"error":"storage write failed"}` and `Retry-After: 30`, an `ERROR` is logged, reads are served and the log write is retried until it succeeds |
+| Free space under `store.minFreeDiskMB` | Writes that add data are refused with `507` `{"error":"disk full"}` and `Retry-After: 30`, TCP answers `ERR`, an `ERROR` is logged and `refused_writes_rps` counts them. Reads, queries and deletions are served, since deleting is how space comes back. Writes resume by themselves once the space is back |
+| Disk error on the log, including a disk that answers that it is full | Writes and deletions are refused with `503` `{"error":"storage write failed"}`, or with `507` `{"error":"disk full"}` when the disk answers that it is full, and `Retry-After: 30`. TCP answers `ERR`, an `ERROR` is logged and the problem `recovery_write_failing` is raised. Reads and queries are served. Since deletions are refused too, space has to be freed on the volume itself. The log write is retried until it succeeds, then writes resume by themselves. Keep the server running meanwhile (see below) |
 | Failed checkpoint | An `ERROR` is logged and the problem `flush_failing` is raised. Nothing is lost: the data stays in the log and the checkpoint is tried again |
 | Memory at the container limit | With an explicit `store.memory.limitMB`, a budget above 90 % of the limit of the container is lowered to it with a `WARN`, and the process stays within it (see Memory budget) |
 
-A write caught by a full disk while it was being written can be answered `507` and appear after the next start: it is the only uncertainty, never the opposite, a write answered as done that is lost.
+**During a disk error on the log, keep the server running.** Do not stop it, restart it, or let an orchestrator or a supervisor replace it while the problem `recovery_write_failing` is raised. This error does not change the answers of `/health` and `/ready`, since reads are served. Repair the storage instead (free space, quota, volume): the log write is retried by itself, and writes resume without a restart. With the default durability, the last confirmed writes that were not synced yet are held in memory until that retry succeeds, so stopping the server at that point has the effect of a power cut. With `store.durability: fsync`, a stop loses no confirmed write.
+
+A write answered `507` or `503` while it was being written can still appear later, when the disk answers again or after the next start. With `store.crashRecovery.enabled` on, the opposite, a write answered as done that is lost, happens only in two cases, both without `store.durability: fsync`: a power cut, and a stop of the server during a disk error on the log.
 
 
 ---
@@ -1892,7 +1897,7 @@ Accounts, ACLs and hooks have no ACL of their own: every admin can manage all of
 * Passwords are never returned by the API
 * Passwords are hashed using bcrypt with a server-side secret
 * All responses are JSON
-* All endpoints return the `X-Elysian-Version` header
+* `X-Elysian-Version` is sent on responses to requests that passed authentication, and on every API response when authentication is disabled. `/health`, `/ready`, `/api/security/login`, and `/metrics` when it is read with the Prometheus token, do not send it. Administrators can read the version from `GET /monitoring/overview`, and from `GET /stats` when `stats.enabled` is set.
 
 ---
 
@@ -2289,7 +2294,7 @@ Each script is compiled once. Every run gets a fresh JavaScript runtime, as befo
 
 #### Cost of an Aggregate per Document
 
-An aggregation loop that keeps only the rows of the current document (the purchases of a month, the steps of a program) visits only those rows when the `ctx.query` filter holds the match, as an equality on a value of the document. When the match is a condition inside the loop instead, the loop has a single view, and computing it for one document goes through every row of the queried entity:
+An aggregation loop that keeps only the rows of the current document (the purchases of a month, the steps of a program) visits only those rows when the match is an equality on a value of the document. The equality can be in the `ctx.query` filter, or be a condition at the top of the loop, `if (p.field !== value) { continue }` (or `value !== p.field`), where `value` is set before the loop:
 
 ```javascript
 function postRead(ctx) {
@@ -2305,13 +2310,15 @@ function postRead(ctx) {
 }
 ```
 
-This cost is paid when the aggregate is computed cold: the first time, and again after each write that changes its kept result. Until then, the kept result is reused. For a page of N documents over M rows, a cold read goes through N × M rows.
+Inside the loop, the comparison stays the strict one of JavaScript: case and type count, and `null`, a missing field, each number and each boolean get rows of their own. Rows that do not reach such a condition, for example the purchases paid in instalments that the loop matches on a range of months, are grouped by the values of the fields the loop tests: each group is checked once per value of the document, the outcome is kept across writes, and a document only goes through the rows of the groups that apply to it, computing for each row only the values the loop adds. The result is unchanged: the rows are read in the same order, into the same sums, and a script error on a row is raised for the documents that reach it.
+
+The remaining cost is paid when the aggregate is computed cold: the first time, and again after each write that changes its kept result. Until then, the kept result is reused. A loop that reads its own result inside the loop, and the rows tested on too many different values (more than 4,096 groups), still go through every row for each document: for a page of N documents over M rows, a cold read goes through N × M rows. The groups of rows and the kept outcomes count in the share of hook results in the memory budget; when a view grouped this way does not fit, ElysianDB uses a single view for that loop instead, then the loop in JavaScript, with the same results.
 
 The fast forms:
 
-* **An equality in the filter**, when each row belongs to one document only: `ctx.query("purchase", { budget_month: { eq: month }, status: { neq: "cancelled" } })`, then the same loop without the condition. Each document only visits its own rows.
+* **An equality in the filter or at the top of the loop**, when each row belongs to one document only: `ctx.query("purchase", { budget_month: { eq: month }, status: { neq: "cancelled" } })`, then the same loop without the condition, or the loop above. Each document only visits its own rows.
 * **`ctx.group`**, when the aggregate is a count or a sum per value of a field (see Hook Context): one pass serves every document.
-* **One row per document for rows that apply to several documents.** A purchase paid in instalments counts in several months, but its `budget_month` holds only the first one. An equality on `budget_month`, like `ctx.group`, would count it in that month only and drop it from the others. Either keep the condition inside the loop, which stays correct and pays the cost above, or store one row per month it applies to, for example a `spending` entity with one document per instalment, each with its own `budget_month` and `amount`, and query that entity with an equality:
+* **One row per document for rows that apply to several documents.** A purchase paid in instalments counts in several months, but its `budget_month` holds only the first one. An equality on `budget_month` in the filter, like `ctx.group`, would count it in that month only and drop it from the others. Either keep the conditions inside the loop, as above, or store one row per month it applies to, for example a `spending` entity with one document per instalment, each with its own `budget_month` and `amount`, and query that entity with an equality:
 
 ```javascript
 function postRead(ctx) {
@@ -2328,7 +2335,7 @@ function postRead(ctx) {
 }
 ```
 
-Unlike `!==` inside the loop, an equality in the filter follows the `eq` filter: on strings, it ignores case and treats `*` as a wildcard.
+Unlike `!==` inside the loop, an equality in the filter follows the `eq` filter: on strings, it ignores case, treats `*` as a wildcard and compares dates as dates. A value with a wildcard or a date keeps the loop in JavaScript, as described above.
 
 ---
 
@@ -2672,7 +2679,7 @@ The binary embeds the Admin UI found in `adminui/dist` when it is built, or in t
 
 ### Versioning
 
-The version reported by `X-Elysian-Version` and `/stats` is set at build time. `make build`, `make install` and `make server` use `git describe --tags --always --dirty` without its leading `v` (for example `0.1.14` on a release tag, `0.1.14-3-g244e812` three commits later), and `dev` outside a git checkout, from a source archive for example. A plain `cargo build` reports `dev`. To set it yourself, with or without the leading `v`:
+The version returned on authenticated requests in the `X-Elysian-Version` header, and by `/stats`, is set at build time. `make build`, `make install` and `make server` use `git describe --tags --always --dirty` without its leading `v` (for example `0.1.14` on a release tag, `0.1.14-3-g244e812` three commits later), and `dev` outside a git checkout, from a source archive for example. A plain `cargo build` reports `dev`. To set it yourself, with or without the leading `v`:
 
 ```bash
 ELYSIANDB_VERSION=0.4.0 cargo build --release
