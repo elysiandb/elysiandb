@@ -130,6 +130,16 @@ pub(crate) struct EngineCounters {
     pub(crate) live_pages: AtomicI64,
     pub(crate) refused_writes: AtomicI64,
     pub(crate) wall_waits: AtomicI64,
+    pub(crate) braked_writes: AtomicI64,
+    pub(crate) ahead_pages: AtomicI64,
+}
+
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SmoothingCounters {
+    pub ahead_pages: i64,
+    pub braked_writes: i64,
+    pub wall_waits: i64,
 }
 
 #[derive(Default)]
@@ -279,6 +289,7 @@ pub struct Engine {
     pub(crate) ahead_stopped: AtomicBool,
     pub(crate) slicing: AtomicBool,
     pub(crate) slice_pause: Mutex<Duration>,
+    pub(crate) slice_bytes: AtomicI64,
     pub(crate) reclaim: AtomicI32,
     pub(crate) disk_low: AtomicBool,
     last_disk_check: Mutex<Option<Instant>>,
@@ -369,6 +380,7 @@ pub fn open(mut opts: Options) -> Result<Arc<Engine>, BoxError> {
         ahead_stopped: AtomicBool::new(false),
         slicing: AtomicBool::new(false),
         slice_pause: Mutex::new(Duration::ZERO),
+        slice_bytes: AtomicI64::new(super::ahead::AHEAD_SLICE_BYTES),
         reclaim: AtomicI32::new(0),
         disk_low: AtomicBool::new(false),
         last_disk_check: Mutex::new(None),
@@ -869,8 +881,12 @@ impl Engine {
     }
 
     #[doc(hidden)]
-    pub fn wall_waits(&self) -> i64 {
-        self.stats.wall_waits.load(Ordering::SeqCst)
+    pub fn smoothing_counters(&self) -> SmoothingCounters {
+        SmoothingCounters {
+            ahead_pages: self.stats.ahead_pages.load(Ordering::SeqCst),
+            braked_writes: self.stats.braked_writes.load(Ordering::SeqCst),
+            wall_waits: self.stats.wall_waits.load(Ordering::SeqCst),
+        }
     }
 
     pub fn refused_writes(&self) -> i64 {

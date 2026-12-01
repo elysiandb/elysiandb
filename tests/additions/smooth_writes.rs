@@ -107,6 +107,8 @@ struct TraceFs {
     log: Arc<Mutex<Vec<String>>>,
     hold_remove: Arc<Mutex<Option<Gate>>>,
     fail_write: Arc<AtomicBool>,
+    fail_kv: Arc<AtomicBool>,
+    kv_attempts: Arc<AtomicUsize>,
 }
 
 struct Held {
@@ -121,6 +123,8 @@ impl TraceFs {
             log: Arc::new(Mutex::new(Vec::new())),
             hold_remove: Arc::new(Mutex::new(None)),
             fail_write: Arc::new(AtomicBool::new(false)),
+            fail_kv: Arc::new(AtomicBool::new(false)),
+            kv_attempts: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -155,6 +159,20 @@ impl Fs for TraceFs {
         flags: OpenFlags,
         mode: u32,
     ) -> Result<Arc<dyn File>, FsError> {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if name.starts_with("kv-") && name.ends_with(".ckpt.tmp") {
+            self.kv_attempts.fetch_add(1, Ordering::SeqCst);
+            if self.fail_kv.load(Ordering::SeqCst) {
+                return Err(FsError::new(
+                    "open",
+                    path,
+                    io::Error::other("injected checkpoint failure"),
+                ));
+            }
+        }
         let file = self.inner.open_file(path, flags, mode)?;
         Ok(Arc::new(TraceFile {
             file,
@@ -881,4 +899,114 @@ fn pages_written_by_a_checkpoint_stay_cached_and_cold_slice_pages_are_released()
     let again = store.load(&cold_ref).unwrap_or_else(|err| panic!("{err}"));
     assert_eq!(again.len(), cold.len());
     store.close().unwrap_or_else(|err| panic!("{err}"));
+}
+
+fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + GUARD;
+    while !ok() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{what} never happened"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_failing_checkpoint_during_a_pass_does_not_spin_the_maintenance_loop() {
+    let tmp = TempDir::new();
+    let fs = TraceFs::new();
+    fs.fail_kv.store(true, Ordering::SeqCst);
+    let opts = Options {
+        background: true,
+        dirty_flush_bytes: 64 << 20,
+        checkpoint_every: Duration::from_secs(1),
+        ..options(tmp.path(), Some(Arc::new(fs.clone())))
+    };
+    let e = open(&opts);
+    put_all(&e, 600, "zero");
+    wait_for("a failed checkpoint", || {
+        fs.kv_attempts.load(Ordering::SeqCst) > 0
+    });
+
+    put_all(&e, 600, "one");
+    e.write_ahead(1).unwrap_or_else(|err| panic!("{err}"));
+    e.write_ahead(1).unwrap_or_else(|err| panic!("{err}"));
+
+    let before = fs.kv_attempts.load(Ordering::SeqCst);
+    std::thread::sleep(Duration::from_secs(3));
+    let attempts = fs.kv_attempts.load(Ordering::SeqCst) - before;
+    assert!(
+        attempts <= 10,
+        "a failing checkpoint was retried {attempts} times in 3 s"
+    );
+
+    fs.fail_kv.store(false, Ordering::SeqCst);
+    e.close().unwrap_or_else(|err| panic!("{err}"));
+}
+
+#[test]
+fn background_slices_write_ahead_and_the_brake_applies_then_releases() {
+    const FLUSH: i64 = 256 << 10;
+    let tmp = TempDir::new();
+    let opts = Options {
+        background: true,
+        dirty_flush_bytes: FLUSH,
+        ..options(tmp.path(), None)
+    };
+    let e = open(&opts);
+
+    let mut next = 0usize;
+    let deadline = std::time::Instant::now() + GUARD;
+    while e.smoothing_counters().ahead_pages == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the background thread never wrote pages ahead"
+        );
+        if e.dirty_bytes() < FLUSH * 3 / 4 {
+            e.update(|tx| {
+                tx.ensure_type(b"a");
+                for i in next..next + 50 {
+                    let key = id(i);
+                    tx.put(b"a", key.as_bytes(), &doc(&key, "one"))?;
+                }
+                Ok(())
+            })
+            .unwrap_or_else(|err| panic!("{err}"));
+            next += 50;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let deadline = std::time::Instant::now() + GUARD;
+    let mut round = 0usize;
+    while e.smoothing_counters().braked_writes == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "writers were never throttled"
+        );
+        e.update(|tx| {
+            tx.ensure_type(b"a");
+            for i in 0..500 {
+                let key = format!("bulk{round:04}-{i:04}");
+                tx.put(b"a", key.as_bytes(), &doc(&key, "two"))?;
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|err| panic!("round {round}: {err}"));
+        round += 1;
+    }
+    assert_eq!(e.refused_writes(), 0);
+
+    e.checkpoint().unwrap_or_else(|err| panic!("{err}"));
+    wait_for("the dirty pages to be written", || e.dirty_bytes() < FLUSH);
+    let braked = e.smoothing_counters().braked_writes;
+    put(&e, 0, "three");
+    assert_eq!(
+        e.smoothing_counters().braked_writes,
+        braked,
+        "a write was throttled after the pressure fell"
+    );
+    assert_eq!(value(&e, 0).as_deref(), Some("three"));
+    e.close().unwrap_or_else(|err| panic!("{err}"));
 }

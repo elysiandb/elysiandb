@@ -24,6 +24,11 @@ impl Engine {
         self.dirty_flush_bytes() / 4
     }
 
+    #[doc(hidden)]
+    pub fn set_slice_bytes(&self, bytes: i64) {
+        self.slice_bytes.store(bytes.max(1), Ordering::SeqCst);
+    }
+
     pub(crate) fn ahead_running(&self) -> bool {
         self.ahead.lock().running && !self.ahead_stopped.load(Ordering::SeqCst)
     }
@@ -90,6 +95,7 @@ impl Engine {
                         return Err(errors::new("the slice is full"));
                     }
                     self.pages.write_ahead(rf, p)?;
+                    self.stats.ahead_pages.fetch_add(1, Ordering::SeqCst);
                     written += i64::from(rf.size()) + durable::PAGE_HEADER_SIZE;
                     Ok(())
                 });
@@ -138,26 +144,25 @@ impl Engine {
         }
     }
 
-    pub(crate) fn write_ahead_if_due(&self) {
+    pub(crate) fn write_ahead_if_due(&self) -> bool {
         {
             let mut st = self.ahead.lock();
             if self.dirty.load(Ordering::SeqCst) < self.ahead_start() {
                 st.running = false;
                 st.cursor = None;
-                return;
+                return false;
             }
             if !st.running && st.ended.is_some_and(|t| t.elapsed() < AHEAD_PASS_SPACING) {
-                return;
+                return false;
             }
         }
 
         *self.slice_pause.lock() = Duration::ZERO;
-        let written = self.write_ahead(AHEAD_SLICE_BYTES);
+        let written = self.write_ahead(self.slice_bytes.load(Ordering::SeqCst));
         let pause = std::mem::take(&mut *self.slice_pause.lock());
 
-        if let Ok(n) = written
-            && n > 0
-        {
+        let wrote = matches!(written, Ok(n) if n > 0);
+        if wrote {
             self.measure_dirty();
             self.signal_flushed();
         }
@@ -167,5 +172,7 @@ impl Engine {
         {
             self.request_flush();
         }
+
+        wrote && self.ahead_running()
     }
 }

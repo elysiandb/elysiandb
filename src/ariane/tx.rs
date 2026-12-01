@@ -211,6 +211,9 @@ impl Engine {
 
     fn finish(&self, ticket: &Ticket, ops: usize) -> Result<(), BoxError> {
         let until = self.brake_until(ops);
+        if until.is_some() {
+            self.stats.braked_writes.fetch_add(1, Ordering::SeqCst);
+        }
         self.wait_durable(ticket)?;
         if let Some(until) = until {
             self.bell.wait_until(until);

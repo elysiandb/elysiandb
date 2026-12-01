@@ -65,8 +65,9 @@ impl Engine {
         let mut last_compaction = Instant::now();
         let mut last_sweep = Instant::now();
         let mut compacted = false;
+        let mut sliced = false;
         loop {
-            let deadline = if self.ahead_running() {
+            let deadline = if sliced {
                 Instant::now()
             } else {
                 ticker.deadline()
@@ -75,7 +76,7 @@ impl Engine {
                 Wake::Stop => return,
                 Wake::Flush => true,
                 Wake::Tick => {
-                    if ticker.take(Instant::now()).is_none() && !self.ahead_running() {
+                    if ticker.take(Instant::now()).is_none() && !sliced {
                         continue;
                     }
                     false
@@ -101,7 +102,10 @@ impl Engine {
                 }
             });
 
-            self.guarded("checkpoint", || self.maintain(volume, &mut compacted));
+            sliced = false;
+            self.guarded("checkpoint", || {
+                sliced = self.maintain(volume, &mut compacted);
+            });
         }
     }
 
@@ -127,7 +131,7 @@ impl Engine {
         (reclaimable / 2).clamp(1, MAX_COMPACTION_BATCH)
     }
 
-    fn maintain(&self, volume: bool, compacted: &mut bool) {
+    fn maintain(&self, volume: bool, compacted: &mut bool) -> bool {
         if !volume
             && self.dirty.load(Ordering::SeqCst) < self.dirty_flush_bytes()
             && self.reclaim_due()
@@ -138,7 +142,7 @@ impl Engine {
             }
             self.measure_dirty();
             self.signal_flushed();
-            return;
+            return false;
         }
 
         let volume = volume || self.dirty.load(Ordering::SeqCst) >= self.dirty_flush_bytes();
@@ -153,10 +157,10 @@ impl Engine {
             }
             self.measure_dirty();
             self.signal_flushed();
-            return;
+            return false;
         }
 
-        self.write_ahead_if_due();
+        self.write_ahead_if_due()
     }
 
     fn log_checkpoint_failure(&self, err: &BoxError) {
