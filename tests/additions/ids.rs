@@ -14,6 +14,8 @@ const PER_THREAD: usize = 25_000;
 const TREE_DOCS: usize = 50_000;
 const TREE_ROUND: usize = 1_000;
 const TREE_RATIO: usize = 10;
+const IDS_PER_MS: usize = 100;
+const START_MS: u64 = 1_764_547_200_000;
 const ENGINE_BASE: usize = 10_000;
 const ENGINE_ROUNDS: usize = 10;
 const ENGINE_ROUND: usize = 500;
@@ -71,6 +73,16 @@ fn test_generated_ids_are_uuid_v7() {
 }
 
 #[test]
+fn test_ids_generated_at_a_given_time_carry_it() {
+    for ms in [0, 1, START_MS, 0xffff_ffff_ffff] {
+        let id = uuid::new_v7_at(ms);
+        assert_v7(&id);
+        assert_eq!(timestamp(&id), ms);
+    }
+    assert_eq!(timestamp(&uuid::new_v7_at(1 << 48 | 5)), 5);
+}
+
+#[test]
 fn test_generated_ids_are_unique_under_concurrency() {
     let handles: Vec<_> = (0..THREADS)
         .map(|_| thread::spawn(|| (0..PER_THREAD).map(|_| uuid::new_v7()).collect::<Vec<_>>()))
@@ -123,15 +135,16 @@ fn test_a_document_created_without_id_gets_a_v7_id() {
     assert!(api::read_entity_by_id(ENTITY, given.as_bytes()).is_some());
 }
 
-fn dirty_tree_pages(next_id: fn() -> String) -> usize {
+fn dirty_tree_pages(mut next_id: impl FnMut(usize) -> String) -> usize {
     let mut tree = Tree::new(None);
     let mut stored: u64 = 0;
     let mut dirty = 0;
     let mut seq: u32 = 0;
     for _ in 0..TREE_DOCS / TREE_ROUND {
         for _ in 0..TREE_ROUND {
+            let id = next_id(seq as usize);
             seq += 1;
-            tree = tree.put(next_id().as_bytes(), &seq_key(seq)).0;
+            tree = tree.put(id.as_bytes(), &seq_key(seq)).0;
         }
         let flushed = tree.for_each_dirty(|r, _| {
             stored += 1;
@@ -150,8 +163,8 @@ fn dirty_tree_pages(next_id: fn() -> String) -> usize {
 
 #[test]
 fn test_v7_ids_dirty_far_fewer_id_tree_pages_than_v4_ids() {
-    let v7 = dirty_tree_pages(uuid::new_v7);
-    let v4 = dirty_tree_pages(uuid::new_v4);
+    let v7 = dirty_tree_pages(|i| uuid::new_v7_at(START_MS + (i / IDS_PER_MS) as u64));
+    let v4 = dirty_tree_pages(|_| uuid::new_v4());
     println!("id tree dirty pages over {TREE_DOCS} ids: v7 {v7}, v4 {v4}");
     assert!(
         v7 * TREE_RATIO <= v4,

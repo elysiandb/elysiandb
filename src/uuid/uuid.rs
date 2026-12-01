@@ -38,8 +38,12 @@ fn unix_millis() -> u64 {
 }
 
 pub fn new_v7() -> String {
+    new_v7_at(unix_millis())
+}
+
+pub fn new_v7_at(unix_ms: u64) -> String {
     let mut b = random_bytes();
-    let ms = unix_millis() & 0xffff_ffff_ffff;
+    let ms = unix_ms & 0xffff_ffff_ffff;
     b[..6].copy_from_slice(&ms.to_be_bytes()[2..]);
     b[6] = (b[6] & 0x0f) | 0x70;
     b[8] = (b[8] & 0x3f) | 0x80;
