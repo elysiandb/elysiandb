@@ -530,6 +530,7 @@ impl Engine {
             return;
         }
 
+        self.stats.wall_waits.fetch_add(1, Ordering::SeqCst);
         let deadline = Instant::now() + BACKLOG_MAX_WAIT;
         while self.backlog_bytes.load(Ordering::SeqCst) >= limit
             && !self.closed.load(Ordering::SeqCst)

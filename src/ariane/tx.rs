@@ -148,7 +148,7 @@ impl Engine {
                     attempt += 1;
                 }
                 Err(err) => return Err(err),
-                Ok(ticket) => return self.wait_durable(&ticket),
+                Ok(ticket) => return self.finish(&ticket, tx.ops.len()),
             }
         }
     }
@@ -204,9 +204,19 @@ impl Engine {
                     self.stats.conflicts.fetch_add(1, Ordering::SeqCst);
                 }
                 Err(err) => return Err(err),
-                Ok(ticket) => return self.wait_durable(&ticket),
+                Ok(ticket) => return self.finish(&ticket, tx.ops.len()),
             }
         }
+    }
+
+    fn finish(&self, ticket: &Ticket, ops: usize) -> Result<(), BoxError> {
+        let until = self.brake_until(ops);
+        self.wait_durable(ticket)?;
+        if let Some(until) = until {
+            self.bell.wait_until(until);
+        }
+
+        Ok(())
     }
 
     fn has_room(&self, tx: &Tx<'_>) -> bool {

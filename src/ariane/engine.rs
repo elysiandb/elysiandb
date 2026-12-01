@@ -129,6 +129,7 @@ pub(crate) struct EngineCounters {
     pub(crate) replayed_records: AtomicI64,
     pub(crate) live_pages: AtomicI64,
     pub(crate) refused_writes: AtomicI64,
+    pub(crate) wall_waits: AtomicI64,
 }
 
 #[derive(Default)]
@@ -865,6 +866,11 @@ impl Engine {
 
     pub fn flush_log(&self) -> Result<(), BoxError> {
         self.journal().flush()
+    }
+
+    #[doc(hidden)]
+    pub fn wall_waits(&self) -> i64 {
+        self.stats.wall_waits.load(Ordering::SeqCst)
     }
 
     pub fn refused_writes(&self) -> i64 {

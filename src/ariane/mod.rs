@@ -40,6 +40,7 @@ pub use compact::{EngineStats, MAX_FLUSH_PAUSE, flush_pause_at};
 pub use composite::{
     IRREGULAR_KEY, add_irregular, composite_keys, composite_prefix, composite_spec, irregular_count,
 };
+pub use dirty::{BRAKE_FULL_PERCENT, BRAKE_LIMIT, BRAKE_PER_OP, write_brake};
 pub use engine::{
     Doc, ERR_CLOSED, ERR_CONFLICT, ERR_DISK_FULL, ERR_ENTITY_FULL, ERR_LOCKED, ERR_WRITE_FAILED,
     Engine, Error, FreeSpaceProbe, IndexView, KvExpiredHook, LOCK_FILE, LOG_FOLDER, MANIFEST_FILE,
