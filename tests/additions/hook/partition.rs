@@ -1245,12 +1245,13 @@ fn a_view_near_its_share_keeps_serving() {
     let mut budget: i64 = 1 << 20;
     while budget < 1 << 34 {
         elysiandb::memory::configure(budget);
+        elysiandb::memory::set_level(elysiandb::memory::Level::Normal);
         let half = elysiandb::memory::HOOK_RESULTS.effective() / 2;
         if half > low && half < high {
             chosen = Some(budget);
             break;
         }
-        budget += budget / 32;
+        budget += budget / 64;
     }
     let _budget = TightBudget;
     assert!(chosen.is_some(), "no budget between {low} and {high}");
