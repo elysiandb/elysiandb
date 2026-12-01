@@ -24,11 +24,6 @@ impl Engine {
         self.dirty_flush_bytes() / 4
     }
 
-    #[doc(hidden)]
-    pub fn set_slice_bytes(&self, bytes: i64) {
-        self.slice_bytes.store(bytes.max(1), Ordering::SeqCst);
-    }
-
     pub(crate) fn ahead_running(&self) -> bool {
         self.ahead.lock().running && !self.ahead_stopped.load(Ordering::SeqCst)
     }
@@ -165,7 +160,7 @@ impl Engine {
         }
 
         *self.slice_pause.lock() = Duration::ZERO;
-        let written = self.write_ahead(self.slice_bytes.load(Ordering::SeqCst));
+        let written = self.write_ahead(AHEAD_SLICE_BYTES);
         let pause = std::mem::take(&mut *self.slice_pause.lock());
 
         let wrote = matches!(written, Ok(n) if n > 0);
