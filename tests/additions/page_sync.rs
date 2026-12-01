@@ -491,6 +491,40 @@ fn failed_page_writes_are_not_counted() {
 }
 
 #[test]
+fn background_checkpoints_report_their_failures() {
+    let tmp = TempDir::new();
+    let fs = FailingSyncFs::new();
+    let seen = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let record = seen.clone();
+    let mut opts = options(tmp.path(), Some(Arc::new(fs.clone())), true, 16 << 10);
+    opts.on_checkpoint = Some(Arc::new(move |err| {
+        record
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(err.is_none());
+    }));
+    let e = open(&opts);
+
+    fs.fail_writes(usize::MAX);
+    put_range(&e, 0, 600, "one").unwrap_or_else(|err| panic!("{err}"));
+    wait_for("a failed background checkpoint", || {
+        seen.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&false)
+    });
+
+    fs.fail_writes(0);
+    wait_for("a successful background checkpoint", || {
+        let seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+        seen.iter()
+            .rposition(|ok| !ok)
+            .is_some_and(|last| seen[last + 1..].contains(&true))
+    });
+    assert!(!e.checkpoints_stopped());
+    e.close().unwrap_or_else(|err| panic!("{err}"));
+}
+
+#[test]
 fn a_slice_whose_sync_fails_is_written_again_by_the_retry() {
     let tmp = TempDir::new();
     let fs = FailingSyncFs::new();

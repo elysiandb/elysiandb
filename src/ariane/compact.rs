@@ -140,7 +140,9 @@ impl Engine {
         if let Some(due) = self.page_sync_retry_due() {
             if due && !self.patient.load(Ordering::SeqCst) {
                 *compacted = false;
-                if let Err(err) = self.checkpoint_try(true)
+                let res = self.checkpoint_try(true);
+                self.report_checkpoint(&res);
+                if let Err(err) = res
                     && !self.page_sync_waiting()
                 {
                     self.log_checkpoint_failure(&err);
@@ -156,7 +158,9 @@ impl Engine {
             && self.reclaim_due()
         {
             *compacted = false;
-            if let Err(err) = self.reclaim_round() {
+            let res = self.reclaim_round();
+            self.report_checkpoint(&res);
+            if let Err(err) = res {
                 self.log_checkpoint_failure(&err);
             }
             self.measure_dirty();
@@ -171,7 +175,9 @@ impl Engine {
                     || self.log_since_checkpoint() >= self.forced_checkpoint_log()))
         {
             *compacted = false;
-            if let Err(err) = self.checkpoint_with(volume)
+            let res = self.checkpoint_with(volume);
+            self.report_checkpoint(&res);
+            if let Err(err) = res
                 && !self.page_sync_waiting()
             {
                 self.log_checkpoint_failure(&err);
@@ -182,6 +188,12 @@ impl Engine {
         }
 
         self.write_ahead_if_due()
+    }
+
+    fn report_checkpoint(&self, res: &Result<(), BoxError>) {
+        if let Some(hook) = &self.opts.on_checkpoint {
+            hook(res.as_ref().err());
+        }
     }
 
     fn log_checkpoint_failure(&self, err: &BoxError) {

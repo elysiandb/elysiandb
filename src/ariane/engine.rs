@@ -86,6 +86,7 @@ pub(crate) const ENGINE_LOG: Logger = log::for_component("storage");
 pub(crate) static WRITE_FAILURES: Throttle = Throttle::new(Duration::from_secs(60));
 
 pub type KvExpiredHook = Arc<dyn Fn(usize) + Send + Sync>;
+pub type CheckpointHook = Arc<dyn Fn(Option<&BoxError>) + Send + Sync>;
 pub type FreeSpaceProbe = Arc<dyn Fn() -> Result<i64, BoxError> + Send + Sync>;
 
 #[derive(Clone, Default)]
@@ -108,6 +109,7 @@ pub struct Options {
     pub legacy_recovery: bool,
     pub on_kv_expired: Option<KvExpiredHook>,
     pub on_write_error: Option<journal::WriteErrorHook>,
+    pub on_checkpoint: Option<CheckpointHook>,
     pub min_free_bytes: i64,
     pub free_space: Option<FreeSpaceProbe>,
     pub retired_file_grace: Duration,

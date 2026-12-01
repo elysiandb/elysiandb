@@ -132,6 +132,9 @@ pub fn options(cfg: &Config, mode: OpenMode) -> ariane::Options {
             metrics::kv_expired(i64::try_from(n).unwrap_or(i64::MAX))
         })),
         on_write_error: Some(Arc::new(report_write_error)),
+        on_checkpoint: Some(Arc::new(|err: Option<&BoxError>| {
+            metrics::record_background_flush(FLUSH_TARGET, err.map(|e| e.as_ref() as &dyn StdError))
+        })),
         min_free_bytes,
         free_space: HOOKS.read().free_space_probe.clone(),
         fs: HOOKS.read().fs.clone(),

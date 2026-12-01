@@ -403,6 +403,25 @@ pub fn persistence() -> PersistenceStatus {
     }
 }
 
+pub fn record_background_flush(target: &str, err: Option<&dyn StdError>) {
+    let mut p = PERSISTENCE.lock();
+    p.targets.insert(target.to_string(), err.is_none());
+    if let Some(err) = err {
+        p.last_error = err.to_string();
+        if p.failing_since.is_none() {
+            p.failing_since = Some(Time::now());
+        }
+        return;
+    }
+
+    if p.targets.values().any(|ok| !ok) {
+        return;
+    }
+
+    p.last_error = String::new();
+    p.failing_since = None;
+}
+
 pub fn flush_failing_since() -> Option<Time> {
     PERSISTENCE.lock().failing_since.clone()
 }

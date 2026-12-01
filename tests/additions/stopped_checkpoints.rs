@@ -212,6 +212,29 @@ fn test_stopped_checkpoints_raise_a_critical_problem_and_the_gauge() {
     assert!(text.contains(GAUGE_ON), "{text}");
 }
 
+fn has_flush_failing() -> bool {
+    metrics::tick(Moment::now());
+    metrics::current_status()
+        .problems
+        .iter()
+        .any(|p| p.code == "flush_failing" && p.severity == SEVERITY_CRITICAL)
+}
+
+#[test]
+fn test_background_checkpoints_raise_and_clear_flush_failing() {
+    let _serial = crate::serial();
+    metrics::record_background_flush("store", None);
+    let _monitoring = Monitoring::start(Sources::default());
+    assert!(!has_flush_failing());
+
+    let err = std::io::Error::other("injected checkpoint failure");
+    metrics::record_background_flush("store", Some(&err));
+    assert!(has_flush_failing(), "{:?}", metrics::current_status());
+
+    metrics::record_background_flush("store", None);
+    assert!(!has_flush_failing(), "{:?}", metrics::current_status());
+}
+
 #[test]
 fn test_deletes_are_served_while_checkpoints_run() {
     let _setup = crate::hook::setup_with(open_config);
