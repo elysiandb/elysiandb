@@ -586,3 +586,64 @@ fn aggregates_stay_exact_under_a_tight_memory_budget() {
         }
     }
 }
+
+const LEDGER_SCRIPT: &str = r#"function postRead(ctx) {
+  var month = ctx.entity.id
+  var rows = ctx.query("ledger", {})
+  var total = 0, count = 0
+  for (var i = 0; i < rows.length; i++) {
+    var p = rows[i]
+    if (p.kind !== "keep") { continue }
+    if (p.m !== month) { continue }
+    total += p.label.length + p.note.length + p.amount
+    count++
+  }
+  ctx.entity.total = total
+  ctx.entity.count = count
+}"#;
+
+fn ledger_doc(i: usize, round: usize) -> Map {
+    let kind = if i % 5 < 3 { "skip" } else { "keep" };
+    obj(vec![
+        ("id", s(&format!("l{i:05}"))),
+        ("kind", s(kind)),
+        ("m", s(&month((i % 12) as i64))),
+        ("label", s(&format!("label-{i}-{round}"))),
+        ("note", s(&format!("note-{round}-{i}"))),
+        ("amount", Value::Number((i % 41) as f64 + 0.75)),
+    ])
+}
+
+#[test]
+fn a_view_keeps_only_the_rows_it_folds() {
+    let _s = setup(true);
+    api::create_entity_type(b"ledger").expect("create ledger");
+
+    for i in 0..3000 {
+        write("ledger", ledger_doc(i, 0));
+    }
+    for i in 0..12 {
+        same(LEDGER_SCRIPT, &budget_parent(&month(i)), "initial");
+    }
+
+    for round in 1..5 {
+        for i in (0..3000).filter(|i| i % 5 < 3).take(500) {
+            let d = ledger_doc(i, round);
+            let id = format!("l{i:05}");
+            let _ = api::update_entity_by_id(b"ledger", id.as_bytes(), &d);
+        }
+        for i in [0, 5, 11] {
+            same(
+                LEDGER_SCRIPT,
+                &budget_parent(&month(i)),
+                &format!("round {round}"),
+            );
+        }
+        let stats = hook::folds();
+        assert!(
+            stats.interned <= 2600,
+            "round {round}: the view holds {} strings",
+            stats.interned
+        );
+    }
+}

@@ -364,6 +364,7 @@ pub(crate) struct ViewState {
     rows: i64,
     meta: Option<Arc<ViewPart>>,
     groups: Arc<BTreeMap<String, Arc<[Val]>>>,
+    built: usize,
 }
 
 fn shard_of(key: &str) -> usize {
@@ -782,7 +783,10 @@ impl View {
         let Some(st) = st else {
             return self.rebuild(&snap, m);
         };
-        if st.generation != snap.generation() || st.table.count() as i64 > 4 * st.rows + 4096 {
+        let count = st.table.count();
+        if st.generation != snap.generation()
+            || (count as i64 > 4 * st.rows + 4096 && count >= 2 * st.built)
+        {
             return self.rebuild(&snap, m);
         }
 
@@ -825,6 +829,7 @@ impl View {
             rows: 0,
             meta: None,
             groups: Arc::new(BTreeMap::new()),
+            built: 0,
         };
         let mut b = Batch::new(self, m, &empty, snap.version(), snap.generation());
         b.rebuilding = true;
@@ -859,6 +864,7 @@ impl View {
             return Err(ViewErr::Other(err));
         }
 
+        b.next.built = b.next.table.count();
         let next = b.finish();
         self.publish(next, m)
     }
@@ -992,6 +998,7 @@ impl<'a> Batch<'a> {
             rows: st.rows,
             meta: st.meta.clone(),
             groups: st.groups.clone(),
+            built: st.built,
         };
         let owner_cap = m.owner.cap;
         let lits = match &v.def {
@@ -1124,7 +1131,7 @@ impl<'a> Batch<'a> {
         (self.next.table.intern(&lower) + OWNER_FIRST_PART, true)
     }
 
-    fn classify_cells(&mut self, def: &FoldDef, cells: &[Val]) -> u32 {
+    fn classify_doc(&mut self, def: &FoldDef, doc: &Map) -> (u32, Vec<Val>) {
         let strs = self.next.table.snapshot();
         let mut fr = acquire_frame(
             def.regs.len(),
@@ -1140,38 +1147,75 @@ impl<'a> Batch<'a> {
         for r in fr.regs.iter_mut() {
             *r = num_val(0.0);
         }
+
+        let mut probe = vec![UNDEF_VAL; self.width];
+        for (i, f) in self.v.fields.iter().enumerate() {
+            let Some(raw) = doc.get(f) else {
+                continue;
+            };
+            probe[i] = match raw {
+                json::Value::String(s) => match self.next.table.lookup(s) {
+                    Some(id) => Val {
+                        k: VKind::Str,
+                        id,
+                        n: 0.0,
+                    },
+                    None => {
+                        fr.tmp.push(Arc::from(s.as_str()));
+                        Val {
+                            k: VKind::Tmp,
+                            id: (fr.tmp.len() - 1) as u32,
+                            n: 0.0,
+                        }
+                    }
+                },
+                json::Value::Null => NULL_VAL,
+                json::Value::Number(f) => num_val(*f),
+                json::Value::Int(i) => num_val(*i as f64),
+                json::Value::Bool(b) => bool_val(*b),
+                _ => OPAQUE_VAL,
+            };
+        }
+
         fr.probe = true;
         fr.stop_at_gate = true;
-
-        let r = def.body.run(&mut fr, cells);
+        let r = def.body.run(&mut fr, &probe);
         let bail = fr.bail || matches!(r, Ctl::Bail | Ctl::Return);
         let touched = fr.touched;
-        release_frame(fr);
 
-        let key = match r {
-            _ if bail => self.group_key(def, cells),
-            _ if touched => SHARED_KEY.to_string(),
-            Ctl::Gate(g) => {
-                let a = cells[def.gates[g].0];
+        let keyed = match r {
+            Ctl::Gate(g) if !bail && !touched => {
+                let a = probe[def.gates[g].0];
                 if a.k == VKind::Opaque {
-                    self.group_key(def, cells)
+                    None
                 } else {
-                    let strs = self.next.table.snapshot();
-                    let text = if a.k == VKind::Str {
-                        strs.get(a.id as usize)
-                    } else {
-                        ""
-                    };
+                    let text = if is_string(a) { fr.str(a) } else { "" };
                     match exact_key(g, a, text) {
-                        Some(k) => k,
-                        None => return OWNER_NONE,
+                        Some(k) => Some(k),
+                        None => {
+                            release_frame(fr);
+                            return (OWNER_NONE, Vec::new());
+                        }
                     }
                 }
             }
-            _ => return OWNER_NONE,
+            _ => None,
+        };
+        release_frame(fr);
+
+        let dead = !bail && !touched && matches!(r, Ctl::Next | Ctl::Continue);
+        if dead {
+            return (OWNER_NONE, Vec::new());
+        }
+
+        let cells = self.cells_of(doc);
+        let key = match keyed {
+            Some(k) => k,
+            None if !bail && touched => SHARED_KEY.to_string(),
+            None => self.group_key(def, &cells),
         };
 
-        self.next.table.intern(&key) + OWNER_FIRST_PART
+        (self.next.table.intern(&key) + OWNER_FIRST_PART, cells)
     }
 
     fn group_key(&mut self, def: &FoldDef, cells: &[Val]) -> String {
@@ -1260,11 +1304,7 @@ impl<'a> Batch<'a> {
         if let Some(doc) = doc {
             if let Some(def) = self.v.def.clone() {
                 if api::filters_match_entity(doc, &self.v.base) {
-                    cells = self.cells_of(doc);
-                    after = self.classify_cells(&def, &cells);
-                    if after == OWNER_NONE {
-                        cells = Vec::new();
-                    }
+                    (after, cells) = self.classify_doc(&def, doc);
                 }
             } else {
                 let (owner, in_view) = self.classify(doc);
@@ -2390,6 +2430,7 @@ pub struct FoldStats {
     pub full_passes: i64,
     pub fallbacks: i64,
     pub views: usize,
+    pub interned: usize,
     pub bytes: i64,
 }
 
@@ -2417,6 +2458,11 @@ pub fn folds() -> FoldStats {
         full_passes: FOLD_COUNTERS.full.load(Ordering::SeqCst),
         fallbacks: FOLD_COUNTERS.fallbacks.load(Ordering::SeqCst),
         views: list.len(),
+        interned: list
+            .iter()
+            .filter_map(|v| v.state.load_full())
+            .map(|st| st.table.count())
+            .sum(),
         bytes,
     }
 }
