@@ -16,6 +16,7 @@ mod indexkey;
 mod indexmeta;
 mod kv;
 mod migrate;
+mod pagesync;
 mod pointintime;
 mod release;
 mod trigram;
@@ -59,6 +60,7 @@ pub use indexkey::{
 pub use indexmeta::{IndexState, ORIGIN_ADVISOR, ORIGIN_HOOK, ORIGIN_QUERY, index_kind_name};
 pub use kv::lower_key;
 pub use migrate::{LEGACY_FOLDER, MigrationReport};
+pub use pagesync::{PAGE_SYNC_ATTEMPTS, PAGE_SYNC_RETRY_AFTER, STOPPED_LOG_LIMIT, stopped_limit};
 pub use pointintime::{KvItem, PointInTime};
 pub use trigram::{
     Bitset, POSTING_ARRAY_MAX, POSTING_CHUNK, POSTING_CHUNK_BITS, Posting, document_trigrams,

@@ -193,7 +193,7 @@ impl Engine {
             }
 
             if let Some(err) = self.write_refusal()
-                && (tx.adds_data() || self.journal().failure().is_some())
+                && (tx.adds_data() || self.journal().failure().is_some() || self.refuses_deletes())
             {
                 return Err(self.refuse(err));
             }
@@ -317,7 +317,7 @@ impl Engine {
         }
 
         if let Some(err) = self.write_refusal()
-            && (tx.adds_data() || self.journal().failure().is_some())
+            && (tx.adds_data() || self.journal().failure().is_some() || self.refuses_deletes())
         {
             return Err(self.refuse(err));
         }

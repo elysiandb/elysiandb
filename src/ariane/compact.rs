@@ -48,6 +48,7 @@ pub struct EngineStats {
     pub page_loads: i64,
     pub page_writes: i64,
     pub live_page_bytes: i64,
+    pub checkpoints_stopped: bool,
 }
 
 #[doc(hidden)]
@@ -91,7 +92,7 @@ impl Engine {
                     self.journal().close_retired();
                 }
 
-                if last_compaction.elapsed() >= COMPACTION_INTERVAL {
+                if last_compaction.elapsed() >= COMPACTION_INTERVAL && !self.checkpoints_stopped() {
                     last_compaction = Instant::now();
                     match self.compact(self.compaction_budget()) {
                         Err(err) => ENGINE_LOG
@@ -132,6 +133,24 @@ impl Engine {
     }
 
     fn maintain(&self, volume: bool, compacted: &mut bool) -> bool {
+        if self.checkpoints_stopped() {
+            return false;
+        }
+
+        if let Some(due) = self.page_sync_retry_due() {
+            if due && !self.patient.load(Ordering::SeqCst) {
+                *compacted = false;
+                if let Err(err) = self.checkpoint_try(true)
+                    && !self.page_sync_waiting()
+                {
+                    self.log_checkpoint_failure(&err);
+                }
+                self.measure_dirty();
+                self.signal_flushed();
+            }
+            return false;
+        }
+
         if !volume
             && self.dirty.load(Ordering::SeqCst) < self.dirty_flush_bytes()
             && self.reclaim_due()
@@ -152,7 +171,9 @@ impl Engine {
                     || self.log_since_checkpoint() >= self.forced_checkpoint_log()))
         {
             *compacted = false;
-            if let Err(err) = self.checkpoint_with(volume) {
+            if let Err(err) = self.checkpoint_with(volume)
+                && !self.page_sync_waiting()
+            {
                 self.log_checkpoint_failure(&err);
             }
             self.measure_dirty();
@@ -437,6 +458,7 @@ impl Engine {
             dirty_page_bytes: self.dirty.load(Ordering::SeqCst),
             inline: self.inline,
             live_page_bytes: self.stats.live_pages.load(Ordering::SeqCst),
+            checkpoints_stopped: self.checkpoints_stopped(),
             ..EngineStats::default()
         };
 

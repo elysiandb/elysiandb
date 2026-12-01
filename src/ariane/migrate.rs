@@ -298,7 +298,7 @@ fn write_migration(
         Ok(())
     })();
 
-    if let Err(err) = result {
+    if let Err(err) = result.and_then(|()| e.checkpoint_patiently()) {
         e.abandon();
         return Err(err);
     }

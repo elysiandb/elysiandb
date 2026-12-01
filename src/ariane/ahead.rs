@@ -41,6 +41,7 @@ impl Engine {
     pub fn write_ahead(&self, budget: i64) -> Result<i64, BoxError> {
         if self.closed.load(Ordering::SeqCst)
             || self.ahead_stopped.load(Ordering::SeqCst)
+            || self.page_sync_waiting()
             || self.write_refusal().is_some()
         {
             self.ahead.lock().running = false;
@@ -140,6 +141,9 @@ impl Engine {
         match result {
             Some(err) => {
                 self.ahead_stopped.store(true, Ordering::SeqCst);
+                if self.pages.take_sync_failure() {
+                    self.note_page_sync_failure(&err);
+                }
                 Err(err)
             }
             None => Ok(written),

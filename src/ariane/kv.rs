@@ -279,7 +279,7 @@ impl Engine {
     }
 
     fn kv_delete_kind(&self, key: &[u8], kind: Kind, only_if_expires_at: i64) -> bool {
-        if self.closed.load(Ordering::SeqCst) {
+        if self.closed.load(Ordering::SeqCst) || self.refuses_deletes() {
             return false;
         }
 

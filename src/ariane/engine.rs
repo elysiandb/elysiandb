@@ -291,6 +291,10 @@ pub struct Engine {
     pub(crate) slice_pause: Mutex<Duration>,
     pub(crate) reclaim: AtomicI32,
     pub(crate) disk_low: AtomicBool,
+    pub(crate) sync_stopped: AtomicBool,
+    pub(crate) sealed: AtomicBool,
+    pub(crate) page_sync: Mutex<super::pagesync::PageSyncState>,
+    pub(crate) patient: AtomicBool,
     last_disk_check: Mutex<Option<Instant>>,
     pub(crate) pressure_sweeps: AtomicI64,
     threads: Mutex<Vec<JoinHandle<()>>>,
@@ -381,6 +385,10 @@ pub fn open(mut opts: Options) -> Result<Arc<Engine>, BoxError> {
         slice_pause: Mutex::new(Duration::ZERO),
         reclaim: AtomicI32::new(0),
         disk_low: AtomicBool::new(false),
+        sync_stopped: AtomicBool::new(false),
+        sealed: AtomicBool::new(false),
+        page_sync: Mutex::new(super::pagesync::PageSyncState::default()),
+        patient: AtomicBool::new(false),
         last_disk_check: Mutex::new(None),
         pressure_sweeps: AtomicI64::new(0),
         threads: Mutex::new(Vec::new()),
@@ -771,8 +779,12 @@ impl Engine {
         self.settle_all();
 
         let mut errs: Vec<Option<BoxError>> = Vec::new();
-        if let Err(err) = self.checkpoint_with(true) {
-            errs.push(Some(err));
+        if !self.checkpoints_stopped() {
+            let res = self.checkpoint_once(true);
+            self.pages.take_sync_failure();
+            if let Err(err) = res {
+                errs.push(Some(err));
+            }
         }
 
         if let Err(err) = self.journal().close() {
@@ -863,6 +875,10 @@ impl Engine {
             return Some(Error::WriteFailed);
         }
 
+        if self.sealed_now() {
+            return Some(Error::WriteFailed);
+        }
+
         if self.disk_low.load(Ordering::SeqCst) {
             return Some(Error::DiskFull);
         }
@@ -885,6 +901,14 @@ impl Engine {
             braked_writes: self.stats.braked_writes.load(Ordering::SeqCst),
             wall_waits: self.stats.wall_waits.load(Ordering::SeqCst),
         }
+    }
+
+    pub fn checkpoints_stopped(&self) -> bool {
+        self.sync_stopped.load(Ordering::SeqCst)
+    }
+
+    pub fn refuses_deletes(&self) -> bool {
+        self.sealed_now()
     }
 
     pub fn refused_writes(&self) -> i64 {
