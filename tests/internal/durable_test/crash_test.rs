@@ -104,6 +104,74 @@ pub fn run_workload(e: &Engine, l: &mut Ledger, steps: usize) {
     }
 }
 
+pub fn run_split_workload(e: &Engine, l: &mut Ledger, steps: usize) {
+    for i in 0..steps {
+        if i % 7 == 6 {
+            let id = format!("s{:04}", i - 2);
+            l.pending.insert(id.clone(), DELETED.into());
+            if e.update(|tx| {
+                tx.delete(b"a", id.as_bytes());
+                Ok(())
+            })
+            .is_err()
+            {
+                return;
+            }
+            l.docs.insert(id.clone(), DELETED.into());
+            l.pending.remove(&id);
+        } else {
+            let id = format!("s{i:04}");
+            let value = format!("v{i}");
+            l.pending.insert(id.clone(), value.clone());
+            let d = doc(vec![
+                ("v", text(value.clone())),
+                ("pad", text(format!("{i:040}"))),
+            ]);
+            if e.update(|tx| {
+                tx.ensure_type(b"a");
+                tx.put(b"a", id.as_bytes(), &d)
+            })
+            .is_err()
+            {
+                return;
+            }
+            l.docs.insert(id.clone(), value);
+            l.pending.remove(&id);
+        }
+
+        if i % 40 == 39 {
+            let _ = e.checkpoint();
+        }
+
+        if i % 97 == 96 {
+            let _ = e.compact(2);
+        }
+    }
+}
+
+fn check_listing(label: &str, e: &Engine) {
+    let snap = e.snapshot(b"a");
+    let mut seen = 0;
+    let mut last = 0u32;
+    snap.ascend(0, |d| {
+        let id = d.id().into_owned();
+        let seq = d.seq();
+        assert!(
+            seen == 0 || seq > last,
+            "{label}: listing out of order at {seen}"
+        );
+        last = seq;
+        assert!(
+            snap.get(&id).is_some_and(|g| g.seq() == seq),
+            "{label}: listed document {} is not found by id",
+            String::from_utf8_lossy(&id)
+        );
+        seen += 1;
+        true
+    });
+    assert_eq!(seen, snap.len(), "{label}: listing length");
+}
+
 pub fn check_ledger(label: &str, e: &Engine, l: &Ledger) {
     let snap = e.snapshot(b"a");
     for (id, want) in &l.docs {
@@ -171,7 +239,9 @@ pub fn run_until_down(fs: &MemFs, e: &Engine, work: impl FnOnce() + Send) {
     });
 }
 
-fn crash_run(dir: &Path, crash_at: i64, steps: usize) -> (MemFs, Ledger) {
+type Workload = fn(&Engine, &mut Ledger, usize);
+
+fn crash_run(dir: &Path, crash_at: i64, steps: usize, work: Workload) -> (MemFs, Ledger) {
     let fs = new_mem_fs();
     fs.set_crash_at(crash_at);
     let e = match ariane::open(engine_options(dir, &fs)) {
@@ -185,7 +255,7 @@ fn crash_run(dir: &Path, crash_at: i64, steps: usize) -> (MemFs, Ledger) {
     };
 
     let mut l = Ledger::default();
-    run_until_down(&fs, &e, || run_workload(&e, &mut l, steps));
+    run_until_down(&fs, &e, || work(&e, &mut l, steps));
     e.abandon();
 
     (fs, l)
@@ -198,6 +268,7 @@ fn reopen_and_check(label: &str, dir: &Path, image: &MemFs, acked: &Ledger) {
         .unwrap_or_else(|err| panic!("{label}: cannot start after the crash: {err}"));
 
     check_ledger(label, &e, &l);
+    check_listing(label, &e);
 
     e.update(|tx| {
         tx.ensure_type(b"a");
@@ -213,6 +284,7 @@ fn reopen_and_check(label: &str, dir: &Path, image: &MemFs, acked: &Ledger) {
         .unwrap_or_else(|err| panic!("{label}: cannot start a second time: {err}"));
     l.docs.insert("after".into(), "after".into());
     check_ledger(&format!("{label} (second start)"), &e, &l);
+    check_listing(&format!("{label} (second start)"), &e);
     e.abandon();
 }
 
@@ -222,7 +294,7 @@ fn every_crash_point_keeps_acknowledged_writes() {
     let tmp = TempDir::new();
     let dir = tmp.path();
 
-    let (clean, _) = crash_run(dir, 0, STEPS);
+    let (clean, _) = crash_run(dir, 0, STEPS, run_workload);
     let total = clean.ops();
     assert!(
         total >= 200,
@@ -230,7 +302,39 @@ fn every_crash_point_keeps_acknowledged_writes() {
     );
 
     for crash_at in 1..=total {
-        let (fs, l) = crash_run(dir, crash_at, STEPS);
+        let (fs, l) = crash_run(dir, crash_at, STEPS, run_workload);
+        reopen_and_check(
+            &format!("power cut at operation {crash_at}/{total}"),
+            dir,
+            &fs.after_power_loss(),
+            &l,
+        );
+        reopen_and_check(
+            &format!("process crash at operation {crash_at}/{total}"),
+            dir,
+            &fs.after_process_crash(),
+            &l,
+        );
+    }
+}
+
+#[test]
+fn crash_points_after_page_splits_keep_acknowledged_writes() {
+    const STEPS: usize = 220;
+    let tmp = TempDir::new();
+    let dir = tmp.path();
+
+    let (clean, acked) = crash_run(dir, 0, STEPS, run_split_workload);
+    let live = acked.docs.values().filter(|v| *v != DELETED).count();
+    assert!(
+        live > 2 * 64,
+        "the workload should split pages, {live} documents"
+    );
+    reopen_and_check("clean run", dir, &clean.after_process_crash(), &acked);
+    let total = clean.ops();
+
+    for crash_at in 1..=total {
+        let (fs, l) = crash_run(dir, crash_at, STEPS, run_split_workload);
         reopen_and_check(
             &format!("power cut at operation {crash_at}/{total}"),
             dir,
