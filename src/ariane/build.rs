@@ -375,7 +375,13 @@ impl Engine {
         jobs: &[Claimed],
         trees: Vec<Tree>,
     ) -> bool {
-        let mut guard = ent.apply.lock();
+        let (mut guard, warmed) = match ent.apply.try_lock() {
+            Some(g) => (g, BTreeMap::new()),
+            None => {
+                let warmed = self.warm_pass(ent, pass);
+                (ent.apply.lock(), warmed)
+            }
+        };
         let st: &mut EntityState = &mut guard;
 
         let before = st.passes.remove(&pass).unwrap_or_default().before;
@@ -387,7 +393,10 @@ impl Engine {
                 return d.clone();
             }
             let doc = match cur.slot_by_seq(seq) {
-                Some(s) => self.decode_slot(&s),
+                Some(s) => match self.warmed_doc(warmed.get(&seq), &s, cur.gen_) {
+                    Some(d) => d,
+                    None => self.decode_slot(&s),
+                },
                 None => None,
             };
             after.insert(seq, doc.clone());

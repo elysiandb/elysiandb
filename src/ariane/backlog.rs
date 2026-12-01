@@ -20,7 +20,6 @@ use super::trigram::{
     POSTING_CHUNK, POSTING_CHUNK_BITS, Posting, diff_grams, posting_add, posting_key,
     posting_remove, search_grams, set_bit_in_place,
 };
-use super::tx::Tx;
 
 pub const BULK_BATCH_RECORDS: usize = 64;
 pub const SETTLE_INLINE_OPS: i64 = 4096;
@@ -67,6 +66,7 @@ pub(crate) struct IndexBacklog {
     pub(crate) last_op: AtomicI64,
     pub(crate) lagging: AtomicBool,
     pub(crate) pass_mu: Mutex<()>,
+    pub(crate) warming: AtomicBool,
 }
 
 fn with_seq(k: &[u8], seq: u32) -> Vec<u8> {
@@ -459,6 +459,8 @@ impl Engine {
             i += 1;
         }
 
+        self.warm_backlog(ent);
+
         let _pass = b.pass_mu.lock();
         let _g = ent.apply.lock();
 
@@ -586,24 +588,5 @@ impl Engine {
 
     pub fn index_backlog_bytes(&self) -> i64 {
         self.backlog_bytes.load(Ordering::SeqCst)
-    }
-
-    pub(crate) fn read_ahead(&self, tx: &Tx<'_>) {
-        let mut ids: BTreeMap<&[u8], Vec<&[u8]>> = BTreeMap::new();
-        for (entity, id) in tx.doc_ops() {
-            ids.entry(entity).or_default().push(id);
-        }
-
-        for (name, mut list) in ids {
-            let Some(ent) = self.entity(name, false) else {
-                continue;
-            };
-
-            list.sort_unstable();
-            let r = ent.root.load_full();
-            for id in list {
-                let _ = r.slot_by_id(id);
-            }
-        }
     }
 }

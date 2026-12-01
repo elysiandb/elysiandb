@@ -13,6 +13,7 @@ use crate::sync::MutexGuard;
 use super::engine::{ENGINE_LOG, Engine, Error, WRITE_FAILURES};
 use super::entity::{DocRef, Entity, EntityState, Prepared, decode_doc, decode_map};
 use super::indexkey::{RefPath, document_refs};
+use super::warm::{Warm, WarmDoc};
 
 const OPTIMISTIC_ATTEMPTS: usize = 8;
 const SEQ_RESERVE: u64 = 1 << 16;
@@ -56,6 +57,15 @@ fn doc_key(entity: &[u8], id: &[u8]) -> Vec<u8> {
     k.push(0);
     k.extend_from_slice(id);
     k
+}
+
+fn try_lock_all(ents: &[Arc<Entity>]) -> Option<Vec<MutexGuard<'_, EntityState>>> {
+    let mut guards = Vec::with_capacity(ents.len());
+    for ent in ents {
+        guards.push(ent.try_lock_for_commit()?);
+    }
+
+    Some(guards)
 }
 
 fn split_doc_key(key: &[u8]) -> (&[u8], &[u8]) {
@@ -189,7 +199,7 @@ impl Engine {
             }
 
             let sorted: Vec<Vec<u8>> = written.into_iter().collect();
-            match self.commit_held(&mut tx, &sorted, &ents, guards) {
+            match self.commit_held(&mut tx, &sorted, &ents, guards, Vec::new()) {
                 Err(err) if super::engine::is_error(err.as_ref(), Error::Conflict) => {
                     self.stats.conflicts.fetch_add(1, Ordering::SeqCst);
                 }
@@ -301,17 +311,69 @@ impl Engine {
 
         let sorted: Vec<Vec<u8>> = self.written_entities(tx).into_iter().collect();
 
-        if self.opts.background && tx.ops.len() >= super::backlog::BULK_BATCH_RECORDS {
-            self.read_ahead(tx);
-        }
-
         let ents: Vec<Arc<Entity>> = sorted.iter().map(|n| self.entity_or_create(n)).collect();
-        let mut guards: Vec<MutexGuard<'_, EntityState>> = Vec::with_capacity(ents.len());
-        for ent in &ents {
-            guards.push(ent.lock_for_commit());
+        let ahead = self.opts.background && tx.ops.len() >= super::backlog::BULK_BATCH_RECORDS;
+        let free = if ahead { None } else { try_lock_all(&ents) };
+        let (guards, warmed) = match free {
+            Some(guards) => (guards, Vec::new()),
+            None => {
+                let warmed = self.warm_tx(tx);
+                let guards: Vec<MutexGuard<'_, EntityState>> =
+                    ents.iter().map(|ent| ent.lock_for_commit()).collect();
+                (guards, warmed)
+            }
+        };
+
+        self.commit_held(tx, &sorted, &ents, guards, warmed)
+    }
+
+    fn warm_tx(&self, tx: &Tx<'_>) -> Vec<Option<Warm>> {
+        let mut out: Vec<Option<Warm>> = vec![None; tx.ops.len()];
+        if tx.clear {
+            return out;
         }
 
-        self.commit_held(tx, &sorted, &ents, guards)
+        for key in tx.reads.keys() {
+            let (entity, id) = split_doc_key(key);
+            if let Some(ent) = self.entity(entity, false) {
+                self.warm_slots(&ent, std::iter::once(id));
+            }
+        }
+
+        let bulk = tx.ops.len() >= super::backlog::BULK_BATCH_RECORDS;
+        let mut by_entity: BTreeMap<&[u8], Vec<usize>> = BTreeMap::new();
+        for (i, op) in tx.ops.iter().enumerate() {
+            if (op.kind == journal::KIND_DOC_PUT || op.kind == journal::KIND_DOC_DELETE)
+                && !tx.resets.contains(&op.entity)
+            {
+                by_entity.entry(op.entity.as_slice()).or_default().push(i);
+            }
+        }
+
+        for (name, mut list) in by_entity {
+            let Some(ent) = self.entity(name, false) else {
+                continue;
+            };
+            if bulk {
+                list.sort_by(|&a, &b| tx.ops[a].id.cmp(&tx.ops[b].id));
+            }
+
+            let docs: Vec<WarmDoc<'_>> = list
+                .iter()
+                .map(|&i| WarmDoc {
+                    id: &tx.ops[i].id,
+                    put: tx.ops[i].kind == journal::KIND_DOC_PUT,
+                    new: tx.ops[i].doc.as_deref(),
+                })
+                .collect();
+            let mut warmed: Vec<Option<Warm>> = vec![None; list.len()];
+            self.warm_docs(&ent, &docs, !bulk, &mut warmed);
+            for (w, &i) in warmed.into_iter().zip(list.iter()) {
+                out[i] = w;
+            }
+        }
+
+        out
     }
 
     fn commit_held(
@@ -320,6 +382,7 @@ impl Engine {
         sorted: &[Vec<u8>],
         ents: &[Arc<Entity>],
         mut guards: Vec<MutexGuard<'_, EntityState>>,
+        mut warmed: Vec<Option<Warm>>,
     ) -> Result<Ticket, BoxError> {
         let type_ops = tx.clear
             || tx.ops.iter().any(|op| {
@@ -375,7 +438,8 @@ impl Engine {
         let mut docs: Vec<Prepared> = Vec::with_capacity(tx.ops.len());
         let mut types = if type_ops { self.types() } else { Vec::new() };
 
-        for op in &tx.ops {
+        for (i, op) in tx.ops.iter().enumerate() {
+            let warm = warmed.get_mut(i).and_then(Option::take);
             match op.kind {
                 journal::KIND_DOC_PUT => {
                     recs.push(Record {
@@ -390,6 +454,7 @@ impl Engine {
                         doc: op.doc.clone(),
                         refs: op.refs.clone(),
                         bytes: op.bytes.clone(),
+                        old: warm,
                     });
                 }
                 journal::KIND_DOC_DELETE => {
@@ -400,7 +465,10 @@ impl Engine {
                         r#gen: gen_of(&op.entity, &mut gens),
                         ..Record::default()
                     });
-                    docs.push(Prepared::default());
+                    docs.push(Prepared {
+                        old: warm,
+                        ..Prepared::default()
+                    });
                 }
                 journal::KIND_ENTITY_RESET => {
                     let g = gen_of(&op.entity, &mut gens).wrapping_add(1);
@@ -734,12 +802,5 @@ impl<'e> Tx<'e> {
         self.ops
             .iter()
             .any(|op| op.kind == journal::KIND_DOC_PUT || op.kind == journal::KIND_ENTITY_CREATE)
-    }
-
-    pub(crate) fn doc_ops(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
-        self.ops
-            .iter()
-            .filter(|op| op.kind == journal::KIND_DOC_PUT || op.kind == journal::KIND_DOC_DELETE)
-            .map(|op| (op.entity.as_slice(), op.id.as_slice()))
     }
 }
