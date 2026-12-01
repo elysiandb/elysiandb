@@ -20,12 +20,14 @@ const PAGE_SEGMENT_SIZE: i64 = 64 << 20;
 pub const PAGE_HEADER_SIZE: i64 = 8;
 const PAGE_CLOSE_DELAY: Duration = Duration::from_secs(5 * 60);
 const PAGE_FLUSH_BYTES: usize = 4 << 20;
+const SWEEP_CHUNK: usize = 1024;
 
 type PaceFn = Box<dyn Fn(Duration) -> Duration + Send + Sync>;
 
 struct CachedPage {
     r: Weak<Ref>,
     bytes: i64,
+    swept: bool,
 }
 
 struct WriteState {
@@ -313,6 +315,7 @@ impl PageStore {
         self.cache.lock().ring.push(CachedPage {
             r: Arc::downgrade(r),
             bytes: size,
+            swept: false,
         });
 
         if self.resident.fetch_add(size, Ordering::SeqCst) + size
@@ -362,20 +365,37 @@ impl PageStore {
     }
 
     pub fn sweep(&self) {
-        let mut c = self.cache.lock();
-
-        let resident = &self.resident;
-        c.ring.retain(|e| {
-            if let Some(r) = e.r.upgrade()
-                && r.resident().is_some()
-            {
-                return true;
+        let mut left = self.cache.lock().ring.len();
+        let mut at = 0usize;
+        let mut marked = false;
+        loop {
+            let mut c = self.cache.lock();
+            let mut seen = 0usize;
+            while at < c.ring.len() && seen < SWEEP_CHUNK && left > 0 {
+                seen += 1;
+                left -= 1;
+                let e = &mut c.ring[at];
+                at += 1;
+                if e.swept
+                    || (e.r.strong_count() > 0
+                        && e.r.upgrade().is_some_and(|r| r.resident().is_some()))
+                {
+                    continue;
+                }
+                self.resident.fetch_sub(e.bytes, Ordering::SeqCst);
+                e.r = Weak::new();
+                e.bytes = 0;
+                e.swept = true;
+                marked = true;
             }
-            resident.fetch_sub(e.bytes, Ordering::SeqCst);
-            false
-        });
-
-        c.hand = 0;
+            if left == 0 || at >= c.ring.len() {
+                if marked {
+                    c.ring.retain(|e| !e.swept);
+                }
+                c.hand = 0;
+                return;
+            }
+        }
     }
 
     pub fn write(&self, r: &Arc<Ref>, p: &Arc<Page>) -> Result<(), BoxError> {

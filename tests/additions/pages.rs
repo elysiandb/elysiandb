@@ -162,6 +162,88 @@ fn test_pages_read_while_they_are_evicted_and_reloaded() {
     }
 }
 
+fn written_tree(store: &Arc<durable::PageStore>, prefix: &str, keys: usize) -> Tree {
+    let tok = Token::new();
+    let ld: Arc<dyn Loader> = store.clone();
+    let mut tree = Tree::new(Some(ld)).with_token(Some(&tok));
+    for i in 0..keys {
+        tree = tree
+            .put(format!("{prefix}-{i:08}").as_bytes(), &value_of(i))
+            .0;
+    }
+    tok.freeze();
+    let tree = tree.with_token(None);
+    if let Err(e) = store.flush_tree(&tree) {
+        panic!("{e}");
+    }
+    if let Err(e) = store.sync() {
+        panic!("{e}");
+    }
+    tree
+}
+
+#[test]
+fn test_a_sweep_of_a_large_cache_keeps_live_pages_and_lets_readers_through() {
+    let _serial = crate::serial();
+    const KEYS: usize = 60000;
+    let dir = TempDir::new();
+    let store = match durable::open_page_store(None, dir.path(), 1 << 30, 0) {
+        Ok(store) => store,
+        Err(e) => panic!("{e}"),
+    };
+
+    let kept = written_tree(&store, "kept", KEYS);
+    let kept_bytes = store.stats().resident;
+    let dropped = written_tree(&store, "dropped", KEYS);
+    assert!(store.stats().resident > kept_bytes);
+    drop(dropped);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let wrong = Arc::new(AtomicUsize::new(0));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let reader = {
+        let (tree, stop, wrong, reads) = (kept.clone(), stop.clone(), wrong.clone(), reads.clone());
+        thread::spawn(move || {
+            let mut i = 0usize;
+            while !stop.load(Ordering::Relaxed) {
+                if tree.get(format!("kept-{i:08}").as_bytes()).as_deref() != Some(&value_of(i)[..])
+                {
+                    wrong.fetch_add(1, Ordering::Relaxed);
+                }
+                reads.fetch_add(1, Ordering::Relaxed);
+                i = (i + 7919) % KEYS;
+            }
+        })
+    };
+
+    store.sweep();
+    while reads.load(Ordering::Relaxed) == 0 {
+        thread::yield_now();
+    }
+    stop.store(true, Ordering::Relaxed);
+    if reader.join().is_err() {
+        panic!("the reader panicked");
+    }
+
+    assert_eq!(
+        wrong.load(Ordering::Relaxed),
+        0,
+        "a reader saw a wrong value"
+    );
+    assert_eq!(
+        store.stats().resident,
+        kept_bytes,
+        "the sweep did not release exactly the dropped pages"
+    );
+    for i in (0..KEYS).step_by(997) {
+        assert_eq!(
+            kept.get(format!("kept-{i:08}").as_bytes()).as_deref(),
+            Some(&value_of(i)[..]),
+            "key {i} reads back wrong"
+        );
+    }
+}
+
 #[test]
 fn test_a_dropped_tree_is_freed_after_a_drain() {
     let _serial = crate::serial();
