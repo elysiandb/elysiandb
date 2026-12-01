@@ -2287,6 +2287,49 @@ Hooks behave exactly as described above; ElysianDB only avoids repeating work:
 
 Each script is compiled once. Every run gets a fresh JavaScript runtime, as before: creating one costs less than a microsecond, and nothing a script leaves in its globals can reach another run. The monitoring gives, per hook, its executions, duration, `ctx.query` calls, rows read and reused results.
 
+#### Cost of an Aggregate per Document
+
+An aggregation loop that keeps only the rows of the current document (the purchases of a month, the steps of a program) visits only those rows when the `ctx.query` filter holds the match, as an equality on a value of the document. When the match is a condition inside the loop instead, the loop has a single view, and computing it for one document goes through every row of the queried entity:
+
+```javascript
+function postRead(ctx) {
+  var month = ctx.entity.id
+  var purchases = ctx.query("purchase", { status: { neq: "cancelled" } })
+  var total = 0
+  for (var i = 0; i < purchases.length; i++) {
+    var p = purchases[i]
+    if (p.budget_month !== month) { continue }
+    total += p.price || 0
+  }
+  ctx.entity.spent = total
+}
+```
+
+This cost is paid when the aggregate is computed cold: the first time, and again after each write that changes its kept result. Until then, the kept result is reused. For a page of N documents over M rows, a cold read goes through N × M rows.
+
+The fast forms:
+
+* **An equality in the filter**, when each row belongs to one document only: `ctx.query("purchase", { budget_month: { eq: month }, status: { neq: "cancelled" } })`, then the same loop without the condition. Each document only visits its own rows.
+* **`ctx.group`**, when the aggregate is a count or a sum per value of a field (see Hook Context): one pass serves every document.
+* **One row per document for rows that apply to several documents.** A purchase paid in instalments counts in several months, but its `budget_month` holds only the first one. An equality on `budget_month`, like `ctx.group`, would count it in that month only and drop it from the others. Either keep the condition inside the loop, which stays correct and pays the cost above, or store one row per month it applies to, for example a `spending` entity with one document per instalment, each with its own `budget_month` and `amount`, and query that entity with an equality:
+
+```javascript
+function postRead(ctx) {
+  var month = ctx.entity.id
+  var lines = ctx.query("spending", { budget_month: { eq: month } })
+  var total = 0, count = 0
+  for (var i = 0; i < lines.length; i++) {
+    var l = lines[i]
+    total += l.amount || 0
+    count++
+  }
+  ctx.entity.spent = total
+  ctx.entity.spending_count = count
+}
+```
+
+Unlike `!==` inside the loop, an equality in the filter follows the `eq` filter: on strings, it ignores case and treats `*` as a wildcard.
+
 ---
 
 ### Priority and Ordering
