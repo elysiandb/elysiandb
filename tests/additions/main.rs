@@ -23,6 +23,7 @@ mod ready;
 mod restore;
 mod schema;
 mod segments;
+mod smooth_writes;
 mod storage;
 mod streams;
 mod tcp_routing;
