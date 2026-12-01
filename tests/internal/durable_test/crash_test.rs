@@ -180,6 +180,14 @@ pub fn run_until_down(fs: &MemFs, e: &Engine, work: impl FnOnce() + Send) {
     });
 }
 
+pub fn tolerate_down_disk(fs: &MemFs, res: std::thread::Result<()>) {
+    if let Err(payload) = res
+        && !(fs.down().wait_timeout(Duration::ZERO) && from_a_down_disk(payload.as_ref()))
+    {
+        std::panic::resume_unwind(payload);
+    }
+}
+
 fn from_a_down_disk(payload: &(dyn std::any::Any + Send)) -> bool {
     let text = payload
         .downcast_ref::<String>()
@@ -204,13 +212,19 @@ fn crash_run(dir: &Path, crash_at: i64, steps: usize) -> (MemFs, Ledger) {
 
     let mut l = Ledger::default();
     run_until_down(&fs, &e, || {
-        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run_workload(&e, &mut l, steps)
-        })) && !(fs.down().wait_timeout(Duration::ZERO) && from_a_down_disk(payload.as_ref()))
-        {
-            std::panic::resume_unwind(payload);
-        }
+        tolerate_down_disk(
+            &fs,
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_workload(&e, &mut l, steps)
+            })),
+        );
     });
+    if crash_at == 0 {
+        assert!(
+            e.smoothing_counters().ahead_pages > 0,
+            "the workload wrote no page ahead"
+        );
+    }
     e.abandon();
 
     (fs, l)

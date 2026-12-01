@@ -12,7 +12,7 @@ use elysiandb::durable::{self, DirEntry, File, Fs, FsError, OpenFlags, filepath}
 use elysiandb::gocompat::json::Value;
 use elysiandb::journal;
 
-use super::crash_test::{doc, engine_options, run_until_down, text};
+use super::crash_test::{doc, engine_options, run_until_down, text, tolerate_down_disk};
 use super::damage_test::corrupt;
 use super::memfs_test::{MemFs, new_mem_fs};
 use super::pagesio_test::GateFs;
@@ -372,11 +372,23 @@ fn crash_mixed(
 
     let mut l = MixedLedger::default();
     run_until_down(&fs, &e, || {
-        let _ = catch_unwind(AssertUnwindSafe(|| run_mixed_workload(&e, &mut l, steps)));
+        tolerate_down_disk(
+            &fs,
+            catch_unwind(AssertUnwindSafe(|| run_mixed_workload(&e, &mut l, steps))),
+        );
     });
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        let _ = e.close();
-    }));
+    if crash_at == 0 {
+        assert!(
+            e.smoothing_counters().ahead_pages > 0,
+            "the mixed workload wrote no page ahead"
+        );
+    }
+    tolerate_down_disk(
+        &fs,
+        catch_unwind(AssertUnwindSafe(|| {
+            let _ = e.close();
+        })),
+    );
     e.abandon();
 
     (fs, l)
