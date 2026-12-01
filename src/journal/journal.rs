@@ -482,12 +482,21 @@ impl Journal {
 
         self.signal();
         self.wait_written(target)?;
-        self.wait_recovered()?;
+        let seen = self.wait_recovered()?;
 
-        self.sync_dirty()
+        self.sync_dirty()?;
+
+        let st = self.mu.lock();
+        if st.failures != seen
+            && let Some(e) = &st.write_err
+        {
+            return Err(shared(e));
+        }
+
+        Ok(())
     }
 
-    fn wait_recovered(&self) -> Result<(), BoxError> {
+    fn wait_recovered(&self) -> Result<u64, BoxError> {
         let mut st = self.mu.lock();
         let start = st.attempts;
         while st.rewrite && !st.closed {
@@ -502,12 +511,12 @@ impl Journal {
             if !st.rewrite || st.closed {
                 break;
             }
-            st = self.done.wait(st);
+            st = self.done.wait_until(st, Instant::now() + HELD_WAIT).0;
         }
 
         match (&st.write_err, st.rewrite) {
             (Some(e), true) => Err(shared(e)),
-            _ => Ok(()),
+            _ => Ok(st.failures),
         }
     }
 
@@ -691,12 +700,17 @@ impl Journal {
 
         let mut st = self.mu.lock();
         st.attempts += 1;
-        if st.failures == seen && st.pending.is_empty() {
+        let recovered = st.failures == seen && st.pending.is_empty();
+        if recovered {
             st.rewrite = false;
             st.write_err = None;
             self.degraded.store(false, Ordering::SeqCst);
         }
         self.done.notify_all();
+        drop(st);
+        if !recovered {
+            self.signal();
+        }
         Ok(())
     }
 
@@ -910,6 +924,7 @@ impl Journal {
         if loc.length == 0
             || loc.length as usize > w.buf.len()
             || end > self.flushed.load(Ordering::SeqCst)
+            || self.degraded.load(Ordering::SeqCst)
         {
             return self.read_value(loc).map(Cow::Owned);
         }

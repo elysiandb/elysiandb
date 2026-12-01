@@ -31,6 +31,9 @@ struct State {
     hold_waiting: AtomicBool,
     held_written: AtomicBool,
     hold_failed: AtomicBool,
+    sync_hold: AtomicBool,
+    sync_holding: AtomicBool,
+    sync_release: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -163,6 +166,11 @@ impl File for FaultyFile {
 
     fn sync(&self) -> Result<(), FsError> {
         if is_log_file(&self.path) {
+            if self.st.sync_hold.swap(false, Ordering::SeqCst) {
+                self.st.sync_holding.store(true, Ordering::SeqCst);
+                wait_flag(&self.st.sync_release);
+                return Err(self.fail());
+            }
             if self.st.hold_armed.swap(false, Ordering::SeqCst) {
                 self.st.hold_waiting.store(true, Ordering::SeqCst);
                 wait_flag(&self.st.held_written);
@@ -546,6 +554,96 @@ struct Reply {
     status: u16,
     body: String,
     retry_after: String,
+}
+
+#[test]
+fn journal_flush_fails_while_storage_fails() {
+    let tmp = TempDir::new();
+    let fs = FaultyFs::new();
+    let opts = journal::Options {
+        mode: journal::Mode::Write,
+        fs: Some(Arc::new(fs.clone())),
+        ..journal::Options::default()
+    };
+    let j = journal::open(tmp.path(), opts).unwrap_or_else(|err| panic!("{err}"));
+    j.start();
+
+    let first = j
+        .append(&mut [record("first", b"one")])
+        .unwrap_or_else(|err| panic!("{err}"));
+    first.wait().unwrap_or_else(|err| panic!("{err}"));
+
+    fs.st.sync_hold.store(true, Ordering::SeqCst);
+    let (synced_tx, synced_rx) = std::sync::mpsc::channel();
+    let syncer = j.clone();
+    std::thread::spawn(move || {
+        let _ = synced_tx.send(syncer.flush_written().is_ok());
+    });
+    wait_flag(&fs.st.sync_holding);
+    assert!(
+        fs.st.sync_holding.load(Ordering::SeqCst),
+        "the sync was not held"
+    );
+
+    fs.st.hold_waiting.store(true, Ordering::SeqCst);
+    let (flushed_tx, flushed_rx) = std::sync::mpsc::channel();
+    let flusher = j.clone();
+    std::thread::spawn(move || {
+        let _ = flushed_tx.send(flusher.flush().is_ok());
+    });
+    std::thread::sleep(Duration::from_millis(300));
+
+    fs.st.sync_release.store(true, Ordering::SeqCst);
+    assert_eq!(
+        synced_rx.recv_timeout(GUARD).ok(),
+        Some(false),
+        "the storage error is reported"
+    );
+    assert_eq!(
+        flushed_rx.recv_timeout(GUARD).ok(),
+        Some(false),
+        "flush returned Ok"
+    );
+
+    fs.st.hold_failed.store(true, Ordering::SeqCst);
+    wait_for("the recovery", || j.failure().is_none());
+    j.flush().unwrap_or_else(|err| panic!("{err}"));
+    j.close().unwrap_or_else(|err| panic!("{err}"));
+
+    let j = journal::open(tmp.path(), journal::Options::default())
+        .unwrap_or_else(|err| panic!("{err}"));
+    let mut keys = Vec::new();
+    j.replay(journal::Position::default(), |recs| {
+        for r in recs.iter() {
+            keys.push(String::from_utf8_lossy(&r.key).into_owned());
+        }
+        Ok(())
+    })
+    .unwrap_or_else(|err| panic!("{err}"));
+    assert!(keys.contains(&"first".to_string()), "{keys:?}");
+    j.close().unwrap_or_else(|err| panic!("{err}"));
+}
+
+#[test]
+fn journal_keeps_expiring_keys_while_storage_fails() {
+    let tmp = TempDir::new();
+    let fs = FaultyFs::new();
+    let e = open(&options(tmp.path(), Some(Arc::new(fs.clone()))));
+    let at = 4_000_000_000;
+    e.kv_put(b"key", b"value", at)
+        .unwrap_or_else(|err| panic!("{err}"));
+
+    fs.st.failing.store(true, Ordering::SeqCst);
+    assert!(e.checkpoint().is_err(), "the storage error is reported");
+    assert!(e.refuses_deletes());
+    assert_eq!(e.expire_due(at), 0, "a key expired during a storage error");
+    assert!(e.kv_get(b"key").is_some());
+
+    fs.st.failing.store(false, Ordering::SeqCst);
+    wait_for("the recovery", || e.write_refusal().is_none());
+    assert_eq!(e.expire_due(at), 1, "expected the key to stay scheduled");
+    assert!(e.kv_get(b"key").is_none());
+    e.close().unwrap_or_else(|err| panic!("{err}"));
 }
 
 fn send(method: &str, path: &str) -> Reply {

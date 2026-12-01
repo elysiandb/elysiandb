@@ -249,7 +249,7 @@ The status is `healthy`, `warning` or `critical`, with these problems:
 | Code | Severity | Condition |
 | ---- | -------- | --------- |
 | `flush_failing` | critical | The last checkpoint failed |
-| `recovery_write_failing` | critical | A log write failed in the last 5 minutes, for example on a full disk. The write in progress is answered with an error and the next ones are refused until the log write succeeds: no change is acknowledged before it is in the log. Keep the server running while it is raised (see Degraded cases) |
+| `recovery_write_failing` | critical | A log write failed in the last 5 minutes, for example on a full disk. The write in progress is answered with an error within 2 s and the next ones are refused until the log write succeeds: no change is acknowledged before it is in the log. Keep the server running while it is raised (see Degraded cases) |
 | `error_rate_high` | warning | More than 1 % of at least 20 HTTP requests answered `5xx` over 5 minutes |
 | `latency_high` | warning | p95 above `log.slowRequestMs` over 5 minutes |
 | `hook_failing` | warning | A hook script failed in the last 5 minutes |
@@ -733,8 +733,8 @@ The API cache keeps its own limit, `api.cache.maxMB` (128 MB by default), and re
 
 | Case | Behaviour |
 | ---- | --------- |
-| Free space under `store.minFreeDiskMB`, or the disk answers that it is full | Writes that add data are refused with `507` `{"error":"disk full"}` and `Retry-After: 30`, TCP answers `ERR`, an `ERROR` is logged and `refused_writes_rps` counts them. Reads, queries and deletions are served, since deleting is how space comes back. Writes resume by themselves once the space is back |
-| Disk error on the log | Writes and deletions are refused with `503` `{"error":"storage write failed"}` and `Retry-After: 30`, TCP answers `ERR`, an `ERROR` is logged and the problem `recovery_write_failing` is raised. Reads and queries are served. The log write is retried until it succeeds, then writes resume by themselves. Keep the server running meanwhile (see below) |
+| Free space under `store.minFreeDiskMB` | Writes that add data are refused with `507` `{"error":"disk full"}` and `Retry-After: 30`, TCP answers `ERR`, an `ERROR` is logged and `refused_writes_rps` counts them. Reads, queries and deletions are served, since deleting is how space comes back. Writes resume by themselves once the space is back |
+| Disk error on the log, including a disk that answers that it is full | Writes and deletions are refused with `503` `{"error":"storage write failed"}`, or with `507` `{"error":"disk full"}` when the disk answers that it is full, and `Retry-After: 30`. TCP answers `ERR`, an `ERROR` is logged and the problem `recovery_write_failing` is raised. Reads and queries are served. Since deletions are refused too, space has to be freed on the volume itself. The log write is retried until it succeeds, then writes resume by themselves. Keep the server running meanwhile (see below) |
 | Failed checkpoint | An `ERROR` is logged and the problem `flush_failing` is raised. Nothing is lost: the data stays in the log and the checkpoint is tried again |
 | Memory at the container limit | With an explicit `store.memory.limitMB`, a budget above 90 % of the limit of the container is lowered to it with a `WARN`, and the process stays within it (see Memory budget) |
 

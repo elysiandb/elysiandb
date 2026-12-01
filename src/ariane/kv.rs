@@ -276,23 +276,24 @@ impl Engine {
 
     pub fn kv_delete(&self, key: &[u8]) -> bool {
         self.kv_delete_kind(key, journal::KIND_KV_DELETE, 0)
+            .unwrap_or(false)
     }
 
-    fn kv_delete_kind(&self, key: &[u8], kind: Kind, only_if_expires_at: i64) -> bool {
+    fn kv_delete_kind(&self, key: &[u8], kind: Kind, only_if_expires_at: i64) -> Option<bool> {
         if self.closed.load(Ordering::SeqCst) {
-            return false;
+            return Some(false);
         }
         if self.refuses_deletes() {
             let _ = self.refuse(self.write_refusal().unwrap_or(Error::WriteFailed));
-            return false;
+            return None;
         }
 
         let mut sh = self.kv.shard(key).write();
         let Some(entry) = sh.get(key) else {
-            return false;
+            return Some(false);
         };
         if only_if_expires_at != 0 && entry.expires_at != only_if_expires_at {
-            return false;
+            return Some(false);
         }
 
         let mut recs = vec![Record {
@@ -301,17 +302,17 @@ impl Engine {
             ..Record::default()
         }];
         let Ok(ticket) = self.journal().append(&mut recs) else {
-            return false;
+            return None;
         };
 
         self.kv.delete_locked(&mut sh, key);
         drop(sh);
 
         if kind == journal::KIND_KV_DELETE && self.wait_durable(&ticket).is_err() {
-            return false;
+            return Some(false);
         }
 
-        true
+        Some(true)
     }
 
     pub fn kv_reset(&self) -> Result<(), BoxError> {
@@ -383,13 +384,19 @@ impl Engine {
     }
 
     pub fn expire_due(&self, now: i64) -> usize {
+        if self.refuses_deletes() {
+            return 0;
+        }
+
         let buckets = self.kv.take_due(now);
 
         let mut expired = 0usize;
         for (ts, keys) in buckets {
             for key in keys {
-                if self.kv_delete_kind(&key, journal::KIND_KV_EXPIRE, ts) {
-                    expired += 1;
+                match self.kv_delete_kind(&key, journal::KIND_KV_EXPIRE, ts) {
+                    Some(true) => expired += 1,
+                    Some(false) => {}
+                    None => self.kv.schedule(&key, ts),
                 }
             }
         }
