@@ -4,7 +4,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use elysiandb::api;
 use elysiandb::ariane::seq_key;
-use elysiandb::gocompat::json::{Map, Value};
+use elysiandb::boot;
+use elysiandb::gocompat::json::{self, Map, Value};
+use elysiandb::httpd::{Request, RequestCtx};
 use elysiandb::pagetree::Tree;
 use elysiandb::storage;
 use elysiandb::uuid;
@@ -108,6 +110,63 @@ fn doc(n: usize, id: Option<String>) -> Map {
     }
     m.insert("n".to_string(), Value::Number(n as f64));
     m
+}
+
+fn post(path: &str, body: &str) -> (u16, Value) {
+    let h = boot::new_http_handler(boot::new_router());
+    let mut req = Request::new();
+    req.header.set_method("POST");
+    req.set_request_uri(path);
+    req.header.set_content_type("application/json");
+    req.set_body(body.as_bytes());
+    let mut ctx = RequestCtx::new();
+    ctx.init(&req, None);
+    h(&mut ctx);
+
+    let status = ctx.response.status_code();
+    match json::unmarshal_value(ctx.response.body()) {
+        Ok(v) => (status, v),
+        Err(err) => panic!("the response of {path} is not JSON: {err}"),
+    }
+}
+
+fn id_of(v: &Value) -> String {
+    match v {
+        Value::Object(m) => match m.get("id") {
+            Some(Value::String(id)) => id.clone(),
+            other => panic!("no id in the response: {other:?}"),
+        },
+        other => panic!("not a document: {other:?}"),
+    }
+}
+
+fn http_config(cfg: &mut elysiandb::configuration::Config) {
+    cfg.api.hooks.enabled = false;
+    cfg.api.schema.enabled = false;
+    cfg.security.authentication.enabled = false;
+}
+
+#[test]
+fn test_a_document_created_over_http_without_id_gets_a_v7_id() {
+    let _setup = crate::hook::setup_with(http_config);
+
+    let (status, created) = post("/api/ids", r#"{"n":1}"#);
+    assert_eq!(status, 200, "single create answered {created:?}");
+    let id = id_of(&created);
+    assert_v7(&id);
+    assert!(api::read_entity_by_id(ENTITY, id.as_bytes()).is_some());
+
+    let (status, created) = post("/api/ids", r#"[{"n":2},{"n":3}]"#);
+    assert_eq!(status, 200, "list create answered {created:?}");
+    let Value::Array(items) = &created else {
+        panic!("the list create did not answer a list: {created:?}");
+    };
+    assert_eq!(items.len(), 2);
+    for item in items {
+        let id = id_of(item);
+        assert_v7(&id);
+        assert!(api::read_entity_by_id(ENTITY, id.as_bytes()).is_some());
+    }
 }
 
 #[test]
