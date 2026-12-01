@@ -275,7 +275,7 @@ jobs:
             done
             docker logs "elysiandb-$arch"
             [ "$status" = healthy ]
-            headers=$(docker exec "elysiandb-$arch" wget -qSO /dev/null http://127.0.0.1:8089/health 2>&1)
+            headers=$(docker exec "elysiandb-$arch" wget -qSO /dev/null http://127.0.0.1:8089/api/ci 2>&1)
             echo "$headers"
             case "$headers" in *"X-Elysian-Version: ci"*) ;; *) exit 1 ;; esac
             docker rm -f "elysiandb-$arch"
