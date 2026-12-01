@@ -1,13 +1,18 @@
+use std::io::{self, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use elysiandb::ariane::{self, INDEX_SORT, IndexSpec};
 use elysiandb::configuration::Config;
 use elysiandb::globals;
 use elysiandb::gocompat::errors::BoxError;
 use elysiandb::gocompat::json::{Map, Value};
+use elysiandb::journal;
+use elysiandb::log::{self, Options as LogOptions};
 use elysiandb::storage;
 
 use crate::tempdir::TempDir;
@@ -192,4 +197,141 @@ fn copy_dir(from: &Path, to: &Path) {
             panic!("cannot copy {}: {err}", src.display());
         }
     }
+}
+
+#[derive(Clone, Default)]
+struct Captured(Arc<StdMutex<Vec<u8>>>);
+
+impl Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self.0.lock() {
+            Ok(mut v) => v.extend_from_slice(buf),
+            Err(p) => p.into_inner().extend_from_slice(buf),
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Captured {
+    fn text(&self) -> String {
+        match self.0.lock() {
+            Ok(v) => String::from_utf8_lossy(&v).into_owned(),
+            Err(p) => String::from_utf8_lossy(&p.into_inner()).into_owned(),
+        }
+    }
+}
+
+struct RestoreLog;
+
+impl Drop for RestoreLog {
+    fn drop(&mut self) {
+        log::set_output(None, false);
+        let _ = log::configure(&LogOptions::default());
+    }
+}
+
+const SORTED_ENTITY: &[u8] = b"articles";
+const SORTED_FIELD: &str = "title";
+const SORTED_DOCS: usize = 600;
+const SORTED_BATCH: usize = 50;
+const TITLE_BYTES: usize = 600;
+
+fn sorted_key(i: usize) -> String {
+    format!("doc{:06}", (i * 7919) % 100_003)
+}
+
+#[test]
+fn test_index_pages_read_back_after_a_checkpoint() {
+    let _serial = crate::serial();
+    let captured = Captured::default();
+    let _ = log::configure(&LogOptions::default());
+    log::set_output(Some(Box::new(captured.clone())), false);
+    let _restore = RestoreLog;
+
+    let dir = TempDir::new();
+    let e = match ariane::open(ariane::Options {
+        folder: dir.path().to_path_buf(),
+        shards: 4,
+        durability: journal::Mode::Write,
+        page_segment_size: 32 << 10,
+        page_cache_bytes: 64 << 10,
+        cache_bytes: 1,
+        ..ariane::Options::default()
+    }) {
+        Ok(e) => e,
+        Err(err) => panic!("cannot open the engine: {err}"),
+    };
+
+    if let Err(err) = e.update(|tx| {
+        tx.ensure_type(SORTED_ENTITY);
+        Ok(())
+    }) {
+        panic!("cannot declare the entity: {err}");
+    }
+    let spec = IndexSpec::new(INDEX_SORT, SORTED_FIELD);
+    assert!(
+        e.ensure_index(SORTED_ENTITY, &spec),
+        "the index is not ready"
+    );
+
+    for start in (0..SORTED_DOCS).step_by(SORTED_BATCH) {
+        let written = e.update(|tx| {
+            for i in start..start + SORTED_BATCH {
+                let key = sorted_key(i);
+                let mut d = Map::new();
+                d.insert("id".to_string(), Value::String(key.clone()));
+                d.insert(
+                    SORTED_FIELD.to_string(),
+                    Value::String(format!("{key}{}", "t".repeat(TITLE_BYTES))),
+                );
+                tx.put(SORTED_ENTITY, key.as_bytes(), &d)?;
+            }
+            Ok(())
+        });
+        if let Err(err) = written {
+            panic!("cannot write the documents: {err}");
+        }
+    }
+
+    let checkpointed = e.checkpoint();
+    let logged = captured.text();
+
+    let read = catch_unwind(AssertUnwindSafe(|| {
+        let snap = e.snapshot(SORTED_ENTITY);
+        let view = snap.index(&spec)?;
+        let mut seqs = Vec::new();
+        view.scan_range(None, None, |_, seq| {
+            seqs.push(seq);
+            true
+        });
+        Some(
+            seqs.into_iter()
+                .map(|seq| String::from_utf8_lossy(&snap.indexed(seq).id()).into_owned())
+                .collect::<Vec<String>>(),
+        )
+    }));
+    e.abandon();
+
+    if let Err(err) = checkpointed {
+        panic!("the checkpoint failed: {err}");
+    }
+    assert!(
+        !logged.contains("a background task failed"),
+        "a background task reported an error"
+    );
+    let ids = match read {
+        Ok(Some(ids)) => ids,
+        Ok(None) => panic!("the index is not available"),
+        Err(_) => panic!("the index could not be read back"),
+    };
+    let mut expected: Vec<String> = (0..SORTED_DOCS).map(sorted_key).collect();
+    expected.sort();
+    assert_eq!(
+        ids, expected,
+        "the index does not list the documents in order"
+    );
 }
