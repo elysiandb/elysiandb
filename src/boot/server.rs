@@ -79,11 +79,9 @@ pub fn refuse_writes_without_disk(next: Handler) -> Handler {
             return;
         }
 
-        if let Some(err) = refusal_for(
-            ctx.is_delete() || reset,
-            storage::write_refusal(),
-            storage::refuses_deletes(),
-        ) {
+        let refusal = storage::write_refusal();
+        let refuses_deletes = refusal.is_some() && storage::refuses_deletes();
+        if let Some(err) = refusal_for(ctx.is_delete() || reset, refusal, refuses_deletes) {
             storage::note_refused_write();
             send_refused_write(ctx, err);
             return;
