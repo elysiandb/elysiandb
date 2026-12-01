@@ -789,7 +789,7 @@ A write answered `507` or `503` while it was being written can still appear late
 
 ### Stopped checkpoints
 
-A checkpoint writes the changed pages to a new segment and synchronizes them to disk (fsync). When that synchronization fails, an `ERROR` is logged and the checkpoint is tried again 10 seconds later. Checkpoints get at most 3 such failures in all: at the third, they stop until the next restart, and an `ERROR` says so.
+A checkpoint writes the changed pages to a page segment and synchronizes them to disk (fsync). When that synchronization fails, an `ERROR` is logged and the checkpoint is tried again 10 seconds later. Checkpoints get at most 3 such failures in all: at the third, they stop until the next restart, and an `ERROR` says so.
 
 Writes go on through the log while checkpoints are stopped, and every acknowledged write stays in the log, until the first of these bounds is reached:
 
