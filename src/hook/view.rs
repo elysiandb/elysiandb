@@ -1,5 +1,6 @@
 use std::any::Any;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -51,6 +52,16 @@ const OWNER_NONE: u32 = 0;
 const OWNER_ALL: u32 = 1;
 const OWNER_IRREGULAR: u32 = 2;
 const OWNER_FIRST_PART: u32 = 3;
+const MAX_GROUPS: usize = 4096;
+const GROUP_OVERHEAD: i64 = 64;
+const KEYED_PREFIX: char = '\u{1}';
+const GROUP_PREFIX: char = '\u{2}';
+const SHARED_KEY: &str = "\u{3}";
+const OPAQUE_VAL: Val = Val {
+    n: 0.0,
+    id: 0,
+    k: VKind::Opaque,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ViewErr {
@@ -351,6 +362,8 @@ pub(crate) struct ViewState {
     folds: Arc<FoldCache>,
     pub(crate) irregular: i64,
     rows: i64,
+    meta: Option<Arc<ViewPart>>,
+    groups: Arc<BTreeMap<String, Arc<[Val]>>>,
 }
 
 fn shard_of(key: &str) -> usize {
@@ -420,6 +433,7 @@ pub(crate) struct View {
     base: Filters,
     part_field: String,
     fields: Vec<String>,
+    def: Option<Arc<FoldDef>>,
     pinned: AtomicBool,
     used: AtomicI64,
     refused: AtomicI64,
@@ -443,7 +457,13 @@ pub(crate) static VIEWS: ViewSet = ViewSet {
     st: Mutex::new(None),
 };
 
-fn view_key(entity: &str, base: &Filters, part_field: &str, fields: &[String]) -> Vec<u8> {
+fn view_key(
+    entity: &str,
+    base: &Filters,
+    part_field: &str,
+    fields: &[String],
+    def: Option<&Arc<FoldDef>>,
+) -> Vec<u8> {
     let mut k = Vec::new();
     k.extend_from_slice(entity.as_bytes());
     k.push(0);
@@ -457,6 +477,11 @@ fn view_key(entity: &str, base: &Filters, part_field: &str, fields: &[String]) -
         }
         k.extend_from_slice(f.as_bytes());
     }
+    if let Some(def) = def {
+        k.push(0);
+        k.push(b'p');
+        k.extend_from_slice(&def.id);
+    }
     k
 }
 
@@ -468,8 +493,9 @@ impl ViewSet {
         base: &Filters,
         part_field: &str,
         fields: &[String],
+        def: Option<&Arc<FoldDef>>,
     ) -> Option<Arc<View>> {
-        let key = view_key(entity, base, part_field, fields);
+        let key = view_key(entity, base, part_field, fields, def);
 
         let mut g = self.st.lock();
         let s = g.get_or_insert_with(ViewSetState::default);
@@ -496,6 +522,7 @@ impl ViewSet {
             base: base.clone(),
             part_field: part_field.to_string(),
             fields: fields.to_vec(),
+            def: def.cloned(),
             pinned: AtomicBool::new(false),
             used: AtomicI64::new(0),
             refused: AtomicI64::new(0),
@@ -542,12 +569,14 @@ impl ViewSet {
                     continue;
                 }
 
+                let partitioned = def.partitioned().then_some(def);
                 if let Some(v) = self.get(
                     e,
                     &def.target,
                     &def.base_filters,
                     &def.part_field,
                     &def.fields,
+                    partitioned,
                 ) {
                     v.pinned.store(true, Ordering::SeqCst);
                     want.insert(v.key.clone());
@@ -794,9 +823,18 @@ impl View {
             folds: Arc::new(FoldCache::new()),
             irregular: 0,
             rows: 0,
+            meta: None,
+            groups: Arc::new(BTreeMap::new()),
         };
         let mut b = Batch::new(self, m, &empty, snap.version(), snap.generation());
         b.rebuilding = true;
+        if self.def.is_some() {
+            b.next.meta = Some(Arc::new(ViewPart {
+                covered: snap.version(),
+                version: snap.version(),
+                ..ViewPart::default()
+            }));
+        }
 
         let mut failed: Option<String> = None;
         snap.scan_values(|d, raw| {
@@ -925,6 +963,7 @@ struct Batch<'a> {
     delta: i64,
     owner_cap: usize,
     rebuilding: bool,
+    lits: Vec<Val>,
 }
 
 fn part_ptr(p: &Arc<ViewPart>) -> usize {
@@ -951,8 +990,22 @@ impl<'a> Batch<'a> {
             folds: st.folds.clone(),
             irregular: st.irregular,
             rows: st.rows,
+            meta: st.meta.clone(),
+            groups: st.groups.clone(),
         };
         let owner_cap = m.owner.cap;
+        let lits = match &v.def {
+            Some(def) => def
+                .lits
+                .iter()
+                .map(|s| Val {
+                    k: VKind::Str,
+                    id: next.table.intern(s),
+                    n: 0.0,
+                })
+                .collect(),
+            None => Vec::new(),
+        };
 
         Batch {
             v,
@@ -966,6 +1019,7 @@ impl<'a> Batch<'a> {
             delta: 0,
             owner_cap,
             rebuilding: false,
+            lits,
         }
     }
 
@@ -1070,16 +1124,154 @@ impl<'a> Batch<'a> {
         (self.next.table.intern(&lower) + OWNER_FIRST_PART, true)
     }
 
+    fn classify_cells(&mut self, def: &FoldDef, cells: &[Val]) -> u32 {
+        let strs = self.next.table.snapshot();
+        let mut fr = acquire_frame(
+            def.regs.len(),
+            def.locals,
+            def.lits.len(),
+            def.frees.len(),
+            strs,
+        );
+        fr.lits.copy_from_slice(&self.lits);
+        for f in fr.free.iter_mut() {
+            *f = OPAQUE_VAL;
+        }
+        for r in fr.regs.iter_mut() {
+            *r = num_val(0.0);
+        }
+        fr.probe = true;
+        fr.stop_at_gate = true;
+
+        let r = def.body.run(&mut fr, cells);
+        let bail = fr.bail || matches!(r, Ctl::Bail | Ctl::Return);
+        let touched = fr.touched;
+        release_frame(fr);
+
+        let key = match r {
+            _ if bail => self.group_key(def, cells),
+            _ if touched => SHARED_KEY.to_string(),
+            Ctl::Gate(g) => {
+                let a = cells[def.gates[g].0];
+                if a.k == VKind::Opaque {
+                    self.group_key(def, cells)
+                } else {
+                    let strs = self.next.table.snapshot();
+                    let text = if a.k == VKind::Str {
+                        strs.get(a.id as usize)
+                    } else {
+                        ""
+                    };
+                    match exact_key(g, a, text) {
+                        Some(k) => k,
+                        None => return OWNER_NONE,
+                    }
+                }
+            }
+            _ => return OWNER_NONE,
+        };
+
+        self.next.table.intern(&key) + OWNER_FIRST_PART
+    }
+
+    fn group_key(&mut self, def: &FoldDef, cells: &[Val]) -> String {
+        let mut key = String::with_capacity(1 + def.decision.len() * 26);
+        key.push(GROUP_PREFIX);
+        for &col in &def.decision {
+            let v = cells[col];
+            key.push_str(&format!(
+                "{:02x}{:016x}{:08x}",
+                v.k as u8,
+                v.n.to_bits(),
+                v.id
+            ));
+        }
+
+        if self.next.groups.contains_key(&key) {
+            return key;
+        }
+        if self.next.groups.len() >= MAX_GROUPS {
+            return SHARED_KEY.to_string();
+        }
+
+        let mut rep = vec![UNDEF_VAL; self.width];
+        for &col in &def.decision {
+            rep[col] = cells[col];
+        }
+        self.delta += key.len() as i64 + self.width as i64 * VAL_BYTES + GROUP_OVERHEAD;
+        Arc::make_mut(&mut self.next.groups).insert(key.clone(), rep.into());
+
+        key
+    }
+
+    fn shared_kind(key: &str) -> bool {
+        !key.is_empty() && !key.starts_with(KEYED_PREFIX)
+    }
+
+    fn note_meta(&mut self, key: &str, d: ViewDelta, rows: i64) {
+        if self.v.def.is_none() || !Batch::shared_kind(key) {
+            return;
+        }
+
+        let Some(mut meta) = self.next.meta.take() else {
+            return;
+        };
+        {
+            let p = Arc::make_mut(&mut meta);
+            p.rows = (p.rows as i64 + rows) as usize;
+            if d.has_new && d.seq > p.last {
+                p.last = d.seq;
+            }
+            self.record(p, d);
+        }
+        self.next.meta = Some(meta);
+    }
+
+    fn dropped(&mut self, key: &str) {
+        if self.v.def.is_none() {
+            return;
+        }
+
+        if key.starts_with(GROUP_PREFIX)
+            && let Some(rep) = Arc::make_mut(&mut self.next.groups).remove(key)
+        {
+            self.delta -= key.len() as i64 + rep.len() as i64 * VAL_BYTES + GROUP_OVERHEAD;
+        }
+
+        if key.starts_with(KEYED_PREFIX)
+            && let Some(mut meta) = self.next.meta.take()
+        {
+            {
+                let p = Arc::make_mut(&mut meta);
+                p.version = self.lsn;
+                p.covered = self.lsn;
+                p.recent = Vec::new();
+                p.recent_cap = 0;
+            }
+            self.next.meta = Some(meta);
+        }
+    }
+
     fn apply(&mut self, seq: u32, doc: Option<&Map>) {
         let before = self.owner_of(seq);
 
         let mut after = OWNER_NONE;
         let mut cells: Vec<Val> = Vec::new();
         if let Some(doc) = doc {
-            let (owner, in_view) = self.classify(doc);
-            after = owner;
-            if in_view {
-                cells = self.cells_of(doc);
+            if let Some(def) = self.v.def.clone() {
+                if api::filters_match_entity(doc, &self.v.base) {
+                    cells = self.cells_of(doc);
+                    after = self.classify_cells(&def, &cells);
+                    if after == OWNER_NONE {
+                        cells = Vec::new();
+                    }
+                }
+            } else {
+                let (owner, in_view) = self.classify(doc);
+                after = owner;
+                if in_view {
+                    cells = self.cells_of(doc);
+                }
             }
         }
         let cells: Arc<[Val]> = cells.into();
@@ -1095,59 +1287,55 @@ impl<'a> Batch<'a> {
             let key = self.part_key(before);
             if before == after {
                 let old = self.with_part(&key, |b, p| b.update(p, seq, &cells));
-                self.with_part(&key, |b, p| {
-                    b.record(
-                        p,
-                        ViewDelta {
-                            lsn: 0,
-                            seq,
-                            old: old.clone(),
-                            new: cells.clone(),
-                            had_old: true,
-                            has_new: true,
-                        },
-                    )
-                });
+                let d = ViewDelta {
+                    lsn: 0,
+                    seq,
+                    old: old.clone(),
+                    new: cells.clone(),
+                    had_old: true,
+                    has_new: true,
+                };
+                self.with_part(&key, |b, p| b.record(p, d.clone()));
+                self.note_meta(&key, d, 0);
                 self.set_owner(seq, after);
                 return;
             }
 
             let old = self.with_part(&key, |b, p| b.remove(p, seq));
+            let d = ViewDelta {
+                lsn: 0,
+                seq,
+                old: old.clone(),
+                new: Arc::from(Vec::new()),
+                had_old: true,
+                has_new: false,
+            };
             let empty = self.with_part(&key, |b, p| {
-                b.record(
-                    p,
-                    ViewDelta {
-                        lsn: 0,
-                        seq,
-                        old: old.clone(),
-                        new: Arc::from(Vec::new()),
-                        had_old: true,
-                        has_new: false,
-                    },
-                );
+                b.record(p, d.clone());
                 p.rows == 0
             });
+            self.note_meta(&key, d, -1);
             if empty {
                 self.drop_part(&key);
+                self.dropped(&key);
             }
         }
 
         if after >= OWNER_ALL && after != OWNER_IRREGULAR {
             let key = self.part_key(after);
+            let d = ViewDelta {
+                lsn: 0,
+                seq,
+                old: Arc::from(Vec::new()),
+                new: cells.clone(),
+                had_old: false,
+                has_new: true,
+            };
             self.with_part(&key, |b, p| {
                 b.insert(p, seq, &cells);
-                b.record(
-                    p,
-                    ViewDelta {
-                        lsn: 0,
-                        seq,
-                        old: Arc::from(Vec::new()),
-                        new: cells.clone(),
-                        had_old: false,
-                        has_new: true,
-                    },
-                );
+                b.record(p, d.clone());
             });
+            self.note_meta(&key, d, 1);
         }
 
         self.set_owner(seq, after);
@@ -1477,9 +1665,20 @@ impl FoldDef {
         }
 
         let i = part.recent.partition_point(|d| d.lsn <= e.ver);
+        let deltas: Vec<&ViewDelta> = part.recent[i..].iter().collect();
+        self.replay(fr, e, &deltas, base)
+    }
+
+    fn replay(
+        &self,
+        fr: &mut Frame,
+        e: &FoldEntry,
+        deltas: &[&ViewDelta],
+        base: usize,
+    ) -> Option<(Vec<Val>, u32)> {
         let mut regs = e.regs.clone();
         let mut last = e.last;
-        for d in &part.recent[i..] {
+        for d in deltas {
             if !d.had_old && d.seq > last {
                 fr.regs.copy_from_slice(&regs);
                 fr.touched = false;
@@ -1563,6 +1762,11 @@ impl FoldDef {
 
         let base = fr.tmp.len();
         let width = self.fields.len();
+
+        if v.def.is_some() {
+            return Ok(self.evaluate_partitioned(fr, v, st, base, width, lane, check));
+        }
+
         let part = st.part(part_key);
 
         let output = |fr: &Frame| -> (Vec<Val>, Vec<String>) {
@@ -1671,6 +1875,246 @@ impl FoldDef {
 
         Ok(Ok(Some(output(fr))))
     }
+
+    fn applies(&self, fr: &mut Frame, rep: &[Val], initial: &[Val], base: usize) -> bool {
+        fr.tmp.truncate(base);
+        fr.regs.copy_from_slice(initial);
+        fr.touched = false;
+        fr.bail = false;
+        fr.trace.clear();
+        fr.probe = true;
+        let r = self.body.run(fr, rep);
+        fr.probe = false;
+        let hit = fr.bail || fr.touched || matches!(r, Ctl::Bail | Ctl::Return);
+        fr.bail = false;
+        fr.touched = false;
+        fr.tmp.truncate(base);
+
+        hit
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_partitioned(
+        &self,
+        fr: &mut Frame,
+        v: &View,
+        st: &ViewState,
+        base: usize,
+        width: usize,
+        lane: &dyn Fn() -> Result<api::LaneSlot, GuardError>,
+        check: &dyn Fn() -> Result<(), GuardError>,
+    ) -> Result<FoldOut, GuardError> {
+        let output = |fr: &Frame| -> (Vec<Val>, Vec<String>) {
+            let out = fr.regs.clone();
+            let names = out
+                .iter()
+                .map(|r| {
+                    if is_string(*r) {
+                        fr.str(*r).to_string()
+                    } else {
+                        String::new()
+                    }
+                })
+                .collect();
+            (out, names)
+        };
+
+        let Some(meta) = st.meta.as_deref() else {
+            return Ok(None);
+        };
+
+        let mut parts: Vec<&ViewPart> = Vec::new();
+        let mut ver = meta.version;
+        let mut last = meta.last;
+        for (g, &(_, free)) in self.gates.iter().enumerate() {
+            let x = fr.free[free];
+            if x.k == VKind::Arr || x.k == VKind::Opaque {
+                return Ok(None);
+            }
+            let text = if is_string(x) { fr.str(x) } else { "" };
+            let Some(key) = exact_key(g, x, text) else {
+                continue;
+            };
+            if let Some(p) = st.part(&key).filter(|p| p.rows > 0) {
+                ver = ver.max(p.version);
+                last = last.max(p.last);
+                parts.push(p);
+            }
+        }
+
+        let mut key: Vec<u8> = Vec::with_capacity(96);
+        key.extend_from_slice(&self.id);
+        key.push(0);
+        for r in fr.regs.iter() {
+            append_val_key(&mut key, fr, *r);
+        }
+        for f in fr.free.iter() {
+            append_val_key(&mut key, fr, *f);
+        }
+
+        let initial = fr.regs.clone();
+        let e = st.folds.get(&key);
+        if let Some(e) = &e
+            && e.ver == ver
+        {
+            FOLD_COUNTERS.cached.fetch_add(1, Ordering::SeqCst);
+            fr.regs.copy_from_slice(&e.regs);
+            return Ok(Some(output(fr)));
+        }
+
+        if let Some(e) = &e
+            && e.ver < ver
+            && e.ver >= meta.covered
+            && parts.iter().all(|p| e.ver >= p.covered)
+        {
+            let mut deltas: Vec<&ViewDelta> = Vec::new();
+            for p in parts.iter().copied().chain(std::iter::once(meta)) {
+                let i = p.recent.partition_point(|d| d.lsn <= e.ver);
+                deltas.extend(p.recent[i..].iter());
+            }
+            deltas.sort_by_key(|d| (d.lsn, d.seq));
+            if let Some((regs, last)) = self.replay(fr, e, &deltas, base) {
+                FOLD_COUNTERS.incremental.fetch_add(1, Ordering::SeqCst);
+                fr.regs.copy_from_slice(&regs);
+                fr.tmp.truncate(base);
+                if cacheable_regs(&regs) {
+                    let delta = st.folds.put(key, FoldEntry { ver, last, regs });
+                    v.add_cost(delta);
+                }
+                return Ok(Some(output(fr)));
+            }
+            fr.bail = false;
+        }
+
+        if let Some(p) = st.part(SHARED_KEY).filter(|p| p.rows > 0) {
+            parts.push(p);
+        }
+
+        let mut _slot = None;
+        let mut rows: usize = parts.iter().map(|p| p.rows).sum();
+        if rows + st.groups.len() >= FOLD_LANE_MIN_ROWS {
+            _slot = Some(lane()?);
+        }
+
+        let mut probes = 0usize;
+        for (gk, rep) in st.groups.iter() {
+            probes += 1;
+            if probes.is_multiple_of(VIEW_CHUNK_ROWS) {
+                check()?;
+            }
+            let Some(p) = st.part(gk).filter(|p| p.rows > 0) else {
+                continue;
+            };
+            if self.applies(fr, rep, &initial, base) {
+                rows += p.rows;
+                parts.push(p);
+            }
+        }
+
+        let visited = rows + probes;
+        if _slot.is_none() && visited >= FOLD_LANE_MIN_ROWS {
+            _slot = Some(lane()?);
+        }
+
+        FOLD_COUNTERS.full.fetch_add(1, Ordering::SeqCst);
+        fr.regs.copy_from_slice(&initial);
+        if !self.merged_pass(fr, &parts, base, width, check)? {
+            return Ok(None);
+        }
+        fr.tmp.truncate(base);
+
+        if visited >= FOLD_CACHE_MIN_ROWS
+            && cacheable_regs(&fr.regs)
+            && e.as_ref().is_none_or(|e| e.ver < ver)
+        {
+            let delta = st.folds.put(
+                key,
+                FoldEntry {
+                    ver,
+                    last,
+                    regs: fr.regs.clone(),
+                },
+            );
+            v.add_cost(delta);
+        }
+
+        Ok(Some(output(fr)))
+    }
+
+    fn merged_pass(
+        &self,
+        fr: &mut Frame,
+        parts: &[&ViewPart],
+        base: usize,
+        width: usize,
+        check: &dyn Fn() -> Result<(), GuardError>,
+    ) -> Result<bool, GuardError> {
+        if parts.len() == 1 {
+            return self.full_pass(fr, parts[0], base, width, check);
+        }
+
+        let mut at: Vec<(usize, usize)> = vec![(0, 0); parts.len()];
+        let mut heap: BinaryHeap<Reverse<(u32, usize)>> = BinaryHeap::with_capacity(parts.len());
+        for (i, p) in parts.iter().enumerate() {
+            if let Some(c) = p.chunks.first() {
+                heap.push(Reverse((c.seqs.v[0], i)));
+            }
+        }
+
+        let mut n = 0usize;
+        while let Some(Reverse((_, i))) = heap.pop() {
+            if n.is_multiple_of(VIEW_CHUNK_ROWS) {
+                check()?;
+            }
+            n += 1;
+
+            let (ci, ri) = at[i];
+            let c = &parts[i].chunks[ci];
+            if !self.run_row(fr, &c.cells.v[ri * width..(ri + 1) * width], base) {
+                return Ok(false);
+            }
+
+            let next = if ri + 1 < c.seqs.len() {
+                Some((ci, ri + 1))
+            } else if ci + 1 < parts[i].chunks.len() {
+                Some((ci + 1, 0))
+            } else {
+                None
+            };
+            if let Some((nc, nr)) = next {
+                at[i] = (nc, nr);
+                heap.push(Reverse((parts[i].chunks[nc].seqs.v[nr], i)));
+            }
+        }
+
+        Ok(true)
+    }
+}
+
+fn exact_key(g: usize, v: Val, text: &str) -> Option<String> {
+    let mut k = String::with_capacity(16 + text.len());
+    k.push(KEYED_PREFIX);
+    k.push_str(&format!("{g:08x}"));
+    match v.k {
+        VKind::Str | VKind::Tmp => {
+            k.push('s');
+            k.push_str(text);
+        }
+        VKind::Num => {
+            if v.n.is_nan() {
+                return None;
+            }
+            let n = if v.n == 0.0 { 0.0f64 } else { v.n };
+            k.push('n');
+            k.push_str(&format!("{:016x}", n.to_bits()));
+        }
+        VKind::Bool => k.push_str(if v.n != 0.0 { "b1" } else { "b0" }),
+        VKind::Null => k.push('z'),
+        VKind::Undef => k.push('u'),
+        VKind::Arr | VKind::Opaque => return None,
+    }
+
+    Some(k)
 }
 
 fn cacheable_regs(regs: &[Val]) -> bool {
@@ -1769,7 +2213,7 @@ impl Request {
         rt: &mut Runtime,
         h: &Hook,
         run: &Guard,
-        def: &FoldDef,
+        def: &Arc<FoldDef>,
         tok: &ViewToken,
         regs: &[Value],
         free: &[Value],
@@ -1788,7 +2232,7 @@ impl Request {
         rt: &mut Runtime,
         h: &Hook,
         run: &Guard,
-        def: &FoldDef,
+        def: &Arc<FoldDef>,
         tok: &ViewToken,
         regs: &[Value],
         free: &[Value],
@@ -1836,7 +2280,29 @@ impl Request {
             return Ok(Ok(None));
         }
 
-        let Some(v) = VIEWS.get(&e, &tok.target, &base, &def.part_field, &def.fields) else {
+        if def.partitioned()
+            && let Some(v) = VIEWS.get(
+                &e,
+                &tok.target,
+                &base,
+                &def.part_field,
+                &def.fields,
+                Some(def),
+            )
+        {
+            v.used.store(unix_now(), Ordering::SeqCst);
+            let start = Instant::now();
+            match self.pinned_view(&v, &e) {
+                Ok((st, cold)) => {
+                    return self.fold_with(rt, h, run, def, &v, &st, "", regs, free, cold, start);
+                }
+                Err((ViewErr::Refused, _)) => {}
+                Err((ViewErr::Guard(g), _)) => return Ok(Err(g)),
+                Err(_) => return Ok(Ok(None)),
+            }
+        }
+
+        let Some(v) = VIEWS.get(&e, &tok.target, &base, &def.part_field, &def.fields, None) else {
             return Ok(Ok(None));
         };
         v.used.store(unix_now(), Ordering::SeqCst);
@@ -1853,6 +2319,24 @@ impl Request {
             return Ok(Ok(None));
         }
 
+        self.fold_with(rt, h, run, def, &v, &st, &part_key, regs, free, cold, start)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fold_with(
+        &self,
+        rt: &mut Runtime,
+        h: &Hook,
+        run: &Guard,
+        def: &FoldDef,
+        v: &View,
+        st: &ViewState,
+        part_key: &str,
+        regs: &[Value],
+        free: &[Value],
+        cold: bool,
+        start: Instant,
+    ) -> JsResult<Result<FoldOut, GuardError>> {
         let patient: Option<Guard> = self.inner_guard().map(|g| Guard::until(Some(g), None));
         let held = if run.laned {
             Some(run)
@@ -1863,7 +2347,7 @@ impl Request {
         let guard = self.guard();
         let check = || api::guard::check(guard);
 
-        let out = match def.evaluate(rt, &v, &st, &part_key, regs, free, &lane, &check)? {
+        let out = match def.evaluate(rt, v, st, part_key, regs, free, &lane, &check)? {
             Err(e) => return Ok(Err(e)),
             Ok(None) => return Ok(Ok(None)),
             Ok(Some(o)) => o,
@@ -1875,7 +2359,11 @@ impl Request {
             RESULTS.hits.fetch_add(1, Ordering::SeqCst);
         }
 
-        let rows = st.part(&part_key).map_or(0, |p| p.rows);
+        let rows = if v.def.is_some() {
+            st.rows.max(0) as usize
+        } else {
+            st.part(part_key).map_or(0, |p| p.rows)
+        };
         observe_fold(h, rows, !cold, start);
 
         Ok(Ok(Some(out)))

@@ -2,6 +2,7 @@ mod bench;
 mod chain;
 mod corpus;
 mod deep;
+mod partition;
 
 use std::sync::Arc;
 

@@ -73,6 +73,16 @@ pub(crate) struct Frame {
     pub(crate) ret: Val,
     pub(crate) bail: bool,
     pub(crate) touched: bool,
+    pub(crate) probe: bool,
+    pub(crate) stop_at_gate: bool,
+    pub(crate) trace: Vec<TraceStep>,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub(crate) struct TraceStep {
+    pub(crate) write: usize,
+    pub(crate) locals: Vec<Val>,
 }
 
 pub(crate) fn is_string(v: Val) -> bool {
@@ -339,6 +349,7 @@ pub(crate) enum Ctl {
     Continue,
     Return,
     Bail,
+    Gate(usize),
 }
 
 #[derive(Clone, Debug)]
@@ -379,6 +390,7 @@ pub(crate) enum Stmt {
     UpdateLocal(usize, f64),
     AssignReg(usize, u8, Expr),
     AssignLocal(usize, u8, Expr),
+    Gate(usize, usize, usize),
 }
 
 impl Expr {
@@ -528,6 +540,10 @@ impl Stmt {
                 Ctl::Next
             }
             Stmt::UpdateReg(i, delta) => {
+                if fr.probe {
+                    fr.record(self);
+                    return Ctl::Next;
+                }
                 let r = &mut fr.regs[*i];
                 if r.k != VKind::Num {
                     return Ctl::Bail;
@@ -545,6 +561,10 @@ impl Stmt {
                 Ctl::Next
             }
             Stmt::AssignReg(i, op, right) => {
+                if fr.probe {
+                    fr.record(self);
+                    return Ctl::Next;
+                }
                 let mut v = right.eval(fr, row);
                 if fr.bail {
                     return Ctl::Bail;
@@ -571,7 +591,31 @@ impl Stmt {
                 fr.local[*slot] = v;
                 Ctl::Next
             }
+            Stmt::Gate(g, col, free) => {
+                if fr.stop_at_gate {
+                    return Ctl::Gate(*g);
+                }
+                let a = row[*col];
+                if a.k == VKind::Opaque {
+                    fr.bail = true;
+                }
+                let b = fr.free[*free];
+                if fr.strict_eq(a, b) {
+                    return Ctl::Next;
+                }
+                Ctl::Continue
+            }
         }
+    }
+}
+
+impl Frame {
+    fn record(&mut self, write: &Stmt) {
+        self.trace.push(TraceStep {
+            write: write as *const Stmt as usize,
+            locals: self.local.clone(),
+        });
+        self.touched = true;
     }
 }
 
@@ -600,6 +644,9 @@ pub(crate) fn acquire_frame(
     fr.strs = Some(strs);
     fr.bail = false;
     fr.touched = false;
+    fr.probe = false;
+    fr.stop_at_gate = false;
+    fr.trace.clear();
     fr.ret = UNDEF_VAL;
 
     fr
@@ -607,6 +654,7 @@ pub(crate) fn acquire_frame(
 
 pub(crate) fn release_frame(mut fr: Frame) {
     fr.tmp.clear();
+    fr.trace.clear();
     fr.strs = None;
     FRAMES.with(|f| {
         let mut f = f.borrow_mut();
