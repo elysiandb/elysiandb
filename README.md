@@ -151,7 +151,7 @@ make build-admin   # optional: builds the Admin UI, embedded by the next build
 make build && ./elysiandb server
 ```
 
-`make build` stamps the binary with the version from `git describe`, returned in the `X-Elysian-Version` header and by `/stats`; outside a git checkout, from a source archive for example, it reports `dev`. A plain `cargo build` reports `dev`:
+`make build` stamps the binary with the version from `git describe`, returned on authenticated requests in the `X-Elysian-Version` header, and by `/stats`; outside a git checkout, from a source archive for example, it reports `dev`. A plain `cargo build` reports `dev`:
 
 ```bash
 cargo build --release && ./target/release/elysiandb server
