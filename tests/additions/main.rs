@@ -31,6 +31,7 @@ mod split_recovery;
 mod storage;
 mod streams;
 mod tcp_routing;
+mod version_header;
 mod workers;
 mod writes;
 

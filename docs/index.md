@@ -286,7 +286,7 @@ The memory budget adds `memory_budget_bytes`, `memory_live_bytes` (memory alloca
 ## REST API
 
 ElysianDB automatically exposes REST endpoints per entity. Entities are inferred from the URL.
-(All HTTP requests return a `X-Elysian-Version` header with the version the binary was built with, see Versioning below)
+`X-Elysian-Version` is sent on responses to requests that passed authentication, and on every API response when authentication is disabled. `/health`, `/ready`, `/api/security/login`, and `/metrics` when it is read with the Prometheus token, do not send it. Administrators can read the version from `GET /monitoring/overview`, and from `GET /stats` when `stats.enabled` is set.
 For some requests, there is a `X-Elysian-Cache` header with values : `HIT` or `MISS`
 
 ### CRUD Operations
@@ -1894,7 +1894,7 @@ Accounts, ACLs and hooks have no ACL of their own: every admin can manage all of
 * Passwords are never returned by the API
 * Passwords are hashed using bcrypt with a server-side secret
 * All responses are JSON
-* All endpoints return the `X-Elysian-Version` header
+* `X-Elysian-Version` is sent on responses to requests that passed authentication, and on every API response when authentication is disabled. `/health`, `/ready`, `/api/security/login`, and `/metrics` when it is read with the Prometheus token, do not send it. Administrators can read the version from `GET /monitoring/overview`, and from `GET /stats` when `stats.enabled` is set.
 
 ---
 
@@ -2676,7 +2676,7 @@ The binary embeds the Admin UI found in `adminui/dist` when it is built, or in t
 
 ### Versioning
 
-The version reported by `X-Elysian-Version` and `/stats` is set at build time. `make build`, `make install` and `make server` use `git describe --tags --always --dirty` without its leading `v` (for example `0.1.14` on a release tag, `0.1.14-3-g244e812` three commits later), and `dev` outside a git checkout, from a source archive for example. A plain `cargo build` reports `dev`. To set it yourself, with or without the leading `v`:
+The version returned on authenticated requests in the `X-Elysian-Version` header, and by `/stats`, is set at build time. `make build`, `make install` and `make server` use `git describe --tags --always --dirty` without its leading `v` (for example `0.1.14` on a release tag, `0.1.14-3-g244e812` three commits later), and `dev` outside a git checkout, from a source archive for example. A plain `cargo build` reports `dev`. To set it yourself, with or without the leading `v`:
 
 ```bash
 ELYSIANDB_VERSION=0.4.0 cargo build --release
