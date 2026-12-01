@@ -1043,3 +1043,48 @@ fn aggregates_stay_exact_when_the_budget_shrinks() {
     amounts.push((month(2), 4.5));
     check(&amounts, "tight");
 }
+
+#[test]
+fn a_view_shrinks_after_most_rows_are_deleted() {
+    let _s = setup(true);
+    api::create_entity_type(b"ledger").expect("create ledger");
+
+    for i in 0..3000 {
+        let mut d = ledger_doc(i, 0);
+        d.insert("kind".to_string(), s("keep"));
+        write("ledger", d);
+    }
+    for i in 0..12 {
+        same(LEDGER_SCRIPT, &budget_parent(&month(i)), "full");
+    }
+    let full = hook::folds();
+
+    for i in 0..3000 {
+        if i % 10 != 0 {
+            api::delete_entity_by_id(b"ledger", format!("l{i:05}").as_bytes());
+        }
+    }
+    for i in 0..12 {
+        same(LEDGER_SCRIPT, &budget_parent(&month(i)), "after deletes");
+    }
+    let mut d = ledger_doc(0, 1);
+    d.insert("kind".to_string(), s("keep"));
+    let _ = api::update_entity_by_id(b"ledger", b"l00000", &d);
+    for i in 0..12 {
+        same(LEDGER_SCRIPT, &budget_parent(&month(i)), "after a write");
+    }
+    let after = hook::folds();
+
+    assert!(
+        after.interned * 4 < full.interned,
+        "strings {} -> {}",
+        full.interned,
+        after.interned
+    );
+    assert!(
+        after.bytes < full.bytes,
+        "bytes {} -> {}",
+        full.bytes,
+        after.bytes
+    );
+}

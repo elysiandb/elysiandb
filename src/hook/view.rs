@@ -371,6 +371,7 @@ pub(crate) struct ViewState {
     serial: u64,
     traces: Arc<TraceCache>,
     built: usize,
+    built_rows: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -924,7 +925,8 @@ impl View {
         };
         let count = st.table.count();
         if st.generation != snap.generation()
-            || (count as i64 > 4 * st.rows + 4096 && count >= 2 * st.built)
+            || (count as i64 > 4 * st.rows + 4096
+                && (count >= 2 * st.built || 2 * st.rows <= st.built_rows))
         {
             return self.rebuild(&snap, m);
         }
@@ -971,6 +973,7 @@ impl View {
             serial: 0,
             traces: Arc::new(TraceCache::new()),
             built: 0,
+            built_rows: 0,
         };
         let mut b = Batch::new(self, m, &empty, snap.version(), snap.generation());
         b.rebuilding = true;
@@ -1006,6 +1009,7 @@ impl View {
         }
 
         b.next.built = b.next.table.count();
+        b.next.built_rows = b.next.rows;
         let next = b.finish();
         self.publish(next, m)
     }
@@ -1150,6 +1154,7 @@ impl<'a> Batch<'a> {
             serial: st.serial,
             traces: st.traces.clone(),
             built: st.built,
+            built_rows: st.built_rows,
         };
         let owner_cap = m.owner.cap;
         let lits = match &v.def {
