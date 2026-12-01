@@ -673,6 +673,87 @@ fn journal_counts_held_bytes() {
 }
 
 #[test]
+fn journal_sync_write_fails_while_storage_fails() {
+    let tmp = TempDir::new();
+    let fs = FaultyFs::new();
+    let opts = journal::Options {
+        mode: journal::Mode::Sync,
+        segment_size: 4 << 10,
+        fs: Some(Arc::new(fs.clone())),
+        ..journal::Options::default()
+    };
+    let j = journal::open(tmp.path(), opts).unwrap_or_else(|err| panic!("{err}"));
+    j.start();
+
+    let first = j
+        .append(&mut [record("first", b"one")])
+        .unwrap_or_else(|err| panic!("{err}"));
+    first.wait().unwrap_or_else(|err| panic!("{err}"));
+
+    fs.st.hold_skip.store(1, Ordering::SeqCst);
+    fs.st.hold_waiting.store(true, Ordering::SeqCst);
+    let big = vec![b'x'; 100 << 10];
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let writer = j.clone();
+    let rec = record("second", &big);
+    std::thread::spawn(move || {
+        let ok = match writer.append(&mut [rec]) {
+            Ok(t) => t.wait().is_ok(),
+            Err(_) => false,
+        };
+        let _ = done_tx.send(ok);
+    });
+    wait_flag(&fs.st.held_written);
+    assert!(
+        fs.st.held_written.load(Ordering::SeqCst),
+        "the write was not held"
+    );
+
+    fs.st.sync_hold.store(true, Ordering::SeqCst);
+    let (synced_tx, synced_rx) = std::sync::mpsc::channel();
+    let syncer = j.clone();
+    std::thread::spawn(move || {
+        let _ = synced_tx.send(syncer.flush_written().is_ok());
+    });
+    wait_flag(&fs.st.sync_holding);
+    assert!(
+        fs.st.sync_holding.load(Ordering::SeqCst),
+        "the sync was not held"
+    );
+
+    fs.st.hold_failed.store(true, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(300));
+    fs.st.sync_release.store(true, Ordering::SeqCst);
+    assert_eq!(
+        synced_rx.recv_timeout(GUARD).ok(),
+        Some(false),
+        "the storage error is reported"
+    );
+    assert_eq!(
+        done_rx.recv_timeout(GUARD).ok(),
+        Some(false),
+        "write returned Ok"
+    );
+
+    wait_for("the recovery", || j.failure().is_none());
+    j.close().unwrap_or_else(|err| panic!("{err}"));
+
+    let j = journal::open(tmp.path(), journal::Options::default())
+        .unwrap_or_else(|err| panic!("{err}"));
+    let mut keys = Vec::new();
+    j.replay(journal::Position::default(), |recs| {
+        for r in recs.iter() {
+            keys.push(String::from_utf8_lossy(&r.key).into_owned());
+        }
+        Ok(())
+    })
+    .unwrap_or_else(|err| panic!("{err}"));
+    assert!(keys.contains(&"first".to_string()), "{keys:?}");
+    assert!(keys.contains(&"second".to_string()), "{keys:?}");
+    j.close().unwrap_or_else(|err| panic!("{err}"));
+}
+
+#[test]
 fn journal_keeps_expiring_keys_while_storage_fails() {
     let tmp = TempDir::new();
     let fs = FaultyFs::new();

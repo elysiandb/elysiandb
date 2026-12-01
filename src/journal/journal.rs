@@ -95,6 +95,7 @@ pub struct Journal {
 
     mu: Mutex<State>,
     done: Condvar,
+    room: Condvar,
     started: AtomicBool,
     flushed: AtomicU64,
     degraded: AtomicBool,
@@ -192,6 +193,7 @@ pub fn open(dir: &Path, mut opts: Options) -> Result<Arc<Journal>, FsError> {
             closed: false,
         }),
         done: Condvar::new(),
+        room: Condvar::new(),
         started: AtomicBool::new(false),
         flushed: AtomicU64::new(0),
         degraded: AtomicBool::new(false),
@@ -525,14 +527,17 @@ impl Journal {
     fn sync_dirty(&self) -> Result<(), BoxError> {
         let _sync = self.sync_mu.lock();
 
-        let kept = {
+        let (kept, full) = {
             let mut st = self.mu.lock();
+            let full = st.held_len > HELD_HARD_LIMIT;
             st.held_len = 0;
-            std::mem::take(&mut st.held)
+            (std::mem::take(&mut st.held), full)
         };
         match self.flush_files() {
             Ok(()) => {
-                self.done.notify_all();
+                if full {
+                    self.room.notify_all();
+                }
                 Ok(())
             }
             Err(e) => {
@@ -553,6 +558,7 @@ impl Journal {
                 st.failures = st.failures.wrapping_add(1);
                 self.degraded.store(true, Ordering::SeqCst);
                 self.done.notify_all();
+                self.room.notify_all();
                 drop(st);
                 self.signal();
 
@@ -724,7 +730,7 @@ impl Journal {
             let mut st = self.mu.lock();
             while st.held_len > HELD_HARD_LIMIT && !st.closed && !self.stop.is_stopped() {
                 self.sync_kick.kick();
-                st = self.done.wait_until(st, Instant::now() + HELD_WAIT).0;
+                st = self.room.wait_until(st, Instant::now() + HELD_WAIT).0;
             }
             if st.pending.is_empty() {
                 let again = st.rewrite;
@@ -778,20 +784,24 @@ impl Journal {
         }
 
         let synced = self.opts.mode == Mode::Sync || again;
-        if synced {
-            if let Err(err) = self.sync_dirty() {
-                return Err(self.fail_attempt(Some(err)));
-            }
-            if self.mu.lock().failures != seen {
-                return Err(self.fail_attempt(None));
-            }
+        if synced && let Err(err) = self.sync_dirty() {
+            return Err(self.fail_attempt(Some(err)));
         }
 
-        self.note_written(pending_len as u64);
+        if !synced {
+            self.note_written(pending_len as u64);
+        }
 
         let mut st = self.mu.lock();
         st.attempts += 1;
         st.inflight.clear();
+        if synced && st.failures != seen {
+            self.done.notify_all();
+            return Err(match &st.write_err {
+                Some(e) => shared(e),
+                None => Box::new(Error::Closed),
+            });
+        }
         st.written = target;
         if synced && again && st.failures == seen {
             st.rewrite = false;
@@ -808,6 +818,11 @@ impl Journal {
             );
         }
         self.done.notify_all();
+        drop(st);
+
+        if synced {
+            self.note_written(pending_len as u64);
+        }
 
         Ok(())
     }
@@ -1298,6 +1313,7 @@ impl Journal {
                 err = Some(Box::new(Error::UnwrittenAtClose) as BoxError);
             }
             self.done.notify_all();
+            self.room.notify_all();
             (err, st.active)
         };
 
@@ -1347,6 +1363,7 @@ impl Journal {
             st.pending.clear();
             st.pending_len = 0;
             self.done.notify_all();
+            self.room.notify_all();
         }
 
         self.stop_writer();
