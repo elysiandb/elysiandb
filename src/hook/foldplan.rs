@@ -75,6 +75,7 @@ pub(crate) struct FoldDef {
     pub(crate) reg_read: bool,
     pub(crate) gates: Vec<(usize, usize)>,
     pub(crate) decision: Vec<usize>,
+    pub(crate) writes: Vec<Stmt>,
 }
 
 impl FoldDef {
@@ -588,6 +589,7 @@ impl<'a> Analysis<'a> {
             reg_read: false,
             reg_assign: false,
             gates: Vec::new(),
+            writes: Vec::new(),
             depth: 0,
             nested: 0,
             scopes: vec![FoldScope::default()],
@@ -624,6 +626,7 @@ impl<'a> Analysis<'a> {
             reg_read: c.reg_read,
             gates: c.gates,
             decision,
+            writes: c.writes,
         };
 
         if def.regs.is_empty() {
@@ -637,7 +640,7 @@ impl<'a> Analysis<'a> {
 fn decision_columns(s: &Stmt, into: &mut HashSet<usize>) {
     match s {
         Stmt::Nop | Stmt::Continue | Stmt::UpdateReg(..) | Stmt::UpdateLocal(..) => {}
-        Stmt::AssignReg(..) => {}
+        Stmt::AssignReg(..) | Stmt::Write(..) => {}
         Stmt::List(list) => {
             for x in list {
                 decision_columns(x, into);
@@ -658,6 +661,42 @@ fn decision_columns(s: &Stmt, into: &mut HashSet<usize>) {
         Stmt::SetLocal(_, e) | Stmt::AssignLocal(_, _, e) => expr_columns(e, into),
         Stmt::Gate(_, col, _) => {
             into.insert(*col);
+        }
+    }
+}
+
+fn local_reads(e: &Expr, into: &mut HashSet<usize>) {
+    match e {
+        Expr::Local(i) => {
+            into.insert(*i);
+        }
+        Expr::Const(_) | Expr::Lit(_) | Expr::Reg(_) | Expr::Free(_) | Expr::Row(_) => {}
+        Expr::Length(x)
+        | Expr::Element(x, _)
+        | Expr::Not(x)
+        | Expr::Neg(x)
+        | Expr::Plus(x)
+        | Expr::TypeOf(x)
+        | Expr::ParseInt(x)
+        | Expr::Split(x, _) => local_reads(x, into),
+        Expr::Arith(_, a, b)
+        | Expr::StrictEq(_, a, b)
+        | Expr::LooseEq(_, a, b)
+        | Expr::Less(_, _, a, b)
+        | Expr::And(a, b)
+        | Expr::Or(a, b) => {
+            local_reads(a, into);
+            local_reads(b, into);
+        }
+        Expr::Cond(a, b, c) => {
+            local_reads(a, into);
+            local_reads(b, into);
+            local_reads(c, into);
+        }
+        Expr::Helper(args, _) => {
+            for (_, a) in args {
+                local_reads(a, into);
+            }
         }
     }
 }
@@ -1007,6 +1046,7 @@ struct FoldCompiler<'a> {
     reg_read: bool,
     reg_assign: bool,
     gates: Vec<(usize, usize)>,
+    writes: Vec<Stmt>,
     depth: usize,
     nested: usize,
     scopes: Vec<FoldScope>,
@@ -1152,6 +1192,20 @@ impl FoldCompiler<'_> {
         Ok((st.map(|s| self.gate(s)), ends))
     }
 
+    fn write(&mut self, s: Stmt) -> Stmt {
+        let id = self.writes.len();
+        self.writes.push(s.clone());
+
+        let mut reads: HashSet<usize> = HashSet::new();
+        if let Stmt::AssignReg(_, _, e) = &s {
+            local_reads(e, &mut reads);
+        }
+        let mut reads: Vec<usize> = reads.into_iter().collect();
+        reads.sort_unstable();
+
+        Stmt::Write(id, reads, Box::new(s))
+    }
+
     fn gate(&mut self, s: Stmt) -> Stmt {
         if self.scope_ref().inner {
             return s;
@@ -1281,7 +1335,7 @@ impl FoldCompiler<'_> {
     fn update(&mut self, name: &str, delta: f64) -> Compiled<Stmt> {
         if self.is_reg(name) {
             let i = self.reg(name);
-            return Ok(Stmt::UpdateReg(i, delta));
+            return Ok(self.write(Stmt::UpdateReg(i, delta)));
         }
 
         if self.is_local(name) && self.scope_ref().set.contains(name) {
@@ -1321,7 +1375,7 @@ impl FoldCompiler<'_> {
             if op == 0 || op == b'*' {
                 self.reg_assign = true;
             }
-            return Ok(Stmt::AssignReg(i, op, right));
+            return Ok(self.write(Stmt::AssignReg(i, op, right)));
         }
 
         if self.is_local(&name) {

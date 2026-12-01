@@ -78,11 +78,10 @@ pub(crate) struct Frame {
     pub(crate) trace: Vec<TraceStep>,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub(crate) struct TraceStep {
     pub(crate) write: usize,
-    pub(crate) locals: Vec<Val>,
+    pub(crate) locals: Vec<(usize, Val)>,
 }
 
 pub(crate) fn is_string(v: Val) -> bool {
@@ -391,6 +390,7 @@ pub(crate) enum Stmt {
     AssignReg(usize, u8, Expr),
     AssignLocal(usize, u8, Expr),
     Gate(usize, usize, usize),
+    Write(usize, Vec<usize>, Box<Stmt>),
 }
 
 impl Expr {
@@ -540,10 +540,6 @@ impl Stmt {
                 Ctl::Next
             }
             Stmt::UpdateReg(i, delta) => {
-                if fr.probe {
-                    fr.record(self);
-                    return Ctl::Next;
-                }
                 let r = &mut fr.regs[*i];
                 if r.k != VKind::Num {
                     return Ctl::Bail;
@@ -561,10 +557,6 @@ impl Stmt {
                 Ctl::Next
             }
             Stmt::AssignReg(i, op, right) => {
-                if fr.probe {
-                    fr.record(self);
-                    return Ctl::Next;
-                }
                 let mut v = right.eval(fr, row);
                 if fr.bail {
                     return Ctl::Bail;
@@ -605,17 +597,16 @@ impl Stmt {
                 }
                 Ctl::Continue
             }
+            Stmt::Write(id, reads, inner) => {
+                if fr.probe {
+                    let locals = reads.iter().map(|&s| (s, fr.local[s])).collect();
+                    fr.trace.push(TraceStep { write: *id, locals });
+                    fr.touched = true;
+                    return Ctl::Next;
+                }
+                inner.run(fr, row)
+            }
         }
-    }
-}
-
-impl Frame {
-    fn record(&mut self, write: &Stmt) {
-        self.trace.push(TraceStep {
-            write: write as *const Stmt as usize,
-            locals: self.local.clone(),
-        });
-        self.touched = true;
     }
 }
 

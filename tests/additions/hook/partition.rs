@@ -545,6 +545,45 @@ fn an_aggregate_counts_the_documents_its_reader_can_read() {
         Some(want),
         "total read by its reader"
     );
+
+    let range = KEYED_SCRIPT.replace(
+        "if (p.f !== key) { continue }",
+        "if (p.f > key) { continue }",
+    );
+    let run_range = |user: &str| -> (String, String) {
+        hook::reset_output_memo();
+        let out = entity(r#"{"id":"x","key":"ab"}"#);
+        if let Err(err) = hook::apply_post_read_script(user, &range, &out, false) {
+            panic!("{err}");
+        }
+        (fmt_field(&out, "total"), fmt_field(&out, "count"))
+    };
+    let before = hook::folds();
+    run_range("all");
+    let (total_all, count_all) = run_range("all");
+    let after = hook::folds();
+    assert_eq!(
+        after.fallbacks, before.fallbacks,
+        "aggregate by range read in full, stats {after:?}"
+    );
+    assert!(after.probes > before.probes, "stats {after:?}");
+    assert_eq!(
+        count_all,
+        seen_all.to_string(),
+        "count by range read in full"
+    );
+    assert_eq!(
+        total_all.parse::<f64>().ok(),
+        Some(want_all),
+        "total by range read in full"
+    );
+    let (total, count) = run_range("own");
+    assert_eq!(count, seen.to_string(), "count by range read by its reader");
+    assert_eq!(
+        total.parse::<f64>().ok(),
+        Some(want),
+        "total by range read by its reader"
+    );
 }
 
 struct TightBudget;
@@ -577,11 +616,22 @@ fn aggregates_stay_exact_under_a_tight_memory_budget() {
 
     let script = KEYED_SCRIPT.replace(r#"ctx.query("keyed""#, r#"ctx.query("tight""#);
     for round in 0..3 {
-        for i in [0, 1, 7, 700, 1499, 2000] {
-            same(
-                &script,
-                &format!(r#"{{"id":"x","key":"v{i}"}}"#),
-                &format!("round {round}"),
+        for i in [0, 1, 7, 700, 1499, 2000, 4000] {
+            let got = outcome(&script, &format!(r#"{{"id":"x","key":"v{i}"}}"#), true);
+            if got.starts_with("error") {
+                assert!(got.contains("server busy"), "round {round} v{i}: {got}");
+                continue;
+            }
+            let (total, count) = if i < 3000 {
+                (format!("{}", (i % 89) as f64 + 0.5), "1")
+            } else {
+                ("0".to_string(), "0")
+            };
+            let words: Vec<&str> = got.split(' ').collect();
+            assert!(
+                words.contains(&format!("total={total}").as_str())
+                    && words.contains(&format!("count={count}").as_str()),
+                "round {round} v{i}: {got}"
             );
         }
     }
@@ -646,4 +696,350 @@ fn a_view_keeps_only_the_rows_it_folds() {
             stats.interned
         );
     }
+}
+
+const WEIGHTED_SCRIPT: &str = r#"function postRead(ctx) {
+  var month = ctx.entity.id
+  var purchases = ctx.query("purchase", { status: { neq: "annule" } })
+  var total = 0, weight = 0
+  for (var i = 0; i < purchases.length; i++) {
+    var p = purchases[i]
+    if (!p.budget_month || p.status === "wishlist") { continue }
+    var n = p.installments || 1
+    var a = p.budget_month.split("-")
+    if (n > 1) {
+      var b = month.split("-")
+      var k = (parseInt(b[0], 10) - parseInt(a[0], 10)) * 12 + parseInt(b[1], 10) - parseInt(a[1], 10)
+      if (k < 0 || k >= n) { continue }
+      total += (p.installment_amount || 0) * (k + 1) / n
+      weight += parseInt(a[1], 10) + k + parseInt(b[1], 10) * 100
+    } else {
+      if (p.budget_month !== month) { continue }
+      total += p.price || 0
+      weight += a[0].length
+    }
+  }
+  ctx.entity.total = total
+  ctx.entity.weight = weight
+}"#;
+
+fn compare_weighted(label: &str) {
+    for i in 0..132 {
+        same(WEIGHTED_SCRIPT, &budget_parent(&month(i)), label);
+    }
+}
+
+#[test]
+fn replayed_rows_read_the_values_of_their_path() {
+    let _s = setup(true);
+    api::create_entity_type(b"purchase").expect("create purchase");
+
+    let mut r = rng(1217);
+    for i in 0..2500 {
+        let d = random_purchase(&mut r, &format!("p{i:05}"));
+        write("purchase", d);
+    }
+
+    let before = hook::folds();
+    compare_weighted("initial");
+    let after = hook::folds();
+    assert_eq!(
+        after.fallbacks - before.fallbacks,
+        132,
+        "every month should be answered without the script loop, stats {after:?}"
+    );
+
+    for round in 0..30 {
+        let id = format!("p{:05}", r.intn(2500));
+        let d = random_purchase(&mut r, &id);
+        let _ = api::update_entity_by_id(b"purchase", id.as_bytes(), &d);
+        if round % 10 == 9 {
+            compare_weighted(&format!("round {round}"));
+        }
+    }
+}
+
+#[test]
+fn kept_traces_serve_after_writes() {
+    let _s = setup(true);
+    api::create_entity_type(b"purchase").expect("create purchase");
+
+    let mut r = rng(2217);
+    let mut spread: Vec<String> = Vec::new();
+    for i in 0..2500 {
+        let id = format!("p{i:05}");
+        let mut d = random_purchase(&mut r, &id);
+        if i % 3 == 0 {
+            d.insert("status".to_string(), s("achete"));
+            d.insert("installments".to_string(), Value::Number(4.0));
+            d.insert("installment_amount".to_string(), Value::Number(10.5));
+            spread.push(id);
+        }
+        write("purchase", d);
+    }
+
+    compare_months("initial");
+    let warm = hook::folds();
+
+    for (round, id) in spread.iter().take(12).enumerate() {
+        let _ = api::update_entity_by_id(
+            b"purchase",
+            id.as_bytes(),
+            &obj(vec![(
+                "installment_amount",
+                Value::Number(round as f64 + 0.25),
+            )]),
+        );
+    }
+    compare_months("after writes");
+    let after = hook::folds();
+
+    assert!(
+        after.full_passes > warm.full_passes,
+        "the writes should make some months compute again, stats {after:?}"
+    );
+    assert_eq!(
+        after.probes, warm.probes,
+        "the groups should not be probed again, stats {warm:?} -> {after:?}"
+    );
+}
+
+#[test]
+fn a_failing_sum_in_a_group_runs_the_script() {
+    let _s = setup(true);
+    api::create_entity_type(b"purchase").expect("create purchase");
+
+    let mut r = rng(3217);
+    for i in 0..1500 {
+        let mut d = random_purchase(&mut r, &format!("p{i:05}"));
+        if i == 40 {
+            d.insert("status".to_string(), s("achete"));
+            d.insert("budget_month".to_string(), s(&month(10)));
+            d.insert("installments".to_string(), Value::Number(3.0));
+            d.insert("installment_amount".to_string(), Value::Number(7.5));
+        }
+        write("purchase", d);
+    }
+
+    compare_months("initial");
+
+    let _ = api::update_entity_by_id(
+        b"purchase",
+        b"p00040",
+        &obj(vec![("installment_amount", s("12.5"))]),
+    );
+    let before = hook::folds();
+    let got = same(BUDGET_SCRIPT, &budget_parent(&month(11)), "text amount");
+    let after = hook::folds();
+    assert!(got.contains("12.5"), "{got}");
+    assert!(
+        after.fallbacks - before.fallbacks >= 2,
+        "a text amount should run the script loop, stats {after:?}"
+    );
+    compare_months("text amount");
+
+    let _ = api::update_entity_by_id(
+        b"purchase",
+        b"p00040",
+        &obj(vec![("installment_amount", Value::Number(12.5))]),
+    );
+    compare_months("number again");
+}
+
+const COMPUTED_SCRIPT: &str = r#"function postRead(ctx) {
+  var month = ctx.entity.id
+  var purchases = ctx.query("purchase", { status: { neq: "annule" } })
+  var total = 0, count = 0
+  for (var i = 0; i < purchases.length; i++) {
+    var p = purchases[i]
+    if (!p.budget_month || p.status === "wishlist") { continue }
+    var amt = (p.price || 0) * 3 + (p.installment_amount || 0)
+    if (p.budget_month > month) { continue }
+    total += amt
+    count++
+  }
+  ctx.entity.total = total
+  ctx.entity.count = count
+}"#;
+
+#[test]
+fn a_value_computed_before_the_condition_stays_exact() {
+    let _s = setup(true);
+    api::create_entity_type(b"purchase").expect("create purchase");
+
+    let mut r = rng(5217);
+    for i in 0..6000 {
+        let d = random_purchase(&mut r, &format!("p{i:05}"));
+        write("purchase", d);
+    }
+
+    for i in 0..60 {
+        same(COMPUTED_SCRIPT, &budget_parent(&month(i)), "initial");
+    }
+    for round in 0..20 {
+        let id = format!("p{:05}", r.intn(6000));
+        let d = random_purchase(&mut r, &id);
+        let _ = api::update_entity_by_id(b"purchase", id.as_bytes(), &d);
+        same(
+            COMPUTED_SCRIPT,
+            &budget_parent(&month(round % 40)),
+            &format!("round {round}"),
+        );
+    }
+}
+
+const SIGNED_SCRIPT: &str = r#"function postRead(ctx) {
+  var month = ctx.entity.id
+  var rows = ctx.query("signed", {})
+  var pos = 0, neg = 0, nan = 0
+  for (var i = 0; i < rows.length; i++) {
+    var p = rows[i]
+    if (p.m > month) { continue }
+    var y = p.x / p.x
+    if (y !== y) {
+      nan += p.amount
+    } else if (1 / p.x < 0) {
+      neg += p.amount
+    } else {
+      pos += p.amount
+    }
+  }
+  ctx.entity.pos = pos
+  ctx.entity.neg = neg
+  ctx.entity.nan = nan
+}"#;
+
+#[test]
+fn signed_zeros_and_nan_keep_their_own_rows() {
+    let _s = setup(true);
+    api::create_entity_type(b"signed").expect("create signed");
+
+    let xs = [0.0, -0.0, 1.0, -2.5];
+    for i in 0..1200 {
+        write(
+            "signed",
+            obj(vec![
+                ("id", s(&format!("s{i:05}"))),
+                ("m", s(&month((i % 6) as i64))),
+                ("x", Value::Number(xs[i % 4])),
+                ("amount", Value::Number((i % 13) as f64 + 0.125)),
+            ]),
+        );
+    }
+
+    let before = hook::folds();
+    for i in 0..8 {
+        same(SIGNED_SCRIPT, &budget_parent(&month(i)), "initial");
+    }
+    let after = hook::folds();
+    assert_eq!(
+        after.fallbacks - before.fallbacks,
+        8,
+        "every month should be answered without the script loop, stats {after:?}"
+    );
+}
+
+#[test]
+fn a_rebuilt_view_answers_the_same() {
+    let _s = setup(true);
+    api::create_entity_type(b"purchase").expect("create purchase");
+
+    let mut r = rng(6217);
+    for i in 0..2500 {
+        let d = random_purchase(&mut r, &format!("p{i:05}"));
+        write("purchase", d);
+    }
+
+    let first: Vec<String> = (0..48)
+        .map(|i| same(WEIGHTED_SCRIPT, &budget_parent(&month(i)), "first"))
+        .collect();
+    let warm = hook::folds();
+
+    hook::reset_query_cache();
+    let again: Vec<String> = (0..48)
+        .map(|i| same(WEIGHTED_SCRIPT, &budget_parent(&month(i)), "again"))
+        .collect();
+    let after = hook::folds();
+
+    assert_eq!(first, again, "the same months give the same answers");
+    assert!(
+        after.probes > warm.probes,
+        "a new view should check its groups again, stats {warm:?} -> {after:?}"
+    );
+}
+
+const RANGE_SCRIPT: &str = r#"function postRead(ctx) {
+  var month = ctx.entity.id
+  var rows = ctx.query("shrink", {})
+  var total = 0, count = 0
+  for (var i = 0; i < rows.length; i++) {
+    var p = rows[i]
+    if (p.m > month) { continue }
+    total += p.amount
+    count++
+  }
+  ctx.entity.total = total
+  ctx.entity.count = count
+}"#;
+
+#[test]
+fn aggregates_stay_exact_when_the_budget_shrinks() {
+    let _s = setup(true);
+    api::create_entity_type(b"shrink").expect("create shrink");
+
+    let mut amounts: Vec<(String, f64)> = Vec::new();
+    for i in 0..3000 {
+        let m = month((i % 24) as i64);
+        let amount = (i % 53) as f64 + 0.375;
+        amounts.push((m.clone(), amount));
+        write(
+            "shrink",
+            obj(vec![
+                ("id", s(&format!("s{i:05}"))),
+                ("m", s(&m)),
+                ("label", s(&format!("label-{i}"))),
+                ("amount", Value::Number(amount)),
+            ]),
+        );
+    }
+
+    let check = |amounts: &[(String, f64)], label: &str| {
+        for i in [0, 3, 11, 23, 30] {
+            let m = month(i);
+            let got = outcome(RANGE_SCRIPT, &budget_parent(&m), true);
+            if got.starts_with("error") {
+                assert!(got.contains("server busy"), "{label} {m}: {got}");
+                continue;
+            }
+            let mut total = 0.0;
+            let mut count = 0;
+            for (x, a) in amounts {
+                if x.as_str() <= m.as_str() {
+                    total += a;
+                    count += 1;
+                }
+            }
+            let words: Vec<&str> = got.split(' ').collect();
+            assert!(
+                words.contains(&format!("total={total}").as_str())
+                    && words.contains(&format!("count={count}").as_str()),
+                "{label} {m}: {got}"
+            );
+        }
+    };
+
+    check(&amounts, "warm");
+    elysiandb::memory::configure(16 << 20);
+    let _budget = TightBudget;
+    write(
+        "shrink",
+        obj(vec![
+            ("id", s("s99999")),
+            ("m", s(&month(2))),
+            ("label", s("late")),
+            ("amount", Value::Number(4.5)),
+        ]),
+    );
+    amounts.push((month(2), 4.5));
+    check(&amounts, "tight");
 }

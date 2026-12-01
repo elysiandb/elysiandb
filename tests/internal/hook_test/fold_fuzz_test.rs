@@ -87,7 +87,17 @@ impl ScriptGen<'_> {
             if i >= bound {
                 break;
             }
-            match self.intn(8) {
+            match self.intn(9) {
+                8 => {
+                    let name = format!("v{}", self.locals.len());
+                    let e = self.expr(2);
+                    let f = ["a", "b", "c", "group"][self.intn(4)];
+                    let op = ["<", ">", "<=", "!=="][self.intn(4)];
+                    b.push_str(&format!("    var {name} = {e}\n"));
+                    b.push_str(&format!("    if (p.{f} {op} month) {{ continue }}\n"));
+                    b.push_str(&format!("    total += {name}\n"));
+                    self.locals.push(name);
+                }
                 6 => {
                     let f = ["a", "b", "c", "group"][self.intn(4)];
                     let free = ["month", "ctx.entity.key"][self.intn(2)];

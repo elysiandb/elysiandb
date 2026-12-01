@@ -27,8 +27,8 @@ use crate::sync::{Condvar, Mutex, RwLock, Ticker};
 
 use super::executor::{Request, filters_key, observe_fold};
 use super::foldeval::{
-    Ctl, Frame, NULL_VAL, UNDEF_VAL, VKind, Val, acquire_frame, bool_val, is_string, num_val,
-    release_frame,
+    Ctl, Frame, NULL_VAL, TraceStep, UNDEF_VAL, VKind, Val, acquire_frame, bool_val, is_string,
+    num_val, release_frame,
 };
 use super::foldplan::{FoldDef, plan_for};
 use super::hook::{HOOK_EVENT_PRE_READ, Hook};
@@ -57,6 +57,10 @@ const GROUP_OVERHEAD: i64 = 64;
 const KEYED_PREFIX: char = '\u{1}';
 const GROUP_PREFIX: char = '\u{2}';
 const SHARED_KEY: &str = "\u{3}";
+const MAX_TRACE_SETS: usize = 4096;
+const MAX_TRACE_BYTES: i64 = 64 << 20;
+const UNBUDGETED_TRACE_BYTES: i64 = 32 << 20;
+const TRACE_OVERHEAD: i64 = 48;
 const OPAQUE_VAL: Val = Val {
     n: 0.0,
     id: 0,
@@ -363,8 +367,143 @@ pub(crate) struct ViewState {
     pub(crate) irregular: i64,
     rows: i64,
     meta: Option<Arc<ViewPart>>,
-    groups: Arc<BTreeMap<String, Arc<[Val]>>>,
+    groups: Arc<BTreeMap<String, GroupInfo>>,
+    serial: u64,
+    traces: Arc<TraceCache>,
     built: usize,
+}
+
+#[derive(Clone, Debug)]
+struct GroupInfo {
+    serial: u64,
+    rep: Arc<[Val]>,
+}
+
+enum Trace {
+    Bail,
+    Steps(Vec<TraceStep>, Vec<Arc<str>>),
+}
+
+impl Trace {
+    fn cost(&self) -> i64 {
+        match self {
+            Trace::Bail => TRACE_OVERHEAD,
+            Trace::Steps(steps, tmp) => {
+                let mut n = TRACE_OVERHEAD;
+                for s in steps {
+                    n += TRACE_OVERHEAD + s.locals.len() as i64 * (VAL_BYTES + 8);
+                }
+                for x in tmp {
+                    n += x.len() as i64 + 16;
+                }
+                n
+            }
+        }
+    }
+}
+
+type Prepared = (usize, Vec<(usize, Val)>);
+
+static TRACE_BYTES: AtomicI64 = AtomicI64::new(0);
+
+fn trace_limit() -> i64 {
+    match memory::HOOK_RESULTS.effective() {
+        n if n > 0 => (n / 8).min(MAX_TRACE_BYTES),
+        _ => UNBUDGETED_TRACE_BYTES,
+    }
+}
+
+struct TraceHit {
+    serial: u64,
+    key: String,
+    trace: Arc<Trace>,
+}
+
+struct TraceSet {
+    lsn: u64,
+    upto: u64,
+    hits: Vec<Arc<TraceHit>>,
+}
+
+fn trace_set_cost(key: &[u8], set: &TraceSet) -> i64 {
+    let mut n = key.len() as i64 + TRACE_OVERHEAD;
+    for h in &set.hits {
+        n += h.key.len() as i64 + TRACE_OVERHEAD + h.trace.cost();
+    }
+    n
+}
+
+#[derive(Default)]
+struct TraceItems {
+    items: HashMap<Vec<u8>, (Arc<TraceSet>, i64)>,
+    bytes: i64,
+}
+
+pub(crate) struct TraceCache {
+    st: Mutex<TraceItems>,
+}
+
+impl TraceCache {
+    fn new() -> TraceCache {
+        TraceCache {
+            st: Mutex::new(TraceItems::default()),
+        }
+    }
+
+    fn get(&self, key: &[u8]) -> Option<Arc<TraceSet>> {
+        self.st.lock().items.get(key).map(|(s, _)| s.clone())
+    }
+
+    fn put(&self, key: Vec<u8>, set: TraceSet) -> i64 {
+        let cost = trace_set_cost(&key, &set);
+        let limit = trace_limit();
+
+        let mut t = self.st.lock();
+        let mut delta: i64 = 0;
+        if let Some((_, old)) = t.items.remove(&key) {
+            delta -= old;
+        }
+
+        let over = |t: &TraceItems, delta: i64| {
+            t.items.len() >= MAX_TRACE_SETS
+                || TRACE_BYTES.load(Ordering::SeqCst) + delta + cost > limit
+        };
+        if !t.items.is_empty() && over(&t, delta) {
+            let n = (t.items.len() / 8).max(1);
+            let dropped: Vec<Vec<u8>> = t.items.keys().take(n).cloned().collect();
+            for k in dropped {
+                if let Some((_, old)) = t.items.remove(&k) {
+                    delta -= old;
+                }
+            }
+        }
+
+        if !over(&t, delta) {
+            delta += cost;
+            t.items.insert(key, (Arc::new(set), cost));
+        }
+        t.bytes += delta;
+        TRACE_BYTES.fetch_add(delta, Ordering::SeqCst);
+
+        delta
+    }
+
+    fn clear(&self) -> i64 {
+        let mut t = self.st.lock();
+        let bytes = t.bytes;
+        t.items.clear();
+        t.bytes = 0;
+        TRACE_BYTES.fetch_sub(bytes, Ordering::SeqCst);
+
+        bytes
+    }
+}
+
+impl Drop for TraceCache {
+    fn drop(&mut self) {
+        let bytes = self.st.lock().bytes;
+        TRACE_BYTES.fetch_sub(bytes, Ordering::SeqCst);
+    }
 }
 
 fn shard_of(key: &str) -> usize {
@@ -829,6 +968,8 @@ impl View {
             rows: 0,
             meta: None,
             groups: Arc::new(BTreeMap::new()),
+            serial: 0,
+            traces: Arc::new(TraceCache::new()),
             built: 0,
         };
         let mut b = Batch::new(self, m, &empty, snap.version(), snap.generation());
@@ -879,6 +1020,14 @@ impl View {
             let mut held = b.delta;
             if !b.rebuilding {
                 held += self.bytes.load(Ordering::SeqCst);
+            }
+            if held > limit / 2 {
+                let freed = b.next.traces.clear();
+                self.bytes.fetch_sub(freed, Ordering::SeqCst);
+                memory::HOOK_RESULTS.release(freed);
+                if !b.rebuilding {
+                    held -= freed;
+                }
             }
             if held > limit / 2 {
                 self.state.store(None);
@@ -998,6 +1147,8 @@ impl<'a> Batch<'a> {
             rows: st.rows,
             meta: st.meta.clone(),
             groups: st.groups.clone(),
+            serial: st.serial,
+            traces: st.traces.clone(),
             built: st.built,
         };
         let owner_cap = m.owner.cap;
@@ -1243,7 +1394,12 @@ impl<'a> Batch<'a> {
             rep[col] = cells[col];
         }
         self.delta += key.len() as i64 + self.width as i64 * VAL_BYTES + GROUP_OVERHEAD;
-        Arc::make_mut(&mut self.next.groups).insert(key.clone(), rep.into());
+        self.next.serial += 1;
+        let info = GroupInfo {
+            serial: self.next.serial,
+            rep: rep.into(),
+        };
+        Arc::make_mut(&mut self.next.groups).insert(key.clone(), info);
 
         key
     }
@@ -1277,9 +1433,9 @@ impl<'a> Batch<'a> {
         }
 
         if key.starts_with(GROUP_PREFIX)
-            && let Some(rep) = Arc::make_mut(&mut self.next.groups).remove(key)
+            && let Some(info) = Arc::make_mut(&mut self.next.groups).remove(key)
         {
-            self.delta -= key.len() as i64 + rep.len() as i64 * VAL_BYTES + GROUP_OVERHEAD;
+            self.delta -= key.len() as i64 + info.rep.len() as i64 * VAL_BYTES + GROUP_OVERHEAD;
         }
 
         if key.starts_with(KEYED_PREFIX)
@@ -1916,7 +2072,13 @@ impl FoldDef {
         Ok(Ok(Some(output(fr))))
     }
 
-    fn applies(&self, fr: &mut Frame, rep: &[Val], initial: &[Val], base: usize) -> bool {
+    fn probe_trace(
+        &self,
+        fr: &mut Frame,
+        rep: &[Val],
+        initial: &[Val],
+        base: usize,
+    ) -> Option<Trace> {
         fr.tmp.truncate(base);
         fr.regs.copy_from_slice(initial);
         fr.touched = false;
@@ -1925,12 +2087,36 @@ impl FoldDef {
         fr.probe = true;
         let r = self.body.run(fr, rep);
         fr.probe = false;
-        let hit = fr.bail || fr.touched || matches!(r, Ctl::Bail | Ctl::Return);
+
+        let out = if fr.bail || matches!(r, Ctl::Bail | Ctl::Return) {
+            Some(Trace::Bail)
+        } else if fr.trace.is_empty() {
+            None
+        } else {
+            Some(Trace::Steps(std::mem::take(&mut fr.trace), fr.tmp.clone()))
+        };
+
         fr.bail = false;
         fr.touched = false;
+        fr.trace.clear();
         fr.tmp.truncate(base);
 
-        hit
+        out
+    }
+
+    fn replay_row(&self, fr: &mut Frame, row: &[Val], steps: &[Prepared], base: usize) -> bool {
+        fr.tmp.truncate(base);
+        for (w, locals) in steps {
+            for &(i, x) in locals {
+                fr.local[i] = x;
+            }
+            let r = self.writes[*w].run(fr, row);
+            if r == Ctl::Bail || fr.bail {
+                return false;
+            }
+        }
+
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2036,19 +2222,72 @@ impl FoldDef {
             _slot = Some(lane()?);
         }
 
+        let mut tkey: Vec<u8> = Vec::with_capacity(64);
+        tkey.extend_from_slice(&self.id);
+        tkey.push(0);
+        for f in fr.free.iter() {
+            append_val_key(&mut tkey, fr, *f);
+        }
+
+        let known = st.traces.get(&tkey).filter(|s| s.lsn <= st.lsn);
+        let upto = known.as_ref().map_or(0, |s| s.upto);
+        let mut hits: Vec<Arc<TraceHit>> = known
+            .as_ref()
+            .map(|s| {
+                s.hits
+                    .iter()
+                    .filter(|h| st.groups.get(&h.key).is_some_and(|g| g.serial == h.serial))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let pruned = known.as_ref().map_or(0, |s| s.hits.len()) != hits.len();
+
         let mut probes = 0usize;
-        for (gk, rep) in st.groups.iter() {
+        let mut newest = upto;
+        for (gk, info) in st.groups.iter() {
+            if info.serial <= upto {
+                continue;
+            }
             probes += 1;
             if probes.is_multiple_of(VIEW_CHUNK_ROWS) {
                 check()?;
             }
-            let Some(p) = st.part(gk).filter(|p| p.rows > 0) else {
+            newest = newest.max(info.serial);
+            if let Some(trace) = self.probe_trace(fr, &info.rep, &initial, base) {
+                hits.push(Arc::new(TraceHit {
+                    serial: info.serial,
+                    key: gk.clone(),
+                    trace: Arc::new(trace),
+                }));
+            }
+        }
+        FOLD_COUNTERS
+            .probes
+            .fetch_add(probes as i64, Ordering::SeqCst);
+
+        if known.is_none() || probes > 0 || pruned {
+            let delta = st.traces.put(
+                tkey,
+                TraceSet {
+                    lsn: st.lsn,
+                    upto: newest,
+                    hits: hits.clone(),
+                },
+            );
+            v.add_cost(delta);
+        }
+
+        let mut replays: Vec<(&ViewPart, &Arc<TraceHit>)> = Vec::new();
+        for h in &hits {
+            let Some(p) = st.part(&h.key).filter(|p| p.rows > 0) else {
                 continue;
             };
-            if self.applies(fr, rep, &initial, base) {
-                rows += p.rows;
-                parts.push(p);
+            if matches!(*h.trace, Trace::Bail) {
+                return Ok(None);
             }
+            rows += p.rows;
+            replays.push((p, h));
         }
 
         let visited = rows + probes;
@@ -2058,7 +2297,32 @@ impl FoldDef {
 
         FOLD_COUNTERS.full.fetch_add(1, Ordering::SeqCst);
         fr.regs.copy_from_slice(&initial);
-        if !self.merged_pass(fr, &parts, base, width, check)? {
+        fr.tmp.truncate(base);
+        let mut prepared: Vec<Vec<Prepared>> = Vec::with_capacity(replays.len());
+        for (_, h) in &replays {
+            let Trace::Steps(steps, tmp) = &*h.trace else {
+                return Ok(None);
+            };
+            let off = fr.tmp.len() as u32;
+            fr.tmp.extend(tmp.iter().cloned());
+            prepared.push(
+                steps
+                    .iter()
+                    .map(|s| {
+                        let locals = s.locals.iter().map(|&(i, x)| (i, shifted(x, off)));
+                        (s.write, locals.collect())
+                    })
+                    .collect(),
+            );
+        }
+        let row_base = fr.tmp.len();
+
+        let mut sources: Vec<(&ViewPart, Option<usize>)> =
+            parts.iter().map(|p| (*p, None)).collect();
+        for (i, (p, _)) in replays.iter().enumerate() {
+            sources.push((p, Some(i)));
+        }
+        if !self.merged_pass(fr, &sources, &prepared, row_base, width, check)? {
             return Ok(None);
         }
         fr.tmp.truncate(base);
@@ -2084,18 +2348,19 @@ impl FoldDef {
     fn merged_pass(
         &self,
         fr: &mut Frame,
-        parts: &[&ViewPart],
+        sources: &[(&ViewPart, Option<usize>)],
+        prepared: &[Vec<Prepared>],
         base: usize,
         width: usize,
         check: &dyn Fn() -> Result<(), GuardError>,
     ) -> Result<bool, GuardError> {
-        if parts.len() == 1 {
-            return self.full_pass(fr, parts[0], base, width, check);
+        if let [(p, None)] = sources {
+            return self.full_pass(fr, p, base, width, check);
         }
 
-        let mut at: Vec<(usize, usize)> = vec![(0, 0); parts.len()];
-        let mut heap: BinaryHeap<Reverse<(u32, usize)>> = BinaryHeap::with_capacity(parts.len());
-        for (i, p) in parts.iter().enumerate() {
+        let mut at: Vec<(usize, usize)> = vec![(0, 0); sources.len()];
+        let mut heap: BinaryHeap<Reverse<(u32, usize)>> = BinaryHeap::with_capacity(sources.len());
+        for (i, (p, _)) in sources.iter().enumerate() {
             if let Some(c) = p.chunks.first() {
                 heap.push(Reverse((c.seqs.v[0], i)));
             }
@@ -2108,27 +2373,44 @@ impl FoldDef {
             }
             n += 1;
 
+            let (p, replay) = sources[i];
             let (ci, ri) = at[i];
-            let c = &parts[i].chunks[ci];
-            if !self.run_row(fr, &c.cells.v[ri * width..(ri + 1) * width], base) {
+            let c = &p.chunks[ci];
+            let row = &c.cells.v[ri * width..(ri + 1) * width];
+            let ok = match replay {
+                None => self.run_row(fr, row, base),
+                Some(k) => self.replay_row(fr, row, &prepared[k], base),
+            };
+            if !ok {
                 return Ok(false);
             }
 
             let next = if ri + 1 < c.seqs.len() {
                 Some((ci, ri + 1))
-            } else if ci + 1 < parts[i].chunks.len() {
+            } else if ci + 1 < p.chunks.len() {
                 Some((ci + 1, 0))
             } else {
                 None
             };
             if let Some((nc, nr)) = next {
                 at[i] = (nc, nr);
-                heap.push(Reverse((parts[i].chunks[nc].seqs.v[nr], i)));
+                heap.push(Reverse((p.chunks[nc].seqs.v[nr], i)));
             }
         }
 
         Ok(true)
     }
+}
+
+fn shifted(x: Val, off: u32) -> Val {
+    if x.k == VKind::Tmp || x.k == VKind::Arr {
+        return Val {
+            id: x.id + off,
+            ..x
+        };
+    }
+
+    x
 }
 
 fn exact_key(g: usize, v: Val, text: &str) -> Option<String> {
@@ -2429,12 +2711,14 @@ pub struct FoldStats {
     pub incremental: i64,
     pub full_passes: i64,
     pub fallbacks: i64,
+    pub probes: i64,
     pub views: usize,
     pub interned: usize,
     pub bytes: i64,
 }
 
 struct FoldCounters {
+    probes: AtomicI64,
     cached: AtomicI64,
     incremental: AtomicI64,
     full: AtomicI64,
@@ -2442,6 +2726,7 @@ struct FoldCounters {
 }
 
 static FOLD_COUNTERS: FoldCounters = FoldCounters {
+    probes: AtomicI64::new(0),
     cached: AtomicI64::new(0),
     incremental: AtomicI64::new(0),
     full: AtomicI64::new(0),
@@ -2457,6 +2742,7 @@ pub fn folds() -> FoldStats {
         incremental: FOLD_COUNTERS.incremental.load(Ordering::SeqCst),
         full_passes: FOLD_COUNTERS.full.load(Ordering::SeqCst),
         fallbacks: FOLD_COUNTERS.fallbacks.load(Ordering::SeqCst),
+        probes: FOLD_COUNTERS.probes.load(Ordering::SeqCst),
         views: list.len(),
         interned: list
             .iter()
