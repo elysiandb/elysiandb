@@ -327,6 +327,8 @@ For some requests, there is a `X-Elysian-Cache` header with values : `HIT` or `M
 | `PUT`    | `/api/acl/<user_name>/<entity>`           | Update ACL for username and entity type                     |
 | `PUT`    | `/api/acl/<user_name>/<entity>/default`   | restore default ACL for username and entity type            |
 
+When a document is created without an `id`, including a nested sub-entity, the server generates a UUID v7 (RFC 9562, 36 lowercase characters). It starts with its creation time, so generated ids sort roughly by creation date, but that order is not guaranteed, and in an entity that holds older UUID v4 ids, sorting by id interleaves old and new ids.
+
 ### Entity Types
 
 `GET /api/entity/types/name` returns the names of the entity types:
