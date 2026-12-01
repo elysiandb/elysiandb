@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,7 @@ struct FailingSyncState {
     fail_syncs: AtomicUsize,
     fail_writes: AtomicUsize,
     sync_failures: AtomicUsize,
+    fail_log_writes: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -46,6 +47,10 @@ impl FailingSyncFs {
 
     fn fail_writes(&self, n: usize) {
         self.st.fail_writes.store(n, Ordering::SeqCst);
+    }
+
+    pub(crate) fn fail_log_writes(&self, on: bool) {
+        self.st.fail_log_writes.store(on, Ordering::SeqCst);
     }
 
     pub(crate) fn sync_failures(&self) -> usize {
@@ -110,6 +115,18 @@ impl File for FailingSyncFile {
     }
 
     fn write_at(&self, buf: &[u8], off: u64) -> (usize, Option<FsError>) {
+        if self.path.extension().is_some_and(|x| x == "seg")
+            && self.st.fail_log_writes.load(Ordering::SeqCst)
+        {
+            return (
+                0,
+                Some(FsError::new(
+                    "write",
+                    &self.path,
+                    io::Error::other("injected log write failure"),
+                )),
+            );
+        }
         if is_page_file(&self.path) {
             if take_one(&self.st.fail_writes) {
                 return (

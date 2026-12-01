@@ -313,3 +313,53 @@ fn test_stopped_checkpoints_past_a_bound_refuse_writes_and_deletes() {
     assert!(has_stopped_problem(), "{:?}", metrics::current_status());
     assert!(prometheus_text().contains(GAUGE_ON));
 }
+
+#[test]
+fn test_stopped_checkpoints_refuse_writes_during_a_log_error_then_resume() {
+    let fs = crate::page_sync::FailingSyncFs::new();
+    let previous = storage::hooks();
+    let _setup = crate::hook::setup_with(|cfg| {
+        let mut hooks = previous.clone();
+        hooks.fs = Some(Arc::new(fs.clone()));
+        storage::set_hooks(hooks);
+        open_config(cfg);
+        cfg.store.crash_recovery.enabled = Some(true);
+    });
+    let _hooks = PreviousHooks(previous.clone());
+    seed();
+
+    fs.fail_syncs(3);
+    assert!(
+        storage::checkpoint_patiently().is_err(),
+        "three failed page syncs are reported"
+    );
+    let Some(e) = storage::engine() else {
+        panic!("the storage engine is not open");
+    };
+    assert!(e.checkpoints_stopped());
+    assert!(!storage::refuses_deletes());
+    assert!(storage::write_refusal().is_none());
+
+    fs.fail_log_writes(true);
+    assert!(storage::put_key_value(b"during", b"error").is_err());
+    assert!(storage::refuses_deletes());
+    let reply = send("DELETE", "/kv/k", b"");
+    assert_eq!(reply.status, 503, "{}", reply.body);
+    let tcp = OpenTcp::new();
+    assert_eq!(tcp.run("SET t v"), "ERR");
+    assert_eq!(tcp.run("DEL k"), "ERR");
+    assert_ne!(tcp.run("GET k"), "ERR");
+
+    fs.fail_log_writes(false);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    while storage::refuses_deletes() {
+        assert!(std::time::Instant::now() < deadline, "writes never resumed");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(e.checkpoints_stopped());
+    assert!(storage::write_refusal().is_none());
+    storage::put_key_value(b"after", b"repair").unwrap_or_else(|err| panic!("{err}"));
+    let reply = send("DELETE", "/kv/k", b"");
+    assert!(reply.status < 300, "{} {}", reply.status, reply.body);
+    assert_eq!(tcp.run("SET t v"), "OK");
+}
