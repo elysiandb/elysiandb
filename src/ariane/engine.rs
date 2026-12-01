@@ -86,6 +86,7 @@ pub(crate) const ENGINE_LOG: Logger = log::for_component("storage");
 pub(crate) static WRITE_FAILURES: Throttle = Throttle::new(Duration::from_secs(60));
 
 pub type KvExpiredHook = Arc<dyn Fn(usize) + Send + Sync>;
+pub type CheckpointHook = Arc<dyn Fn(Option<&BoxError>) + Send + Sync>;
 pub type FreeSpaceProbe = Arc<dyn Fn() -> Result<i64, BoxError> + Send + Sync>;
 
 #[derive(Clone, Default)]
@@ -96,6 +97,7 @@ pub struct Options {
     pub flush_interval: Duration,
     pub checkpoint_every: Duration,
     pub max_log_bytes: i64,
+    pub max_replay_bytes: i64,
     pub cache_bytes: i64,
     pub page_cache_bytes: i64,
     pub page_segment_size: i64,
@@ -107,6 +109,7 @@ pub struct Options {
     pub legacy_recovery: bool,
     pub on_kv_expired: Option<KvExpiredHook>,
     pub on_write_error: Option<journal::WriteErrorHook>,
+    pub on_checkpoint: Option<CheckpointHook>,
     pub min_free_bytes: i64,
     pub free_space: Option<FreeSpaceProbe>,
     pub retired_file_grace: Duration,
@@ -129,6 +132,17 @@ pub(crate) struct EngineCounters {
     pub(crate) replayed_records: AtomicI64,
     pub(crate) live_pages: AtomicI64,
     pub(crate) refused_writes: AtomicI64,
+    pub(crate) wall_waits: AtomicI64,
+    pub(crate) braked_writes: AtomicI64,
+    pub(crate) ahead_pages: AtomicI64,
+}
+
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SmoothingCounters {
+    pub ahead_pages: i64,
+    pub braked_writes: i64,
+    pub wall_waits: i64,
 }
 
 #[derive(Default)]
@@ -274,8 +288,16 @@ pub struct Engine {
     pub(crate) build_order: AtomicU64,
     pub(crate) upgrade_from: AtomicI64,
     pub(crate) last_reclaim: Mutex<Option<Instant>>,
+    pub(crate) ahead: Mutex<super::ahead::AheadState>,
+    pub(crate) ahead_stopped: AtomicBool,
+    pub(crate) slicing: AtomicBool,
+    pub(crate) slice_pause: Mutex<Duration>,
     pub(crate) reclaim: AtomicI32,
     pub(crate) disk_low: AtomicBool,
+    pub(crate) sync_stopped: AtomicBool,
+    pub(crate) sealed: AtomicBool,
+    pub(crate) page_sync: Mutex<super::pagesync::PageSyncState>,
+    pub(crate) patient: AtomicBool,
     last_disk_check: Mutex<Option<Instant>>,
     pub(crate) pressure_sweeps: AtomicI64,
     threads: Mutex<Vec<JoinHandle<()>>>,
@@ -360,8 +382,16 @@ pub fn open(mut opts: Options) -> Result<Arc<Engine>, BoxError> {
         build_order: AtomicU64::new(0),
         upgrade_from: AtomicI64::new(0),
         last_reclaim: Mutex::new(None),
+        ahead: Mutex::new(super::ahead::AheadState::default()),
+        ahead_stopped: AtomicBool::new(false),
+        slicing: AtomicBool::new(false),
+        slice_pause: Mutex::new(Duration::ZERO),
         reclaim: AtomicI32::new(0),
         disk_low: AtomicBool::new(false),
+        sync_stopped: AtomicBool::new(false),
+        sealed: AtomicBool::new(false),
+        page_sync: Mutex::new(super::pagesync::PageSyncState::default()),
+        patient: AtomicBool::new(false),
         last_disk_check: Mutex::new(None),
         pressure_sweeps: AtomicI64::new(0),
         threads: Mutex::new(Vec::new()),
@@ -752,7 +782,9 @@ impl Engine {
         self.settle_all();
 
         let mut errs: Vec<Option<BoxError>> = Vec::new();
-        if let Err(err) = self.checkpoint_with(true) {
+        if !self.checkpoints_stopped()
+            && let Err(err) = self.checkpoint_once(true)
+        {
             errs.push(Some(err));
         }
 
@@ -844,6 +876,10 @@ impl Engine {
             return Some(Error::WriteFailed);
         }
 
+        if self.sealed_now() {
+            return Some(Error::WriteFailed);
+        }
+
         if self.disk_low.load(Ordering::SeqCst) {
             return Some(Error::DiskFull);
         }
@@ -860,7 +896,20 @@ impl Engine {
     }
 
     pub fn refuses_deletes(&self) -> bool {
-        self.journal().failure().is_some()
+        self.journal().failure().is_some() || self.sealed_now()
+    }
+
+    #[doc(hidden)]
+    pub fn smoothing_counters(&self) -> SmoothingCounters {
+        SmoothingCounters {
+            ahead_pages: self.stats.ahead_pages.load(Ordering::SeqCst),
+            braked_writes: self.stats.braked_writes.load(Ordering::SeqCst),
+            wall_waits: self.stats.wall_waits.load(Ordering::SeqCst),
+        }
+    }
+
+    pub fn checkpoints_stopped(&self) -> bool {
+        self.sync_stopped.load(Ordering::SeqCst)
     }
 
     pub fn refused_writes(&self) -> i64 {

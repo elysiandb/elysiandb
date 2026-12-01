@@ -61,6 +61,7 @@
             "flushInterval": "Flush Interval",
             "crashRecovery": "Crash Recovery",
             "maxLogMB": "MaxLogMB",
+            "maxReplayMB": "MaxReplayMB",
             "http": "HTTP",
             "tcp": "TCP",
             "host": "Host",
@@ -189,6 +190,7 @@
         },
         "problems": {
             "flush_failing": "The last flush to disk failed",
+            "checkpoints_stopped": "Pages could not be synced to disk after 3 attempts: checkpoints are stopped until a restart. Writes may be refused; reads keep working.",
             "recovery_write_failing": "Writing to the recovery log failed in the last 5 minutes",
             "error_rate_high": "More than 1 % of requests failed over the last 5 minutes",
             "latency_high": "The p95 latency has been above the slow request threshold for 5 minutes",

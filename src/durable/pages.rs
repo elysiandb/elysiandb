@@ -20,12 +20,15 @@ const PAGE_SEGMENT_SIZE: i64 = 64 << 20;
 pub const PAGE_HEADER_SIZE: i64 = 8;
 const PAGE_CLOSE_DELAY: Duration = Duration::from_secs(5 * 60);
 const PAGE_FLUSH_BYTES: usize = 4 << 20;
+const SWEEP_CHUNK: usize = 1024;
+const EVICT_CHUNK: usize = 4096;
 
 type PaceFn = Box<dyn Fn(Duration) -> Duration + Send + Sync>;
 
 struct CachedPage {
     r: Weak<Ref>,
     bytes: i64,
+    swept: bool,
 }
 
 struct WriteState {
@@ -34,20 +37,37 @@ struct WriteState {
     cur_off: i64,
     buf: Vec<u8>,
     buf_start: i64,
-    flushing: Option<Arc<Vec<u8>>>,
-    flush_start: i64,
     spare: Option<Vec<u8>>,
+    pending: Written,
 }
+
+type Written = Vec<(Arc<Ref>, Arc<Page>, bool)>;
 
 struct IoState {
     unsynced: BTreeMap<u32, Arc<dyn File>>,
     pace: Option<PaceFn>,
+    written: Written,
+    sync_failed: bool,
+}
+
+struct Failure {
+    err: FsError,
+    sync: bool,
+}
+
+impl Failure {
+    fn write(err: FsError) -> Failure {
+        Failure { err, sync: false }
+    }
+
+    fn sync(err: FsError) -> Failure {
+        Failure { err, sync: true }
+    }
 }
 
 #[derive(Default)]
 struct Files {
     files: BTreeMap<u32, Arc<dyn File>>,
-    sizes: BTreeMap<u32, i64>,
     retired: BTreeMap<u32, Arc<dyn File>>,
 }
 
@@ -68,11 +88,13 @@ pub struct PageStore {
     seg_size: i64,
     write: Mutex<WriteState>,
     io: Mutex<IoState>,
+    sizes: Mutex<BTreeMap<u32, i64>>,
     shared: Arc<Shared>,
     cache: Mutex<Ring>,
     resident: AtomicI64,
     limit: AtomicI64,
     loads: AtomicI64,
+    admit_nanos: AtomicI64,
     writes: AtomicI64,
 }
 
@@ -125,14 +147,16 @@ pub fn open_page_store(
             cur_off: 0,
             buf: Vec::new(),
             buf_start: 0,
-            flushing: None,
-            flush_start: 0,
             spare: None,
+            pending: Vec::new(),
         }),
         io: Mutex::new(IoState {
             unsynced: BTreeMap::new(),
             pace: None,
+            written: Vec::new(),
+            sync_failed: false,
         }),
+        sizes: Mutex::new(BTreeMap::new()),
         shared: Arc::new(Shared {
             files: RwLock::new(Files::default()),
             holds: AtomicI32::new(0),
@@ -145,6 +169,7 @@ pub fn open_page_store(
         resident: AtomicI64::new(0),
         limit: AtomicI64::new(0),
         loads: AtomicI64::new(0),
+        admit_nanos: AtomicI64::new(0),
         writes: AtomicI64::new(0),
     };
     s.limit.store(limit, Ordering::SeqCst);
@@ -182,11 +207,8 @@ pub fn open_page_store(
             }
         };
 
-        {
-            let mut files = s.shared.files.write();
-            files.files.insert(id, f);
-            files.sizes.insert(id, size as i64);
-        }
+        s.shared.files.write().files.insert(id, f);
+        s.sizes.lock().insert(id, size as i64);
         let mut w = s.write.lock();
         w.cur_id = w.cur_id.max(id);
     }
@@ -262,27 +284,6 @@ impl PageStore {
         let (seg, off) = split_page_id(id);
         let need = PAGE_HEADER_SIZE + i64::from(size);
 
-        {
-            let w = self.write.lock();
-            if seg == w.cur_id && w.cur.is_some() {
-                if off >= w.buf_start {
-                    let start = off - w.buf_start;
-                    if start + need <= w.buf.len() as i64 {
-                        let from = (start + PAGE_HEADER_SIZE) as usize;
-                        return Ok(w.buf[from..from + size as usize].to_vec());
-                    }
-                } else if let Some(flushing) = &w.flushing
-                    && off >= w.flush_start
-                {
-                    let start = off - w.flush_start;
-                    if start + need <= flushing.len() as i64 {
-                        let from = (start + PAGE_HEADER_SIZE) as usize;
-                        return Ok(flushing[from..from + size as usize].to_vec());
-                    }
-                }
-            }
-        }
-
         let f = {
             let files = self.shared.files.read();
             files
@@ -317,6 +318,7 @@ impl PageStore {
         self.cache.lock().ring.push(CachedPage {
             r: Arc::downgrade(r),
             bytes: size,
+            swept: false,
         });
 
         if self.resident.fetch_add(size, Ordering::SeqCst) + size
@@ -333,56 +335,95 @@ impl PageStore {
             return;
         }
 
-        let mut c = self.cache.lock();
-
         let mut spins = 0usize;
-        while self.resident.load(Ordering::SeqCst) > limit
-            && !c.ring.is_empty()
-            && spins < 2 * c.ring.len() + 2
-        {
-            spins += 1;
-
-            if c.hand >= c.ring.len() {
-                c.hand = 0;
-            }
-
-            let hand = c.hand;
-            let r = c.ring[hand].r.upgrade();
-            if let Some(r) = &r
-                && r.take_hot()
+        loop {
+            let mut c = self.cache.lock();
+            let mut seen = 0usize;
+            while self.resident.load(Ordering::SeqCst) > limit
+                && !c.ring.is_empty()
+                && spins < 2 * c.ring.len() + 2
             {
-                c.hand += 1;
-                continue;
-            }
+                if seen == EVICT_CHUNK {
+                    break;
+                }
+                seen += 1;
+                spins += 1;
 
-            if let Some(r) = &r {
-                r.evict();
-            }
+                if c.hand >= c.ring.len() {
+                    c.hand = 0;
+                }
 
-            self.resident
-                .fetch_sub(c.ring[hand].bytes, Ordering::SeqCst);
-            c.ring.swap_remove(hand);
+                let hand = c.hand;
+                let r = c.ring[hand].r.upgrade();
+                if let Some(r) = &r
+                    && r.take_hot()
+                {
+                    c.hand += 1;
+                    continue;
+                }
+
+                if let Some(r) = &r {
+                    r.evict();
+                }
+
+                self.resident
+                    .fetch_sub(c.ring[hand].bytes, Ordering::SeqCst);
+                c.ring.swap_remove(hand);
+            }
+            if seen < EVICT_CHUNK {
+                return;
+            }
         }
     }
 
     pub fn sweep(&self) {
-        let mut c = self.cache.lock();
-
-        let resident = &self.resident;
-        c.ring.retain(|e| {
-            if let Some(r) = e.r.upgrade()
-                && r.resident().is_some()
-            {
-                return true;
+        let mut left = self.cache.lock().ring.len();
+        let mut at = 0usize;
+        let mut marked = false;
+        loop {
+            let mut c = self.cache.lock();
+            let mut seen = 0usize;
+            while at < c.ring.len() && seen < SWEEP_CHUNK && left > 0 {
+                seen += 1;
+                left -= 1;
+                let e = &mut c.ring[at];
+                at += 1;
+                if e.swept
+                    || (e.r.strong_count() > 0
+                        && e.r.upgrade().is_some_and(|r| r.resident().is_some()))
+                {
+                    continue;
+                }
+                self.resident.fetch_sub(e.bytes, Ordering::SeqCst);
+                e.r = Weak::new();
+                e.bytes = 0;
+                e.swept = true;
+                marked = true;
             }
-            resident.fetch_sub(e.bytes, Ordering::SeqCst);
-            false
-        });
+            if left == 0 || at >= c.ring.len() {
+                if marked {
+                    c.ring.retain(|e| !e.swept);
+                }
+                c.hand = 0;
+                return;
+            }
+        }
+    }
 
-        c.hand = 0;
+    #[doc(hidden)]
+    pub fn ring_bytes(&self) -> i64 {
+        self.cache.lock().ring.iter().map(|e| e.bytes).sum()
     }
 
     pub fn write(&self, r: &Arc<Ref>, p: &Arc<Page>) -> Result<(), BoxError> {
+        self.write_page(r, p, false)
+    }
+
+    pub fn write_ahead(&self, r: &Arc<Ref>, p: &Arc<Page>) -> Result<(), BoxError> {
+        self.write_page(r, p, true)
+    }
+
+    fn write_page(&self, r: &Arc<Ref>, p: &Arc<Page>, ahead: bool) -> Result<(), BoxError> {
         let payload = pagetree::encode(Vec::new(), p)?;
 
         let mut io = self.io.lock();
@@ -392,8 +433,8 @@ impl PageStore {
             w.cur.is_none() || w.cur_off + payload.len() as i64 + PAGE_HEADER_SIZE > self.seg_size
         };
 
-        if rotate {
-            self.rotate_locked(&mut io)?;
+        if rotate && let Err(f) = self.rotate_locked(&mut io) {
+            return Err(Box::new(self.abandon_locked(&mut io, f)));
         }
 
         let mut header = [0u8; PAGE_HEADER_SIZE as usize];
@@ -409,11 +450,6 @@ impl PageStore {
             (page_id(w.cur_id, off), w.buf.len() >= PAGE_FLUSH_BYTES)
         };
 
-        if full {
-            self.flush_locked(&mut io)?;
-            self.settle(&mut io);
-        }
-
         r.persisted(id, payload.len() as u32);
         self.writes.fetch_add(1, Ordering::SeqCst);
 
@@ -423,68 +459,122 @@ impl PageStore {
         } else {
             p.clone()
         };
-        self.remember(r, &p);
+        self.write.lock().pending.push((r.clone(), p, ahead));
+
+        if full
+            && let Err(f) = self
+                .flush_locked(&mut io)
+                .and_then(|()| self.settle(&mut io))
+        {
+            return Err(Box::new(self.abandon_locked(&mut io, f)));
+        }
 
         Ok(())
     }
 
-    fn settle(&self, io: &mut IoState) {
-        let IoState { unsynced, pace } = io;
-        let Some(pace) = pace else {
-            return;
-        };
+    pub fn take_sync_failure(&self) -> bool {
+        std::mem::take(&mut self.io.lock().sync_failed)
+    }
 
+    fn admit(&self, io: &mut IoState) {
+        for (r, p, ahead) in std::mem::take(&mut io.written) {
+            if ahead && !r.hot() {
+                r.evict();
+            } else {
+                self.remember(&r, &p);
+            }
+        }
+    }
+
+    fn abandon_locked(&self, io: &mut IoState, f: Failure) -> FsError {
+        let mut pages = std::mem::take(&mut io.written);
+        {
+            let mut w = self.write.lock();
+            pages.append(&mut w.pending);
+            w.buf.clear();
+            if w.cur.take().is_some() {
+                let id = w.cur_id;
+                io.unsynced.remove(&id);
+            }
+            w.cur_off = 0;
+            w.buf_start = 0;
+        }
+
+        for (r, _, _) in &pages {
+            r.unwritten();
+        }
+
+        if f.sync {
+            io.sync_failed = true;
+        }
+
+        f.err
+    }
+
+    fn settle(&self, io: &mut IoState) -> Result<(), Failure> {
         let (id, f) = {
             let w = self.write.lock();
             (w.cur_id, w.cur.clone())
         };
         let Some(f) = f else {
-            return;
+            return Ok(());
         };
 
         let start = Instant::now();
-        if f.sync().is_err() {
-            return;
-        }
+        f.sync().map_err(Failure::sync)?;
         let took = start.elapsed();
-        unsynced.remove(&id);
+        io.unsynced.remove(&id);
+        self.admit(io);
 
-        let pause = pace(took);
-        if pause > Duration::ZERO {
-            std::thread::sleep(pause);
+        if let Some(pace) = &io.pace {
+            let pause = pace(took);
+            if pause > Duration::ZERO {
+                std::thread::sleep(pause);
+            }
         }
+
+        Ok(())
     }
 
-    fn rotate_locked(&self, io: &mut IoState) -> Result<(), FsError> {
+    fn rotate_locked(&self, io: &mut IoState) -> Result<(), Failure> {
         self.flush_locked(io)?;
 
         let (id, previous) = {
             let w = self.write.lock();
-            (w.cur_id.wrapping_add(1), w.cur.clone())
+            (
+                w.cur_id.wrapping_add(1),
+                w.cur.clone().map(|f| (w.cur_id, f)),
+            )
         };
 
+        if let Some((prev_id, prev)) = &previous {
+            prev.sync().map_err(Failure::sync)?;
+            io.unsynced.remove(prev_id);
+            self.admit(io);
+        }
+
         let path = filepath::join(&self.dir, page_segment_name(id));
-        let f = self.fs.open_file(
-            &path,
-            OpenFlags::CREATE | OpenFlags::EXCL | OpenFlags::RDWR,
-            0o600,
-        )?;
+        let f = self
+            .fs
+            .open_file(
+                &path,
+                OpenFlags::CREATE | OpenFlags::EXCL | OpenFlags::RDWR,
+                0o600,
+            )
+            .map_err(Failure::write)?;
 
         if let Err(err) = self.fs.sync_dir(&self.dir) {
             let _ = f.close();
-            return Err(err);
+            return Err(Failure::write(err));
         }
 
-        if let Some(previous) = &previous {
+        if let Some((_, previous)) = &previous {
             trim_preallocated(&**previous);
         }
         preallocate(&*f, &self.dir, self.seg_size);
 
-        {
-            let mut files = self.shared.files.write();
-            files.files.insert(id, f.clone());
-            files.sizes.insert(id, 0);
-        }
+        self.shared.files.write().files.insert(id, f.clone());
+        self.sizes.lock().insert(id, 0);
 
         {
             let mut w = self.write.lock();
@@ -498,8 +588,8 @@ impl PageStore {
         Ok(())
     }
 
-    fn flush_locked(&self, io: &mut IoState) -> Result<(), FsError> {
-        let (data, start, seg, f) = {
+    fn flush_locked(&self, io: &mut IoState) -> Result<(), Failure> {
+        let (data, start, seg, f, pages) = {
             let mut w = self.write.lock();
             let Some(f) = w.cur.clone() else {
                 return Ok(());
@@ -509,12 +599,11 @@ impl PageStore {
             }
 
             let next = w.spare.take().unwrap_or_default();
-            let data = Arc::new(std::mem::replace(&mut w.buf, next));
+            let data = std::mem::replace(&mut w.buf, next);
             let start = w.buf_start;
-            w.flushing = Some(data.clone());
-            w.flush_start = start;
             w.buf_start = start + data.len() as i64;
-            (data, start, w.cur_id, f)
+            let pages = std::mem::take(&mut w.pending);
+            (data, start, w.cur_id, f, pages)
         };
 
         let (_, err) = f.write_at(&data, start as u64);
@@ -522,13 +611,14 @@ impl PageStore {
         let len = data.len() as i64;
         {
             let mut w = self.write.lock();
-            w.flushing = None;
-            let mut data = Arc::try_unwrap(data).unwrap_or_else(|shared| (*shared).clone());
+            let mut data = data;
             if let Some(err) = err {
                 data.extend_from_slice(&w.buf);
                 w.buf = data;
                 w.buf_start = start;
-                return Err(err);
+                let later = std::mem::replace(&mut w.pending, pages);
+                w.pending.extend(later);
+                return Err(Failure::write(err));
             }
             data.clear();
             w.spare = Some(data);
@@ -536,7 +626,9 @@ impl PageStore {
 
         io.unsynced.insert(seg, f);
 
-        self.shared.files.write().sizes.insert(seg, start + len);
+        self.sizes.lock().insert(seg, start + len);
+
+        io.written.extend(pages);
 
         Ok(())
     }
@@ -553,6 +645,7 @@ impl PageStore {
         }
 
         self.rotate_locked(&mut io)
+            .map_err(|f| self.abandon_locked(&mut io, f))
     }
 
     pub fn flush_tree(&self, t: &Tree) -> Result<(), BoxError> {
@@ -561,19 +654,33 @@ impl PageStore {
 
     pub fn sync(&self) -> Result<(), FsError> {
         let mut io = self.io.lock();
+        self.sync_locked(&mut io)
+            .map_err(|f| self.abandon_locked(&mut io, f))
+    }
 
-        self.flush_locked(&mut io)?;
+    fn sync_locked(&self, io: &mut IoState) -> Result<(), Failure> {
+        self.flush_locked(io)?;
 
         let ids: Vec<u32> = io.unsynced.keys().copied().collect();
         for id in ids {
             let Some(f) = io.unsynced.get(&id).cloned() else {
                 continue;
             };
-            f.sync()?;
+            f.sync().map_err(Failure::sync)?;
             io.unsynced.remove(&id);
         }
+        let start = Instant::now();
+        self.admit(io);
+        self.admit_nanos.store(
+            i64::try_from(start.elapsed().as_nanos()).unwrap_or(i64::MAX),
+            Ordering::SeqCst,
+        );
 
         Ok(())
+    }
+
+    pub fn last_admit(&self) -> Duration {
+        Duration::from_nanos(self.admit_nanos.load(Ordering::SeqCst).max(0) as u64)
     }
 
     pub fn current_segment(&self) -> u32 {
@@ -581,7 +688,7 @@ impl PageStore {
     }
 
     pub fn segment_sizes(&self) -> BTreeMap<u32, i64> {
-        self.shared.files.read().sizes.clone()
+        self.sizes.lock().clone()
     }
 
     pub fn remove(&self, ids: &mut [u32]) {
@@ -599,11 +706,20 @@ impl PageStore {
                     files.retired.insert(id, f);
                     retired.push(id);
                 }
-                files.sizes.remove(&id);
-                let _ = self
-                    .fs
-                    .remove(&filepath::join(&self.dir, page_segment_name(id)));
             }
+        }
+
+        {
+            let mut sizes = self.sizes.lock();
+            for id in ids.iter() {
+                sizes.remove(id);
+            }
+        }
+
+        for &id in ids.iter() {
+            let _ = self
+                .fs
+                .remove(&filepath::join(&self.dir, page_segment_name(id)));
         }
 
         let _ = self.fs.sync_dir(&self.dir);
@@ -625,11 +741,14 @@ impl PageStore {
                     continue;
                 }
 
-                let mut files = shared.files.write();
-                for id in &ids {
-                    if let Some(f) = files.retired.remove(id) {
-                        let _ = f.close();
-                    }
+                let closing: Vec<Arc<dyn File>> = {
+                    let mut files = shared.files.write();
+                    ids.iter()
+                        .filter_map(|id| files.retired.remove(id))
+                        .collect()
+                };
+                for f in closing {
+                    let _ = f.close();
                 }
                 return;
             }
@@ -639,14 +758,10 @@ impl PageStore {
     pub fn close(&self) -> Result<(), FsError> {
         let err = {
             let mut io = self.io.lock();
-            let mut err = self.flush_locked(&mut io).err();
-            for (_, f) in std::mem::take(&mut io.unsynced) {
-                if let Err(serr) = f.sync()
-                    && err.is_none()
-                {
-                    err = Some(serr);
-                }
-            }
+            let err = self
+                .sync_locked(&mut io)
+                .err()
+                .map(|f| self.abandon_locked(&mut io, f));
 
             let mut w = self.write.lock();
             if let Some(cur) = &w.cur {
@@ -656,14 +771,15 @@ impl PageStore {
             err
         };
 
-        {
+        let (open, retired) = {
             let mut files = self.shared.files.write();
-            for (_, f) in std::mem::take(&mut files.files) {
-                let _ = f.close();
-            }
-            for (_, f) in std::mem::take(&mut files.retired) {
-                let _ = f.close();
-            }
+            (
+                std::mem::take(&mut files.files),
+                std::mem::take(&mut files.retired),
+            )
+        };
+        for (_, f) in open.into_iter().chain(retired) {
+            let _ = f.close();
         }
 
         match err {

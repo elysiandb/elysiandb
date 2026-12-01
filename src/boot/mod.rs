@@ -24,7 +24,7 @@ pub use monitoring::{
 };
 pub use server::{
     changes_data, http_connections, listen_tcp4, new_http_handler, new_http_server, new_router,
-    refuse_writes_without_disk, start_http, stop_http, stopping,
+    refusal_for, refuse_writes_without_disk, start_http, stop_http, stopping,
 };
 pub use stat::boot_stats;
 pub use tcp::{

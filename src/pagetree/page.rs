@@ -138,6 +138,7 @@ pub struct Ref {
     id: AtomicU64,
     size: AtomicU32,
     pub(super) hot: AtomicBool,
+    mark: AtomicU32,
     mem: RwLock<Option<Arc<Page>>>,
 }
 
@@ -146,11 +147,22 @@ impl Ref {
         self.hot.swap(false, Ordering::Relaxed)
     }
 
+    pub fn hot(&self) -> bool {
+        self.hot.load(Ordering::Relaxed)
+    }
+
+    pub fn mark(&self, pass: u32) -> Option<u32> {
+        self.mark
+            .compare_exchange(0, pass, Ordering::SeqCst, Ordering::SeqCst)
+            .err()
+    }
+
     pub fn new(p: Arc<Page>) -> Arc<Ref> {
         Arc::new(Ref {
             id: AtomicU64::new(0),
             size: AtomicU32::new(0),
             hot: AtomicBool::new(false),
+            mark: AtomicU32::new(0),
             mem: RwLock::new(Some(p)),
         })
     }
@@ -160,6 +172,7 @@ impl Ref {
             id: AtomicU64::new(id),
             size: AtomicU32::new(size),
             hot: AtomicBool::new(false),
+            mark: AtomicU32::new(0),
             mem: RwLock::new(None),
         })
     }
@@ -183,6 +196,11 @@ impl Ref {
     pub fn persisted(&self, id: u64, size: u32) {
         self.size.store(size, Ordering::SeqCst);
         self.id.store(id, Ordering::SeqCst);
+    }
+
+    pub fn unwritten(&self) {
+        self.id.store(0, Ordering::SeqCst);
+        self.size.store(0, Ordering::SeqCst);
     }
 
     pub fn attach(&self, p: Arc<Page>) -> Arc<Page> {

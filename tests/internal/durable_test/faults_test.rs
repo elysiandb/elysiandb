@@ -12,7 +12,7 @@ use elysiandb::durable::{self, DirEntry, File, Fs, FsError, OpenFlags, filepath}
 use elysiandb::gocompat::json::Value;
 use elysiandb::journal;
 
-use super::crash_test::{doc, engine_options, run_until_down, text};
+use super::crash_test::{doc, engine_options, run_until_down, text, tolerate_down_disk};
 use super::damage_test::corrupt;
 use super::memfs_test::{MemFs, new_mem_fs};
 use super::pagesio_test::GateFs;
@@ -176,6 +176,7 @@ struct MixedLedger {
     docs: HashMap<String, String>,
     gone: HashSet<String>,
     in_flight: HashSet<String>,
+    steady: Vec<String>,
 }
 
 fn mixed_options(dir: &Path, fs: &MemFs, mode: journal::Mode) -> Options {
@@ -185,6 +186,24 @@ fn mixed_options(dir: &Path, fs: &MemFs, mode: journal::Mode) -> Options {
 }
 
 fn run_mixed_workload(e: &Engine, l: &mut MixedLedger, steps: usize) {
+    let steady: Vec<String> = (0..80).map(|i| format!("c{i:03}")).collect();
+    if e.update(|tx| {
+        tx.ensure_type(b"c");
+        for id in &steady {
+            tx.put(
+                b"c",
+                id.as_bytes(),
+                &doc(vec![("id", text(id.clone())), ("v", text("steady"))]),
+            )?;
+        }
+        Ok(())
+    })
+    .is_err()
+    {
+        return;
+    }
+    l.steady = steady;
+
     for i in 0..steps {
         let id = format!("m{:02}", i % 17);
         let value = format!("v{i}");
@@ -252,6 +271,11 @@ fn run_mixed_workload(e: &Engine, l: &mut MixedLedger, steps: usize) {
         }
         l.in_flight.remove(&id);
 
+        if i % 11 == 3 || i % 11 == 7 {
+            let _ = e.write_ahead(2 << 10);
+            let _ = e.write_ahead(2 << 10);
+        }
+
         if i % 11 == 10 {
             let _ = e.checkpoint();
         } else if i % 19 == 18 {
@@ -311,6 +335,21 @@ fn check_mixed(label: &str, e: &Engine, l: &MixedLedger) {
         }
         true
     });
+
+    let steady = e.snapshot(b"c");
+    for id in &l.steady {
+        let d = steady
+            .get(id.as_bytes())
+            .unwrap_or_else(|| panic!("{label}: confirmed document {id} of c is lost"));
+        let m = d
+            .decode()
+            .unwrap_or_else(|err| panic!("{label}: document {id} of c is unreadable: {err}"));
+        assert_eq!(
+            m.get("v").and_then(Value::as_str),
+            Some("steady"),
+            "{label}: document {id} of c changed"
+        );
+    }
 }
 
 fn crash_mixed(
@@ -333,11 +372,23 @@ fn crash_mixed(
 
     let mut l = MixedLedger::default();
     run_until_down(&fs, &e, || {
-        let _ = catch_unwind(AssertUnwindSafe(|| run_mixed_workload(&e, &mut l, steps)));
+        tolerate_down_disk(
+            &fs,
+            catch_unwind(AssertUnwindSafe(|| run_mixed_workload(&e, &mut l, steps))),
+        );
     });
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        let _ = e.close();
-    }));
+    if crash_at == 0 {
+        assert!(
+            e.smoothing_counters().ahead_pages > 0,
+            "the mixed workload wrote no page ahead"
+        );
+    }
+    tolerate_down_disk(
+        &fs,
+        catch_unwind(AssertUnwindSafe(|| {
+            let _ = e.close();
+        })),
+    );
     e.abandon();
 
     (fs, l)
@@ -487,6 +538,9 @@ fn log_image(dir: &Path) -> (MemFs, MixedLedger) {
             )
         })
         .unwrap_or_else(|err| panic!("{err}"));
+    }
+    for _ in 0..2 {
+        e.write_ahead(2 << 10).unwrap_or_else(|err| panic!("{err}"));
     }
     e.abandon();
 

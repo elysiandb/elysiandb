@@ -76,6 +76,7 @@ key	store.backup.keep
 key	store.crashRecovery
 key	store.crashRecovery.enabled
 key	store.crashRecovery.maxLogMB
+key	store.crashRecovery.maxReplayMB
 key	store.durability
 key	store.flushIntervalSeconds
 key	store.folder

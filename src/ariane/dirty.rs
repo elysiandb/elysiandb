@@ -9,6 +9,21 @@ use super::release::release_under_critical_pressure;
 pub const DEFAULT_DIRTY_FLUSH_BYTES: i64 = 256 << 20;
 pub const DIRTY_INTERVAL: Duration = Duration::from_millis(200);
 pub const WRITER_WAIT_LIMIT: Duration = Duration::from_secs(30);
+pub const BRAKE_PER_OP: Duration = Duration::from_millis(2);
+pub const BRAKE_LIMIT: Duration = Duration::from_millis(900);
+pub const BRAKE_FULL_PERCENT: i64 = 175;
+
+#[doc(hidden)]
+pub fn write_brake(pressure: i64, start: i64, full: i64, ops: usize) -> Duration {
+    if full <= start || pressure <= start || ops == 0 {
+        return Duration::ZERO;
+    }
+
+    let x = ((pressure - start) as f64 / (full - start) as f64).min(1.0);
+    let nanos = BRAKE_PER_OP.as_nanos() as f64 * x * x * ops as f64;
+
+    Duration::from_nanos(nanos.min(BRAKE_LIMIT.as_nanos() as f64) as u64)
+}
 
 impl Engine {
     pub(crate) fn dirty_flush_bytes(&self) -> i64 {
@@ -72,14 +87,17 @@ impl Engine {
         let limit = 2 * self.dirty_flush_bytes();
         if !self.opts.background
             || self.dirty.load(Ordering::SeqCst) < limit
+            || self.checkpoints_stopped()
             || self.write_refusal().is_some()
         {
             return;
         }
 
+        self.stats.wall_waits.fetch_add(1, Ordering::SeqCst);
         let deadline = Instant::now() + WRITER_WAIT_LIMIT;
         while self.dirty.load(Ordering::SeqCst) >= limit
             && !self.closed.load(Ordering::SeqCst)
+            && !self.checkpoints_stopped()
             && Instant::now() < deadline
         {
             let seen = self.bell.flushed();
@@ -96,6 +114,29 @@ impl Engine {
                 Wake::Tick => {}
             }
         }
+    }
+
+    pub(crate) fn brake_until(&self, ops: usize) -> Option<Instant> {
+        if !self.opts.background || self.closed.load(Ordering::SeqCst) {
+            return None;
+        }
+
+        let flush = self.dirty_flush_bytes();
+        let backlog = self.backlog_limit();
+        let full = |start: i64| start.saturating_mul(BRAKE_FULL_PERCENT) / 100;
+        let pause = write_brake(self.dirty.load(Ordering::SeqCst), flush, full(flush), ops).max(
+            write_brake(
+                self.backlog_bytes.load(Ordering::SeqCst),
+                backlog,
+                full(backlog),
+                ops,
+            ),
+        );
+        if pause.is_zero() || self.checkpoints_stopped() || self.write_refusal().is_some() {
+            return None;
+        }
+
+        Some(Instant::now() + pause)
     }
 
     pub(crate) fn follow_pressure(&self) {

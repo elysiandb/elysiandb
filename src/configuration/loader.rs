@@ -68,6 +68,7 @@ pub struct CorsConfig {
 pub struct CrashRecoveryConfig {
     enabled: Option<bool> = "enabled",
     max_log_mb: i64 = "maxLogMB",
+    max_replay_mb: i64 = "maxReplayMB",
 }
 pub struct StoreConfig {
     folder: String = "folder",
@@ -297,7 +298,31 @@ go_field_names! {
     }
 }
 
+pub const MIN_MAX_LOG_MB: i64 = 64;
+pub const DEFAULT_MAX_LOG_MB: i64 = 100;
+pub const MIN_MAX_REPLAY_MB: i64 = 256;
+pub const DEFAULT_MAX_REPLAY_MB: i64 = 512;
+
+pub fn min_max_replay_mb(max_log_mb: i64) -> i64 {
+    MIN_MAX_REPLAY_MB.max(max_log_mb.saturating_mul(2))
+}
+
 impl CrashRecoveryConfig {
+    pub fn effective_max_log_mb(&self) -> i64 {
+        match self.max_log_mb {
+            0 => DEFAULT_MAX_LOG_MB,
+            v if v < MIN_MAX_LOG_MB => MIN_MAX_LOG_MB,
+            v => v,
+        }
+    }
+
+    pub fn effective_max_replay_mb(&self) -> i64 {
+        match self.max_replay_mb {
+            0 => DEFAULT_MAX_REPLAY_MB,
+            v => v,
+        }
+    }
+
     pub fn recovers(&self) -> bool {
         self.enabled.unwrap_or(true)
     }
@@ -314,6 +339,8 @@ impl Encode for CrashRecoveryConfig {
         Encode::encode(&self.recovers(), e)?;
         e.write_field_name(&mut first, "MaxLogMB");
         Encode::encode(&self.max_log_mb, e)?;
+        e.write_field_name(&mut first, "MaxReplayMB");
+        Encode::encode(&self.max_replay_mb, e)?;
         e.end_struct(first);
         Ok(())
     }
@@ -439,6 +466,45 @@ fn invalid(msg: String) -> Result<(), LoadError> {
     Err(LoadError::Invalid(msg))
 }
 
+fn check_crash_recovery(c: &CrashRecoveryConfig) -> Result<(), LoadError> {
+    if c.max_log_mb < 0 {
+        return invalid(format!(
+            "store.crashRecovery.maxLogMB is {}: set it to {MIN_MAX_LOG_MB} or more, or to 0 for the default of {DEFAULT_MAX_LOG_MB}",
+            c.max_log_mb
+        ));
+    }
+
+    let log_mb = c.effective_max_log_mb();
+    if c.max_log_mb > 0 && c.max_log_mb < MIN_MAX_LOG_MB {
+        log::warn(
+            "store.crashRecovery.maxLogMB is below its minimum and is raised",
+            &[
+                ("component", Value::Str(b"boot")),
+                ("key", Value::Str(b"store.crashRecovery.maxLogMB")),
+                ("value", c.max_log_mb.to_value()),
+                ("applied", log_mb.to_value()),
+            ],
+        );
+    }
+
+    let replay_mb = c.effective_max_replay_mb();
+    let min = min_max_replay_mb(log_mb);
+    if replay_mb >= min {
+        return Ok(());
+    }
+
+    let mut fix = format!("set store.crashRecovery.maxReplayMB to {min} or more");
+    if replay_mb >= MIN_MAX_REPLAY_MB {
+        fix.push_str(&format!(
+            ", or set store.crashRecovery.maxLogMB to {} or less",
+            replay_mb / 2
+        ));
+    }
+    invalid(format!(
+        "store.crashRecovery.maxReplayMB must cover at least two checkpoint triggers of store.crashRecovery.maxLogMB once checkpoints are stopped: maxLogMB is {log_mb}, the effective maxReplayMB is {replay_mb}, the minimum is {min}; {fix}"
+    ))
+}
+
 pub fn validate(cfg: &mut Config) -> Result<(), LoadError> {
     if let Err(err) = log::parse_level(&cfg.log.level) {
         return invalid(err.message().to_string());
@@ -507,6 +573,8 @@ pub fn validate(cfg: &mut Config) -> Result<(), LoadError> {
     if cfg.store.memory.limit_mb < 0 {
         return invalid("store.memory.limitMB must be 0 or more".to_string());
     }
+
+    check_crash_recovery(&cfg.store.crash_recovery)?;
 
     for (name, v) in [
         ("api.query.maxQueued", cfg.api.query.max_queued),

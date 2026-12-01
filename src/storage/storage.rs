@@ -115,9 +115,13 @@ pub fn options(cfg: &Config, mode: OpenMode) -> ariane::Options {
         max_log_bytes: cfg
             .store
             .crash_recovery
-            .max_log_mb
-            .wrapping_mul(1024)
-            .wrapping_mul(1024),
+            .effective_max_log_mb()
+            .saturating_mul(1 << 20),
+        max_replay_bytes: cfg
+            .store
+            .crash_recovery
+            .effective_max_replay_mb()
+            .saturating_mul(1 << 20),
         cache_bytes,
         page_cache_bytes,
         dirty_flush_bytes,
@@ -128,6 +132,9 @@ pub fn options(cfg: &Config, mode: OpenMode) -> ariane::Options {
             metrics::kv_expired(i64::try_from(n).unwrap_or(i64::MAX))
         })),
         on_write_error: Some(Arc::new(report_write_error)),
+        on_checkpoint: Some(Arc::new(|err: Option<&BoxError>| {
+            metrics::record_background_flush(FLUSH_TARGET, err.map(|e| e.as_ref() as &dyn StdError))
+        })),
         min_free_bytes,
         free_space: HOOKS.read().free_space_probe.clone(),
         fs: HOOKS.read().fs.clone(),
@@ -307,12 +314,20 @@ pub fn close() -> Result<(), BoxError> {
 static CHECKPOINT_FAILURES: AtomicI64 = AtomicI64::new(0);
 
 pub fn checkpoint() -> Result<(), BoxError> {
+    flush_with(|e| e.checkpoint())
+}
+
+pub fn checkpoint_patiently() -> Result<(), BoxError> {
+    flush_with(|e| e.checkpoint_patiently())
+}
+
+fn flush_with(run: impl FnOnce(&ariane::Engine) -> Result<(), BoxError>) -> Result<(), BoxError> {
     let Some(e) = CURRENT.load_full() else {
         return Ok(());
     };
 
     let start = Instant::now();
-    let res = e.checkpoint();
+    let res = run(&e);
     let failure: Option<&dyn StdError> = match &res {
         Err(err) => Some(err.as_ref()),
         Ok(()) => None,

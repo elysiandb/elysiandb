@@ -94,6 +94,15 @@ pub fn run_workload(e: &Engine, l: &mut Ledger, steps: usize) {
             l.pending.remove(&pk);
         }
 
+        if i % 13 == 4 || i % 13 == 8 {
+            let _ = e.write_ahead(2 << 10);
+            let _ = e.write_ahead(2 << 10);
+        }
+
+        if i == 40 {
+            let _ = e.compact_pages();
+        }
+
         if i % 13 == 12 {
             let _ = e.checkpoint();
         }
@@ -171,6 +180,23 @@ pub fn run_until_down(fs: &MemFs, e: &Engine, work: impl FnOnce() + Send) {
     });
 }
 
+pub fn tolerate_down_disk(fs: &MemFs, res: std::thread::Result<()>) {
+    if let Err(payload) = res
+        && !(fs.down().wait_timeout(Duration::ZERO) && from_a_down_disk(payload.as_ref()))
+    {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+fn from_a_down_disk(payload: &(dyn std::any::Any + Send)) -> bool {
+    let text = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or_default();
+    text.contains("the machine is down")
+}
+
 fn crash_run(dir: &Path, crash_at: i64, steps: usize) -> (MemFs, Ledger) {
     let fs = new_mem_fs();
     fs.set_crash_at(crash_at);
@@ -185,7 +211,20 @@ fn crash_run(dir: &Path, crash_at: i64, steps: usize) -> (MemFs, Ledger) {
     };
 
     let mut l = Ledger::default();
-    run_until_down(&fs, &e, || run_workload(&e, &mut l, steps));
+    run_until_down(&fs, &e, || {
+        tolerate_down_disk(
+            &fs,
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_workload(&e, &mut l, steps)
+            })),
+        );
+    });
+    if crash_at == 0 {
+        assert!(
+            e.smoothing_counters().ahead_pages > 0,
+            "the workload wrote no page ahead"
+        );
+    }
     e.abandon();
 
     (fs, l)

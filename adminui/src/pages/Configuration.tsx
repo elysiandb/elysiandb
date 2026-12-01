@@ -61,6 +61,7 @@ export default function Configuration() {
                             <ListGroup.Item>{entry("flushInterval", `${data.Store.FlushIntervalSeconds}s`)}</ListGroup.Item>
                             <ListGroup.Item>{entry("crashRecovery", String(data.Store.CrashRecovery.Enabled))}</ListGroup.Item>
                             <ListGroup.Item>{entry("maxLogMB", data.Store.CrashRecovery.MaxLogMB)}</ListGroup.Item>
+                            <ListGroup.Item>{entry("maxReplayMB", data.Store.CrashRecovery.MaxReplayMB)}</ListGroup.Item>
                         </Section>
                     </Col>
 

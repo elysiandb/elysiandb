@@ -61,6 +61,7 @@
             "flushInterval": "쓰기 간격",
             "crashRecovery": "충돌 복구",
             "maxLogMB": "최대 로그 크기 (MB)",
+            "maxReplayMB": "재생할 최대 로그 크기 (MB)",
             "http": "HTTP",
             "tcp": "TCP",
             "host": "호스트",
@@ -189,6 +190,7 @@
         },
         "problems": {
             "flush_failing": "마지막 디스크 쓰기에 실패했습니다",
+            "checkpoints_stopped": "3번 시도했지만 페이지를 디스크에 동기화하지 못했습니다. 재시작할 때까지 체크포인트가 중지됩니다. 쓰기가 거부될 수 있으며, 읽기는 계속 작동합니다.",
             "recovery_write_failing": "최근 5분 동안 복구 로그 쓰기에 실패했습니다",
             "error_rate_high": "최근 5분 동안 요청의 1% 이상이 실패했습니다",
             "latency_high": "p95 지연 시간이 5분 동안 느린 요청 임계값을 넘었습니다",

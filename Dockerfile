@@ -74,6 +74,6 @@ COPY THIRD_PARTY_NOTICES /usr/share/licenses/elysiandb/THIRD_PARTY_NOTICES
 USER app
 EXPOSE 8089
 
-HEALTHCHECK --interval=10s --timeout=2s --retries=3 CMD wget -qO- http://127.0.0.1:8089/health || exit 1
+HEALTHCHECK --interval=10s --timeout=2s --retries=3 --start-period=6m CMD wget -qO- http://127.0.0.1:8089/health || exit 1
 
 ENTRYPOINT ["/usr/local/bin/elysiandb"]

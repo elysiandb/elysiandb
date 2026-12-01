@@ -148,7 +148,7 @@ impl Engine {
                     attempt += 1;
                 }
                 Err(err) => return Err(err),
-                Ok(ticket) => return self.wait_durable(&ticket),
+                Ok(ticket) => return self.finish(&ticket, tx.ops.len()),
             }
         }
     }
@@ -193,7 +193,7 @@ impl Engine {
             }
 
             if let Some(err) = self.write_refusal()
-                && (tx.adds_data() || self.journal().failure().is_some())
+                && (tx.adds_data() || self.journal().failure().is_some() || self.refuses_deletes())
             {
                 return Err(self.refuse(err));
             }
@@ -204,9 +204,22 @@ impl Engine {
                     self.stats.conflicts.fetch_add(1, Ordering::SeqCst);
                 }
                 Err(err) => return Err(err),
-                Ok(ticket) => return self.wait_durable(&ticket),
+                Ok(ticket) => return self.finish(&ticket, tx.ops.len()),
             }
         }
+    }
+
+    fn finish(&self, ticket: &Ticket, ops: usize) -> Result<(), BoxError> {
+        let until = self.brake_until(ops);
+        if until.is_some() {
+            self.stats.braked_writes.fetch_add(1, Ordering::SeqCst);
+        }
+        self.wait_durable(ticket)?;
+        if let Some(until) = until {
+            self.bell.wait_until(until);
+        }
+
+        Ok(())
     }
 
     fn has_room(&self, tx: &Tx<'_>) -> bool {
@@ -304,7 +317,7 @@ impl Engine {
         }
 
         if let Some(err) = self.write_refusal()
-            && (tx.adds_data() || self.journal().failure().is_some())
+            && (tx.adds_data() || self.journal().failure().is_some() || self.refuses_deletes())
         {
             return Err(self.refuse(err));
         }

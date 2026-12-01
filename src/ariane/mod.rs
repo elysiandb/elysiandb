@@ -1,4 +1,5 @@
 mod advisor;
+mod ahead;
 mod backlog;
 mod bitmap;
 mod build;
@@ -15,6 +16,7 @@ mod indexkey;
 mod indexmeta;
 mod kv;
 mod migrate;
+mod pagesync;
 mod pointintime;
 mod release;
 mod trigram;
@@ -25,6 +27,7 @@ pub use advisor::{
     ADVISOR_FILL_SHARE, ADVISOR_MIN_DOCS, BITMAP_MAX_DISTINCT, ORDERED_MIN_DISTINCT,
     PRESSURE_SWEEPS,
 };
+pub use ahead::{AHEAD_PASS_SPACING, AHEAD_SLICE_BYTES};
 pub use backlog::{BULK_BATCH_RECORDS, IndexOp, OpKind, apply_ops, change_ops};
 pub use bitmap::{bitmap_key, posting_count};
 pub use build::{INDEX_IDLE_AFTER, SMALL_ENTITY_DOCS};
@@ -34,14 +37,15 @@ pub use checkpoint::{
     MANIFEST_FORMAT, MANIFEST_FORMAT_PAGES, Manifest, ManifestEntity, ManifestIndex, PageRoot,
     UnsupportedCheckpoint, decode_checkpoint, parse_manifest, read_checkpoint,
 };
-pub use compact::EngineStats;
+pub use compact::{EngineStats, MAX_FLUSH_PAUSE, flush_pause_at};
 pub use composite::{
     IRREGULAR_KEY, add_irregular, composite_keys, composite_prefix, composite_spec, irregular_count,
 };
+pub use dirty::{BRAKE_FULL_PERCENT, BRAKE_LIMIT, BRAKE_PER_OP, write_brake};
 pub use engine::{
     Doc, ERR_CLOSED, ERR_CONFLICT, ERR_DISK_FULL, ERR_ENTITY_FULL, ERR_LOCKED, ERR_WRITE_FAILED,
     Engine, Error, FreeSpaceProbe, IndexView, KvExpiredHook, LOCK_FILE, LOG_FOLDER, MANIFEST_FILE,
-    NotAnObject, Options, Snapshot, StopToken, is_error, open, prefix_end,
+    NotAnObject, Options, SmoothingCounters, Snapshot, StopToken, is_error, open, prefix_end,
 };
 pub use entity::{Slot, decode_doc, decode_map, decode_slot_value, encode_slot};
 pub use indexkey::{
@@ -56,6 +60,9 @@ pub use indexkey::{
 pub use indexmeta::{IndexState, ORIGIN_ADVISOR, ORIGIN_HOOK, ORIGIN_QUERY, index_kind_name};
 pub use kv::lower_key;
 pub use migrate::{LEGACY_FOLDER, MigrationReport};
+pub use pagesync::{
+    DEFAULT_STOPPED_LOG_LIMIT, PAGE_SYNC_ATTEMPTS, PAGE_SYNC_RETRY_AFTER, stopped_limit,
+};
 pub use pointintime::{KvItem, PointInTime};
 pub use trigram::{
     Bitset, POSTING_ARRAY_MAX, POSTING_CHUNK, POSTING_CHUNK_BITS, Posting, document_trigrams,

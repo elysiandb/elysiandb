@@ -48,6 +48,16 @@ pub struct EngineStats {
     pub page_loads: i64,
     pub page_writes: i64,
     pub live_page_bytes: i64,
+    pub checkpoints_stopped: bool,
+}
+
+#[doc(hidden)]
+pub fn flush_pause_at(synced: Duration, dirty: i64, backlog: i64, flush: i64) -> Duration {
+    if dirty >= flush || backlog >= flush / 2 {
+        return Duration::ZERO;
+    }
+
+    synced.min(MAX_FLUSH_PAUSE)
 }
 
 impl Engine {
@@ -56,12 +66,18 @@ impl Engine {
         let mut last_compaction = Instant::now();
         let mut last_sweep = Instant::now();
         let mut compacted = false;
+        let mut sliced = false;
         loop {
-            let volume = match self.bell.wait_flush_or(ticker.deadline()) {
+            let deadline = if sliced {
+                Instant::now()
+            } else {
+                ticker.deadline()
+            };
+            let volume = match self.bell.wait_flush_or(deadline) {
                 Wake::Stop => return,
                 Wake::Flush => true,
                 Wake::Tick => {
-                    if ticker.take(Instant::now()).is_none() {
+                    if ticker.take(Instant::now()).is_none() && !sliced {
                         continue;
                     }
                     false
@@ -78,6 +94,7 @@ impl Engine {
 
                 if last_compaction.elapsed() >= COMPACTION_INTERVAL
                     && self.journal().failure().is_none()
+                    && !self.checkpoints_stopped()
                 {
                     last_compaction = Instant::now();
                     match self.compact(self.compaction_budget()) {
@@ -89,7 +106,10 @@ impl Engine {
                 }
             });
 
-            self.guarded("checkpoint", || self.maintain(volume, &mut compacted));
+            sliced = false;
+            self.guarded("checkpoint", || {
+                sliced = self.maintain(volume, &mut compacted);
+            });
         }
     }
 
@@ -115,18 +135,40 @@ impl Engine {
         (reclaimable / 2).clamp(1, MAX_COMPACTION_BATCH)
     }
 
-    fn maintain(&self, volume: bool, compacted: &mut bool) {
+    fn maintain(&self, volume: bool, compacted: &mut bool) -> bool {
+        if self.checkpoints_stopped() {
+            return false;
+        }
+
+        if let Some(due) = self.page_sync_retry_due() {
+            if due && !self.patient.load(Ordering::SeqCst) {
+                *compacted = false;
+                let res = self.checkpoint_try(true);
+                self.report_checkpoint(&res);
+                if let Err(err) = res
+                    && !self.page_sync_waiting()
+                {
+                    self.log_checkpoint_failure(&err);
+                }
+                self.measure_dirty();
+                self.signal_flushed();
+            }
+            return false;
+        }
+
         if !volume
             && self.dirty.load(Ordering::SeqCst) < self.dirty_flush_bytes()
             && self.reclaim_due()
         {
             *compacted = false;
-            if let Err(err) = self.reclaim_round() {
+            let res = self.reclaim_round();
+            self.report_checkpoint(&res);
+            if let Err(err) = res {
                 self.log_checkpoint_failure(&err);
             }
             self.measure_dirty();
             self.signal_flushed();
-            return;
+            return false;
         }
 
         let volume = volume || self.dirty.load(Ordering::SeqCst) >= self.dirty_flush_bytes();
@@ -136,11 +178,24 @@ impl Engine {
                     || self.log_since_checkpoint() >= self.forced_checkpoint_log()))
         {
             *compacted = false;
-            if let Err(err) = self.checkpoint_with(volume) {
+            let res = self.checkpoint_with(volume);
+            self.report_checkpoint(&res);
+            if let Err(err) = res
+                && !self.page_sync_waiting()
+            {
                 self.log_checkpoint_failure(&err);
             }
             self.measure_dirty();
             self.signal_flushed();
+            return false;
+        }
+
+        self.write_ahead_if_due()
+    }
+
+    fn report_checkpoint(&self, res: &Result<(), BoxError>) {
+        if let Some(hook) = &self.opts.on_checkpoint {
+            hook(res.as_ref().err());
         }
     }
 
@@ -184,13 +239,21 @@ impl Engine {
     }
 
     pub(crate) fn flush_pause(&self, synced: Duration) -> Duration {
-        if self.closed.load(Ordering::SeqCst)
-            || self.dirty.load(Ordering::SeqCst) >= self.dirty_flush_bytes() * 3 / 2
-        {
+        if self.closed.load(Ordering::SeqCst) {
             return Duration::ZERO;
         }
 
-        synced.min(MAX_FLUSH_PAUSE)
+        let pause = flush_pause_at(
+            synced,
+            self.dirty.load(Ordering::SeqCst),
+            self.backlog_bytes.load(Ordering::SeqCst),
+            self.dirty_flush_bytes(),
+        );
+        if pause > Duration::ZERO && self.slice_pause(pause) {
+            return Duration::ZERO;
+        }
+
+        pause
     }
 
     fn checkpoint_spaced(&self) -> bool {
@@ -410,6 +473,7 @@ impl Engine {
             dirty_page_bytes: self.dirty.load(Ordering::SeqCst),
             inline: self.inline,
             live_page_bytes: self.stats.live_pages.load(Ordering::SeqCst),
+            checkpoints_stopped: self.checkpoints_stopped(),
             ..EngineStats::default()
         };
 

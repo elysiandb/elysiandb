@@ -6,6 +6,7 @@ export type ElysianConfiguration = {
         CrashRecovery: {
             Enabled: boolean;
             MaxLogMB: number;
+            MaxReplayMB: number;
         };
     };
 

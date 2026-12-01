@@ -61,6 +61,7 @@
             "flushInterval": "Intervalo de gravação",
             "crashRecovery": "Recuperação após falha",
             "maxLogMB": "Tamanho máx. do log (MB)",
+            "maxReplayMB": "Tamanho máx. do log a reproduzir (MB)",
             "http": "HTTP",
             "tcp": "TCP",
             "host": "Host",
@@ -189,6 +190,7 @@
         },
         "problems": {
             "flush_failing": "A última gravação em disco falhou",
+            "checkpoints_stopped": "Não foi possível sincronizar as páginas com o disco após 3 tentativas: os checkpoints estão parados até a reinicialização. As gravações podem ser recusadas; as leituras continuam funcionando.",
             "recovery_write_failing": "A gravação no log de recuperação falhou nos últimos 5 minutos",
             "error_rate_high": "Mais de 1 % das requisições falharam nos últimos 5 minutos",
             "latency_high": "A latência p95 está acima do limite de requisições lentas há 5 minutos",
