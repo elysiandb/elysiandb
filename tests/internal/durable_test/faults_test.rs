@@ -252,6 +252,11 @@ fn run_mixed_workload(e: &Engine, l: &mut MixedLedger, steps: usize) {
         }
         l.in_flight.remove(&id);
 
+        if i % 11 == 3 || i % 11 == 7 {
+            let _ = e.write_ahead(2 << 10);
+            let _ = e.write_ahead(2 << 10);
+        }
+
         if i % 11 == 10 {
             let _ = e.checkpoint();
         } else if i % 19 == 18 {
@@ -487,6 +492,9 @@ fn log_image(dir: &Path) -> (MemFs, MixedLedger) {
             )
         })
         .unwrap_or_else(|err| panic!("{err}"));
+    }
+    for _ in 0..2 {
+        e.write_ahead(2 << 10).unwrap_or_else(|err| panic!("{err}"));
     }
     e.abandon();
 

@@ -94,6 +94,15 @@ pub fn run_workload(e: &Engine, l: &mut Ledger, steps: usize) {
             l.pending.remove(&pk);
         }
 
+        if i % 13 == 4 || i % 13 == 8 {
+            let _ = e.write_ahead(2 << 10);
+            let _ = e.write_ahead(2 << 10);
+        }
+
+        if i == 40 {
+            let _ = e.compact_pages();
+        }
+
         if i % 13 == 12 {
             let _ = e.checkpoint();
         }
@@ -185,7 +194,14 @@ fn crash_run(dir: &Path, crash_at: i64, steps: usize) -> (MemFs, Ledger) {
     };
 
     let mut l = Ledger::default();
-    run_until_down(&fs, &e, || run_workload(&e, &mut l, steps));
+    run_until_down(&fs, &e, || {
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_workload(&e, &mut l, steps)
+        })) && !fs.down().wait_timeout(Duration::ZERO)
+        {
+            std::panic::resume_unwind(payload);
+        }
+    });
     e.abandon();
 
     (fs, l)
