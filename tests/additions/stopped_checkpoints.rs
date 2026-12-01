@@ -283,6 +283,7 @@ fn test_stopped_checkpoints_past_a_bound_refuse_writes_and_deletes() {
         ("DELETE", "/api/books", b"".as_slice()),
         ("PUT", "/kv/k", b"w".as_slice()),
         ("DELETE", "/kv/k", b"".as_slice()),
+        ("POST", "/reset", b"".as_slice()),
     ] {
         let reply = send(method, path, body);
         assert_eq!(reply.status, 503, "{method} {path}: {}", reply.body);

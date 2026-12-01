@@ -796,7 +796,7 @@ Writes go on through the log while checkpoints are stopped, and every acknowledg
 * the changed pages waiting for a checkpoint reach twice the checkpoint threshold;
 * more log than `store.crashRecovery.maxReplayMB` (512 MB by default) has been written since the last checkpoint (see Crash recovery limits).
 
-From then on, document and key writes and `DELETE` requests under `/api/` and `/kv/` are refused with `503` `{"error":"storage write failed"}` and `Retry-After: 30`, and TCP answers `ERR` to `SET`, `DEL` and `RESET`. A single `ERROR` is logged when this starts. Reads and queries are still served. The critical problem `checkpoints_stopped` and the gauge `elysiandb_checkpoints_stopped` (series `checkpoints_stopped`) show the state as soon as checkpoints stop; `/health` and `/ready` do not change.
+From then on, document and key writes, `DELETE` requests under `/api/` and `/kv/`, and `POST /reset` are refused with `503` `{"error":"storage write failed"}` and `Retry-After: 30`, and TCP answers `ERR` to `SET`, `DEL` and `RESET`. A single `ERROR` is logged when this starts. Reads and queries are still served. The critical problem `checkpoints_stopped` and the gauge `elysiandb_checkpoints_stopped` (series `checkpoints_stopped`) show the state as soon as checkpoints stop; `/health` and `/ready` do not change.
 
 A restart replays the log and resumes normal work; the rule of 3 attempts applies again from there.
 
