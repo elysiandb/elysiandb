@@ -320,25 +320,6 @@ impl Tree {
         Some(Slice::val(&p.into_arc(), i))
     }
 
-    pub fn get_resident(&self, key: &[u8]) -> Option<Option<Slice>> {
-        let Some(root) = &self.root else {
-            return Some(None);
-        };
-
-        let mut p = self.in_memory(root)?;
-        while !p.leaf {
-            let next = self.in_memory(&p.kids[p.child_index(key)])?;
-            p = next;
-        }
-
-        let (i, found) = p.search(key);
-        if !found {
-            return Some(None);
-        }
-
-        Some(Some(Slice::val(&p.into_arc(), i)))
-    }
-
     fn grow(&self, r: Arc<Ref>, split: Option<Arc<Ref>>) -> Arc<Ref> {
         let Some(split) = split else {
             return r;

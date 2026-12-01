@@ -7,7 +7,7 @@ use crate::gocompat::json::Value;
 
 use super::backlog::{SETTLE_INLINE_OPS, change_ops};
 use super::engine::Engine;
-use super::entity::{DocRef, Entity, Root, Slot, decode_doc, decode_slot_value, seq_of};
+use super::entity::{DocRef, Entity, Root, Slot, decode_doc};
 use super::indexkey::seq_key;
 
 #[derive(Clone)]
@@ -46,26 +46,6 @@ impl Engine {
         let w = warm.filter(|w| w.valid(s, gen_))?;
         let _ = self.cache.get(s.lsn);
         Some(w.doc.clone())
-    }
-
-    pub(crate) fn looks_cold(&self, ent: &Entity, id: &[u8], put: bool) -> bool {
-        let r = ent.root.load();
-        let seq = match r.ids.get_resident(id) {
-            None => return true,
-            Some(None) => return put && r.slots.get_resident(&seq_key(r.next_seq)).is_none(),
-            Some(Some(b)) => seq_of(&b),
-        };
-        let Some(found) = r.slots.get_resident(&seq_key(seq)) else {
-            return true;
-        };
-        let Some(v) = found else {
-            return false;
-        };
-        if r.indexes.is_empty() && ent.watched.load().is_none() {
-            return false;
-        }
-
-        self.cache.peek(decode_slot_value(seq, &v).lsn).is_none()
     }
 
     pub(crate) fn warm_old(&self, s: &Slot, gen_: u64) -> Option<Warm> {

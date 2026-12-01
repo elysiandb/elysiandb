@@ -311,14 +311,7 @@ impl Engine {
         while start < recs.len() {
             let end = (start + COMPACTION_BATCH).min(recs.len());
 
-            let cold = {
-                let r = ent.root.load();
-                recs[start..end]
-                    .iter()
-                    .any(|rec| r.ids.get_resident(&rec.key).is_none())
-            };
-            let free = if cold { None } else { ent.apply.try_lock() };
-            let mut guard = match free {
+            let mut guard = match ent.apply.try_lock() {
                 Some(g) => g,
                 None => {
                     self.warm_slots(&ent, recs[start..end].iter().map(|rec| rec.key.as_slice()));
