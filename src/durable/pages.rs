@@ -94,6 +94,7 @@ pub struct PageStore {
     resident: AtomicI64,
     limit: AtomicI64,
     loads: AtomicI64,
+    admit_nanos: AtomicI64,
     writes: AtomicI64,
 }
 
@@ -168,6 +169,7 @@ pub fn open_page_store(
         resident: AtomicI64::new(0),
         limit: AtomicI64::new(0),
         loads: AtomicI64::new(0),
+        admit_nanos: AtomicI64::new(0),
         writes: AtomicI64::new(0),
     };
     s.limit.store(limit, Ordering::SeqCst);
@@ -667,9 +669,18 @@ impl PageStore {
             f.sync().map_err(Failure::sync)?;
             io.unsynced.remove(&id);
         }
+        let start = Instant::now();
         self.admit(io);
+        self.admit_nanos.store(
+            i64::try_from(start.elapsed().as_nanos()).unwrap_or(i64::MAX),
+            Ordering::SeqCst,
+        );
 
         Ok(())
+    }
+
+    pub fn last_admit(&self) -> Duration {
+        Duration::from_nanos(self.admit_nanos.load(Ordering::SeqCst).max(0) as u64)
     }
 
     pub fn current_segment(&self) -> u32 {

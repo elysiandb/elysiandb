@@ -1024,6 +1024,8 @@ impl Engine {
             m.entities.push(me);
         }
 
+        let write_ms = log::since(start);
+        let step = Instant::now();
         let mut sync_err: Option<FsError> = None;
         durable::run_gently(|| {
             if let Err(err) = self.pages.sync() {
@@ -1051,6 +1053,9 @@ impl Engine {
             *live.entry(loc.segment).or_default() += i64::from(loc.length);
         }
 
+        let sync_ms = log::since(step);
+        let admit_ms = self.pages.last_admit().as_secs_f64() * 1000.0;
+        let step = Instant::now();
         let kv_path = filepath::join(&self.dir_path(), os_name(&m.kv));
         if let Err(err) = durable::write_kv_file(&*self.files(), &kv_path, &records) {
             return Err(errors::wrap("cannot write the checkpoint: ", Box::new(err)));
@@ -1065,6 +1070,8 @@ impl Engine {
         if let Some(cur) = &ck.current {
             m.previous = cur.lsn;
         }
+        let kv_ms = log::since(step);
+        let step = Instant::now();
         let data = m.encode()?;
 
         if let Err(err) = ck.manifests.commit(&data) {
@@ -1094,12 +1101,18 @@ impl Engine {
                 offset: prev.offset,
             };
         }
+        let manifest_ms = log::since(step);
+        let step = Instant::now();
         self.retire_dead_segments(retain, &live);
-        let mut relocated = 0usize;
+        let mut cleaning = Cleaning::default();
         self.guarded("page cleaning", || {
-            relocated = self.clean_pages(&snaps, current, &mut ck);
+            cleaning = self.clean_pages(&snaps, current, &mut ck);
         });
+        let relocated = cleaning.relocated;
+        let clean_ms = log::since(step);
+        let step = Instant::now();
         self.pages.sweep();
+        let sweep_ms = log::since(step);
 
         ENGINE_LOG.debug(
             "checkpoint written",
@@ -1109,6 +1122,16 @@ impl Engine {
                 "kv_keys" => kv.len(),
                 "relocated" => relocated,
                 "duration_ms" => log::since(start),
+                "write_ms" => write_ms,
+                "sync_ms" => sync_ms,
+                "admit_ms" => admit_ms,
+                "kv_ms" => kv_ms,
+                "manifest_ms" => manifest_ms,
+                "clean_ms" => clean_ms,
+                "choose_ms" => cleaning.choose_ms,
+                "preload_ms" => cleaning.preload_ms,
+                "copy_ms" => cleaning.copy_ms,
+                "sweep_ms" => sweep_ms,
             ],
         );
 
@@ -1190,14 +1213,16 @@ impl Engine {
         snaps: &[EntitySnapshot],
         current: u32,
         ck: &mut MutexGuard<'_, CkptState>,
-    ) -> usize {
+    ) -> Cleaning {
+        let mut cleaning = Cleaning::default();
         if ck.page_removal.is_empty()
             && ck
                 .last_page_walk
                 .is_some_and(|t| t.elapsed() < PAGE_WALK_EVERY)
         {
-            return 0;
+            return cleaning;
         }
+        let start = Instant::now();
         ck.last_page_walk = Some(Instant::now());
 
         let mut before: BTreeMap<u32, i64> = BTreeMap::new();
@@ -1272,17 +1297,19 @@ impl Engine {
             self.reclaim.store(cur.max(1), Ordering::SeqCst);
         }
 
+        cleaning.choose_ms = log::since(start);
         if victims.is_empty() {
-            return 0;
+            return cleaning;
         }
 
         let set: BTreeSet<u32> = victims.into_iter().collect();
-        self.relocate_pages(&|id| set.contains(&split_page_id(id).0))
+        self.relocate_pages(&|id| set.contains(&split_page_id(id).0), &mut cleaning);
+        cleaning
     }
 
-    fn relocate_pages(&self, victim: &dyn Fn(u64) -> bool) -> usize {
-        let mut relocated = 0usize;
+    fn relocate_pages(&self, victim: &dyn Fn(u64) -> bool, cleaning: &mut Cleaning) {
         for ent in self.all_entities() {
+            let start = Instant::now();
             let cur = ent.root.load_full();
             cur.slots.preload(victim);
             cur.ids.preload(victim);
@@ -1291,16 +1318,18 @@ impl Engine {
                     idx.tree.preload(victim);
                 }
             }
+            cleaning.preload_ms += log::since(start);
 
+            let start = Instant::now();
             loop {
                 let moved = self.relocate_batch(&ent, victim);
-                relocated += moved;
+                cleaning.relocated += moved;
                 if moved < RELOCATE_BATCH || self.closed.load(Ordering::SeqCst) {
                     break;
                 }
             }
+            cleaning.copy_ms += log::since(start);
         }
-        relocated
     }
 
     fn relocate_batch(&self, ent: &Arc<Entity>, victim: &dyn Fn(u64) -> bool) -> usize {
@@ -1367,6 +1396,14 @@ impl Engine {
     pub(crate) fn dir_path(&self) -> std::path::PathBuf {
         self.folder().to_path_buf()
     }
+}
+
+#[derive(Default)]
+struct Cleaning {
+    relocated: usize,
+    choose_ms: f64,
+    preload_ms: f64,
+    copy_ms: f64,
 }
 
 pub(crate) fn os_name(b: &[u8]) -> &std::ffi::OsStr {
