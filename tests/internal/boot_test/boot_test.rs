@@ -426,6 +426,7 @@ fn init_db_migrates_a024_folder_with_a_pending_recovery_log() {
         cfg.store.crash_recovery = CrashRecoveryConfig {
             enabled: Some(true),
             max_log_mb: 100,
+            max_replay_mb: 0,
         };
     });
 

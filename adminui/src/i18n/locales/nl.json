@@ -61,6 +61,7 @@
             "flushInterval": "Schrijfinterval",
             "crashRecovery": "Herstel na crash",
             "maxLogMB": "Max. logboekgrootte (MB)",
+            "maxReplayMB": "Max. af te spelen logboekgrootte (MB)",
             "http": "HTTP",
             "tcp": "TCP",
             "host": "Host",
@@ -189,6 +190,7 @@
         },
         "problems": {
             "flush_failing": "De laatste schrijfactie naar schijf is mislukt",
+            "checkpoints_stopped": "Pagina's konden na 3 pogingen niet naar schijf worden gesynchroniseerd: checkpoints zijn gestopt tot een herstart. Schrijfacties kunnen worden geweigerd; lezen blijft werken.",
             "recovery_write_failing": "Schrijven naar het herstellogboek is in de afgelopen 5 minuten mislukt",
             "error_rate_high": "Meer dan 1 % van de verzoeken is in de afgelopen 5 minuten mislukt",
             "latency_high": "De p95-latentie ligt al 5 minuten boven de drempel voor trage verzoeken",

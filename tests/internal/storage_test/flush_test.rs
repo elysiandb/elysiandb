@@ -50,6 +50,7 @@ fn failed_checkpoint_is_reported_and_retried() {
         crash_recovery: CrashRecoveryConfig {
             enabled: Some(true),
             max_log_mb: 100,
+            max_replay_mb: 0,
         },
         ..StoreConfig::default()
     });

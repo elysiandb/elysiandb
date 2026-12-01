@@ -86,6 +86,7 @@ pub(crate) const ENGINE_LOG: Logger = log::for_component("storage");
 pub(crate) static WRITE_FAILURES: Throttle = Throttle::new(Duration::from_secs(60));
 
 pub type KvExpiredHook = Arc<dyn Fn(usize) + Send + Sync>;
+pub type CheckpointHook = Arc<dyn Fn(Option<&BoxError>) + Send + Sync>;
 pub type FreeSpaceProbe = Arc<dyn Fn() -> Result<i64, BoxError> + Send + Sync>;
 
 #[derive(Clone, Default)]
@@ -96,6 +97,7 @@ pub struct Options {
     pub flush_interval: Duration,
     pub checkpoint_every: Duration,
     pub max_log_bytes: i64,
+    pub max_replay_bytes: i64,
     pub cache_bytes: i64,
     pub page_cache_bytes: i64,
     pub page_segment_size: i64,
@@ -107,6 +109,7 @@ pub struct Options {
     pub legacy_recovery: bool,
     pub on_kv_expired: Option<KvExpiredHook>,
     pub on_write_error: Option<journal::WriteErrorHook>,
+    pub on_checkpoint: Option<CheckpointHook>,
     pub min_free_bytes: i64,
     pub free_space: Option<FreeSpaceProbe>,
     pub retired_file_grace: Duration,
@@ -291,6 +294,10 @@ pub struct Engine {
     pub(crate) slice_pause: Mutex<Duration>,
     pub(crate) reclaim: AtomicI32,
     pub(crate) disk_low: AtomicBool,
+    pub(crate) sync_stopped: AtomicBool,
+    pub(crate) sealed: AtomicBool,
+    pub(crate) page_sync: Mutex<super::pagesync::PageSyncState>,
+    pub(crate) patient: AtomicBool,
     last_disk_check: Mutex<Option<Instant>>,
     pub(crate) pressure_sweeps: AtomicI64,
     threads: Mutex<Vec<JoinHandle<()>>>,
@@ -381,6 +388,10 @@ pub fn open(mut opts: Options) -> Result<Arc<Engine>, BoxError> {
         slice_pause: Mutex::new(Duration::ZERO),
         reclaim: AtomicI32::new(0),
         disk_low: AtomicBool::new(false),
+        sync_stopped: AtomicBool::new(false),
+        sealed: AtomicBool::new(false),
+        page_sync: Mutex::new(super::pagesync::PageSyncState::default()),
+        patient: AtomicBool::new(false),
         last_disk_check: Mutex::new(None),
         pressure_sweeps: AtomicI64::new(0),
         threads: Mutex::new(Vec::new()),
@@ -771,7 +782,9 @@ impl Engine {
         self.settle_all();
 
         let mut errs: Vec<Option<BoxError>> = Vec::new();
-        if let Err(err) = self.checkpoint_with(true) {
+        if !self.checkpoints_stopped()
+            && let Err(err) = self.checkpoint_once(true)
+        {
             errs.push(Some(err));
         }
 
@@ -863,6 +876,10 @@ impl Engine {
             return Some(Error::WriteFailed);
         }
 
+        if self.sealed_now() {
+            return Some(Error::WriteFailed);
+        }
+
         if self.disk_low.load(Ordering::SeqCst) {
             return Some(Error::DiskFull);
         }
@@ -879,7 +896,7 @@ impl Engine {
     }
 
     pub fn refuses_deletes(&self) -> bool {
-        self.journal().failure().is_some()
+        self.journal().failure().is_some() || self.sealed_now()
     }
 
     #[doc(hidden)]
@@ -889,6 +906,10 @@ impl Engine {
             braked_writes: self.stats.braked_writes.load(Ordering::SeqCst),
             wall_waits: self.stats.wall_waits.load(Ordering::SeqCst),
         }
+    }
+
+    pub fn checkpoints_stopped(&self) -> bool {
+        self.sync_stopped.load(Ordering::SeqCst)
     }
 
     pub fn refused_writes(&self) -> i64 {

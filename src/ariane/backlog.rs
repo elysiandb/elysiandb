@@ -534,6 +534,7 @@ impl Engine {
         let deadline = Instant::now() + BACKLOG_MAX_WAIT;
         while self.backlog_bytes.load(Ordering::SeqCst) >= limit
             && !self.closed.load(Ordering::SeqCst)
+            && !self.checkpoints_stopped()
             && Instant::now() < deadline
         {
             std::thread::sleep(BACKLOG_WAIT_POLL);

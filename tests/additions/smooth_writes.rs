@@ -693,13 +693,22 @@ fn pages_stay_in_memory_when_their_write_fails_and_land_on_retry() {
 
     fs.fail_write.store(true, Ordering::SeqCst);
     assert!(store.sync().is_err(), "the injected failure is reported");
+    assert!(
+        !store.take_sync_failure(),
+        "a failed write is not a failed sync"
+    );
     for (r, _) in &written {
+        assert_eq!(r.id(), 0, "a page whose write failed is still written");
         assert!(
             r.resident().is_some(),
             "a page whose write failed left memory"
         );
     }
 
+    for (r, _) in &written {
+        let p = r.resident().unwrap_or_else(|| unreachable!());
+        store.write(r, &p).unwrap_or_else(|err| panic!("{err}"));
+    }
     store.sync().unwrap_or_else(|err| panic!("{err}"));
     store.close().unwrap_or_else(|err| panic!("{err}"));
 
@@ -881,6 +890,10 @@ fn pages_written_by_a_checkpoint_stay_cached_and_cold_slice_pages_are_released()
     let ld: Arc<dyn Loader> = store.clone();
     let t = Tree::open(Some(ld), Some(read_ref.clone()));
     assert!(t.get(b"k0003").is_some());
+    assert!(
+        cold_ref.resident().is_some(),
+        "a slice page left memory before its sync"
+    );
 
     store.sync().unwrap_or_else(|err| panic!("{err}"));
 

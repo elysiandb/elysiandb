@@ -61,6 +61,7 @@
             "flushInterval": "Intervalle d'écriture",
             "crashRecovery": "Reprise après incident",
             "maxLogMB": "Taille max. du journal (Mo)",
+            "maxReplayMB": "Taille max. du journal à rejouer (Mo)",
             "http": "HTTP",
             "tcp": "TCP",
             "host": "Hôte",
@@ -189,6 +190,7 @@
         },
         "problems": {
             "flush_failing": "La dernière écriture sur disque a échoué",
+            "checkpoints_stopped": "Les pages n'ont pas pu être synchronisées sur le disque après 3 tentatives : les checkpoints sont arrêtés jusqu'au redémarrage. Les écritures peuvent être refusées ; les lectures continuent de fonctionner.",
             "recovery_write_failing": "L'écriture dans le journal de reprise a échoué au cours des 5 dernières minutes",
             "error_rate_high": "Plus de 1 % des requêtes ont échoué au cours des 5 dernières minutes",
             "latency_high": "La latence p95 dépasse le seuil des requêtes lentes depuis 5 minutes",

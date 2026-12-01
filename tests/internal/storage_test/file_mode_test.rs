@@ -46,6 +46,7 @@ fn data_files_are_owner_only() {
         crash_recovery: CrashRecoveryConfig {
             enabled: Some(true),
             max_log_mb: 1,
+            max_replay_mb: 0,
         },
         ..StoreConfig::default()
     });

@@ -136,11 +136,12 @@ pub enum Series {
     SchedDelayMax,
     HttpAcceptCpuCores,
     HttpPollerCpuCores,
+    CheckpointsStopped,
 }
 
-pub const NUM_SERIES: usize = 121;
+pub const NUM_SERIES: usize = 122;
 
-const _: () = assert!(Series::HttpPollerCpuCores as usize + 1 == NUM_SERIES);
+const _: () = assert!(Series::CheckpointsStopped as usize + 1 == NUM_SERIES);
 
 impl Series {
     pub const fn index(self) -> usize {
@@ -274,6 +275,7 @@ pub static SERIES_NAMES: [&str; NUM_SERIES] = [
     "sched_delay_max_ms",
     "http_accept_cpu_cores",
     "http_poller_cpu_cores",
+    "checkpoints_stopped",
 ];
 
 pub fn series_names() -> &'static [&'static str] {

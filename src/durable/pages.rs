@@ -35,12 +35,31 @@ struct WriteState {
     buf: Vec<u8>,
     buf_start: i64,
     spare: Option<Vec<u8>>,
-    pending: Vec<(Arc<Ref>, Arc<Page>, bool)>,
+    pending: Written,
 }
+
+type Written = Vec<(Arc<Ref>, Arc<Page>, bool)>;
 
 struct IoState {
     unsynced: BTreeMap<u32, Arc<dyn File>>,
     pace: Option<PaceFn>,
+    written: Written,
+    sync_failed: bool,
+}
+
+struct Failure {
+    err: FsError,
+    sync: bool,
+}
+
+impl Failure {
+    fn write(err: FsError) -> Failure {
+        Failure { err, sync: false }
+    }
+
+    fn sync(err: FsError) -> Failure {
+        Failure { err, sync: true }
+    }
 }
 
 #[derive(Default)]
@@ -130,6 +149,8 @@ pub fn open_page_store(
         io: Mutex::new(IoState {
             unsynced: BTreeMap::new(),
             pace: None,
+            written: Vec::new(),
+            sync_failed: false,
         }),
         sizes: Mutex::new(BTreeMap::new()),
         shared: Arc::new(Shared {
@@ -375,8 +396,8 @@ impl PageStore {
             w.cur.is_none() || w.cur_off + payload.len() as i64 + PAGE_HEADER_SIZE > self.seg_size
         };
 
-        if rotate {
-            self.rotate_locked(&mut io)?;
+        if rotate && let Err(f) = self.rotate_locked(&mut io) {
+            return Err(Box::new(self.abandon_locked(&mut io, f)));
         }
 
         let mut header = [0u8; PAGE_HEADER_SIZE as usize];
@@ -403,62 +424,114 @@ impl PageStore {
         };
         self.write.lock().pending.push((r.clone(), p, ahead));
 
-        if full {
-            self.flush_locked(&mut io)?;
-            self.settle(&mut io);
+        if full
+            && let Err(f) = self
+                .flush_locked(&mut io)
+                .and_then(|()| self.settle(&mut io))
+        {
+            return Err(Box::new(self.abandon_locked(&mut io, f)));
         }
 
         Ok(())
     }
 
-    fn settle(&self, io: &mut IoState) {
-        let IoState { unsynced, pace } = io;
-        let Some(pace) = pace else {
-            return;
-        };
+    pub fn take_sync_failure(&self) -> bool {
+        std::mem::take(&mut self.io.lock().sync_failed)
+    }
 
+    fn admit(&self, io: &mut IoState) {
+        for (r, p, ahead) in std::mem::take(&mut io.written) {
+            if ahead && !r.hot() {
+                r.evict();
+            } else {
+                self.remember(&r, &p);
+            }
+        }
+    }
+
+    fn abandon_locked(&self, io: &mut IoState, f: Failure) -> FsError {
+        let mut pages = std::mem::take(&mut io.written);
+        {
+            let mut w = self.write.lock();
+            pages.append(&mut w.pending);
+            w.buf.clear();
+            if w.cur.take().is_some() {
+                let id = w.cur_id;
+                io.unsynced.remove(&id);
+            }
+            w.cur_off = 0;
+            w.buf_start = 0;
+        }
+
+        for (r, _, _) in &pages {
+            r.unwritten();
+        }
+
+        if f.sync {
+            io.sync_failed = true;
+        }
+
+        f.err
+    }
+
+    fn settle(&self, io: &mut IoState) -> Result<(), Failure> {
         let (id, f) = {
             let w = self.write.lock();
             (w.cur_id, w.cur.clone())
         };
         let Some(f) = f else {
-            return;
+            return Ok(());
         };
 
         let start = Instant::now();
-        if f.sync().is_err() {
-            return;
-        }
+        f.sync().map_err(Failure::sync)?;
         let took = start.elapsed();
-        unsynced.remove(&id);
+        io.unsynced.remove(&id);
+        self.admit(io);
 
-        let pause = pace(took);
-        if pause > Duration::ZERO {
-            std::thread::sleep(pause);
+        if let Some(pace) = &io.pace {
+            let pause = pace(took);
+            if pause > Duration::ZERO {
+                std::thread::sleep(pause);
+            }
         }
+
+        Ok(())
     }
 
-    fn rotate_locked(&self, io: &mut IoState) -> Result<(), FsError> {
+    fn rotate_locked(&self, io: &mut IoState) -> Result<(), Failure> {
         self.flush_locked(io)?;
 
         let (id, previous) = {
             let w = self.write.lock();
-            (w.cur_id.wrapping_add(1), w.cur.clone())
+            (
+                w.cur_id.wrapping_add(1),
+                w.cur.clone().map(|f| (w.cur_id, f)),
+            )
         };
 
+        if let Some((prev_id, prev)) = &previous {
+            prev.sync().map_err(Failure::sync)?;
+            io.unsynced.remove(prev_id);
+            self.admit(io);
+        }
+
         let path = filepath::join(&self.dir, page_segment_name(id));
-        let f = self.fs.open_file(
-            &path,
-            OpenFlags::CREATE | OpenFlags::EXCL | OpenFlags::RDWR,
-            0o600,
-        )?;
+        let f = self
+            .fs
+            .open_file(
+                &path,
+                OpenFlags::CREATE | OpenFlags::EXCL | OpenFlags::RDWR,
+                0o600,
+            )
+            .map_err(Failure::write)?;
 
         if let Err(err) = self.fs.sync_dir(&self.dir) {
             let _ = f.close();
-            return Err(err);
+            return Err(Failure::write(err));
         }
 
-        if let Some(previous) = &previous {
+        if let Some((_, previous)) = &previous {
             trim_preallocated(&**previous);
         }
         preallocate(&*f, &self.dir, self.seg_size);
@@ -478,7 +551,7 @@ impl PageStore {
         Ok(())
     }
 
-    fn flush_locked(&self, io: &mut IoState) -> Result<(), FsError> {
+    fn flush_locked(&self, io: &mut IoState) -> Result<(), Failure> {
         let (data, start, seg, f, pages) = {
             let mut w = self.write.lock();
             let Some(f) = w.cur.clone() else {
@@ -508,7 +581,7 @@ impl PageStore {
                 w.buf_start = start;
                 let later = std::mem::replace(&mut w.pending, pages);
                 w.pending.extend(later);
-                return Err(err);
+                return Err(Failure::write(err));
             }
             data.clear();
             w.spare = Some(data);
@@ -518,13 +591,7 @@ impl PageStore {
 
         self.sizes.lock().insert(seg, start + len);
 
-        for (r, p, ahead) in &pages {
-            if *ahead && !r.hot() {
-                r.evict();
-            } else {
-                self.remember(r, p);
-            }
-        }
+        io.written.extend(pages);
 
         Ok(())
     }
@@ -541,6 +608,7 @@ impl PageStore {
         }
 
         self.rotate_locked(&mut io)
+            .map_err(|f| self.abandon_locked(&mut io, f))
     }
 
     pub fn flush_tree(&self, t: &Tree) -> Result<(), BoxError> {
@@ -549,17 +617,22 @@ impl PageStore {
 
     pub fn sync(&self) -> Result<(), FsError> {
         let mut io = self.io.lock();
+        self.sync_locked(&mut io)
+            .map_err(|f| self.abandon_locked(&mut io, f))
+    }
 
-        self.flush_locked(&mut io)?;
+    fn sync_locked(&self, io: &mut IoState) -> Result<(), Failure> {
+        self.flush_locked(io)?;
 
         let ids: Vec<u32> = io.unsynced.keys().copied().collect();
         for id in ids {
             let Some(f) = io.unsynced.get(&id).cloned() else {
                 continue;
             };
-            f.sync()?;
+            f.sync().map_err(Failure::sync)?;
             io.unsynced.remove(&id);
         }
+        self.admit(io);
 
         Ok(())
     }
@@ -639,14 +712,10 @@ impl PageStore {
     pub fn close(&self) -> Result<(), FsError> {
         let err = {
             let mut io = self.io.lock();
-            let mut err = self.flush_locked(&mut io).err();
-            for (_, f) in std::mem::take(&mut io.unsynced) {
-                if let Err(serr) = f.sync()
-                    && err.is_none()
-                {
-                    err = Some(serr);
-                }
-            }
+            let err = self
+                .sync_locked(&mut io)
+                .err()
+                .map(|f| self.abandon_locked(&mut io, f));
 
             let mut w = self.write.lock();
             if let Some(cur) = &w.cur {

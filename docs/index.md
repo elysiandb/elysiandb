@@ -106,7 +106,8 @@ Every key added after 0.2.4 is optional. Their defaults keep the 0.2.4 answers, 
 | **store.shards**                     | Number of shards of the KV keys and of the write locks (rounded up to a power of two) |
 | **store.flushIntervalSeconds**       | Period of the checkpoints, and of the log writes when crash recovery is off. `0` writes only at `/save`, `SAVE` and shutdown |
 | **store.crashRecovery.enabled**      | Writes each change to the log before answering, so that it survives a `kill -9` (see Durability). On when the key is not set |
-| **store.crashRecovery.maxLogMB**     | Log written since the last checkpoint that triggers a new checkpoint                  |
+| **store.crashRecovery.maxLogMB**     | Log written since the last checkpoint that triggers a new checkpoint. `0` or unset means 100; a value from 1 to 63 is raised to 64 with a warning; a negative value stops ElysianDB at startup (see Crash recovery limits) |
+| **store.crashRecovery.maxReplayMB**  | Log that may be written while checkpoints are stopped, which bounds the replay of the next start. `0` or unset means 512; it must be at least 256 and twice `maxLogMB` (see Crash recovery limits) |
 | **store.durability**                 | `default`, or `fsync` to sync the log once per group of writes, so that acknowledged writes survive a power cut |
 | **store.minFreeDiskMB**              | Free disk space under which writes are refused (see Degraded cases below). `0` (default) means 64, `-1` turns the check off |
 | **store.backup.folder**              | Folder of the periodic backups. Empty by default: no periodic backup |
@@ -154,6 +155,32 @@ Every key added after 0.2.4 is optional. Their defaults keep the 0.2.4 answers, 
 | **adminui.enabled**                  | Enables the admin web interface                                                       |
 | **monitoring.prometheus.enabled**    | Serves `GET /metrics` in the Prometheus text format (see Monitoring below). Off by default |
 | **monitoring.prometheus.token**      | Bearer token for `GET /metrics`. Without it, `/metrics` takes the same credentials as the admin endpoints |
+
+### Crash recovery limits
+
+`store.crashRecovery.maxLogMB` starts a checkpoint once that much log has been written since the previous one. `0` or no value means 100 MB, and there is no maximum. A value from 1 to 63 is raised to 64, the minimum, and a `WARN` gives the key, the value read and the value applied. A negative value stops ElysianDB at startup with a configuration error that says which value to set.
+
+`store.crashRecovery.maxReplayMB` only matters once checkpoints are stopped after 3 failed synchronizations of the pages (see Stopped checkpoints). Writes then go on through the log alone, and this key bounds that log: past it, writes and deletions are refused, so that the replay of the next start stays short. `0` or no value means 512 MB, and there is no maximum.
+
+At startup, ElysianDB checks that the effective `maxReplayMB` covers at least two checkpoint triggers: it must be at least 256 and at least twice the effective `maxLogMB`. Otherwise it refuses to start, whether the key is set or not, and the error gives the values and two ways out, for example:
+
+```
+store.crashRecovery.maxReplayMB must cover at least two checkpoint triggers of store.crashRecovery.maxLogMB once checkpoints are stopped: maxLogMB is 400, the effective maxReplayMB is 512, the minimum is 800; set store.crashRecovery.maxReplayMB to 800 or more, or set store.crashRecovery.maxLogMB to 256 or less
+```
+
+A server whose `maxLogMB` is set above 256 must therefore set `maxReplayMB` too before upgrading, or it refuses to start.
+
+```yaml
+store:
+  crashRecovery:
+    enabled: true
+    maxLogMB: 200
+    maxReplayMB: 1024
+```
+
+A larger `maxReplayMB` keeps writes going longer once checkpoints are stopped, at the price of a longer replay at the next start; during the replay, the server answers nothing (see Health and readiness). The `HEALTHCHECK` of the image waits 6 minutes before it judges a starting container: with a very large `maxReplayMB` on a slow disk, a replay may last longer than that.
+
+`GET /config` shows the values read from the configuration, not the values applied: a raised `maxLogMB` shows in the `WARN` at startup.
 
 ### Environment variables
 
@@ -249,6 +276,7 @@ The status is `healthy`, `warning` or `critical`, with these problems:
 | Code | Severity | Condition |
 | ---- | -------- | --------- |
 | `flush_failing` | critical | The last checkpoint failed |
+| `checkpoints_stopped` | critical | Pages could not be synchronized to disk after 3 attempts: checkpoints are stopped until a restart, and writes may be refused (see Stopped checkpoints) |
 | `recovery_write_failing` | critical | A log write failed in the last 5 minutes, for example on a full disk. The write in progress is answered with an error and the next ones are refused until the log write succeeds: no change is acknowledged before it is in the log. Keep the server running while it is raised (see Degraded cases) |
 | `error_rate_high` | warning | More than 1 % of at least 20 HTTP requests answered `5xx` over 5 minutes |
 | `latency_high` | warning | p95 above `log.slowRequestMs` over 5 minutes |
@@ -262,7 +290,7 @@ The status is `healthy`, `warning` or `critical`, with these problems:
 
 With `monitoring.prometheus.enabled: true`, `GET /metrics` serves the counters, gauges and latency histograms in the Prometheus text format, for example `elysiandb_http_requests_total{status_class="5xx"}`, `elysiandb_http_request_duration_seconds`, `elysiandb_tcp_commands_total{command="GET"}`, `elysiandb_kv_keys` and `elysiandb_entities{entity_type="books"}`. Set `monitoring.prometheus.token` to let Prometheus authenticate with `Authorization: Bearer <token>`, since a scraper cannot log in with a session cookie in `user` mode.
 
-The CPU series are given two ways: `cpu_percent` is a share of all the CPUs the process may use (`usable_cpus`), so 100 % means every usable CPU is busy, and `cpu_cores` is the number of busy CPUs. The engine adds `log_since_checkpoint_bytes`, `log_bytes` (log on disk), `live_bytes` (data the log still holds), `checkpoint_ms`, `value_cache_hit_ratio` and `resident_bytes`, the heavy lane adds `heavy_queries_rps`, `heavy_queued_rps` (requests that waited for a slot), `heavy_waiting` (requests waiting now), `heavy_wait_p95_ms`, `heavy_rejected_rps` (answered `503` `server busy`, refused admissions included) and `abandoned_rps` (requests stopped because their client left), and `tcp_auth_p95_ms` is the duration of TCP `AUTH`. Prometheus exports them as `elysiandb_heavy_queries_total`, `elysiandb_heavy_queued_total`, `elysiandb_heavy_rejected_total`, `elysiandb_requests_abandoned_total` and `elysiandb_heavy_waiting`. Hook statistics give the number of `ctx.query` calls, the rows they read, their cache hits and the time per run spent in them (`avg_query_ms`, the rest of `avg_ms` being the script).
+The CPU series are given two ways: `cpu_percent` is a share of all the CPUs the process may use (`usable_cpus`), so 100 % means every usable CPU is busy, and `cpu_cores` is the number of busy CPUs. The engine adds `log_since_checkpoint_bytes`, `log_bytes` (log on disk), `live_bytes` (data the log still holds), `checkpoint_ms`, `checkpoints_stopped` (`1` once checkpoints are stopped until a restart, see Stopped checkpoints), `value_cache_hit_ratio` and `resident_bytes`, the heavy lane adds `heavy_queries_rps`, `heavy_queued_rps` (requests that waited for a slot), `heavy_waiting` (requests waiting now), `heavy_wait_p95_ms`, `heavy_rejected_rps` (answered `503` `server busy`, refused admissions included) and `abandoned_rps` (requests stopped because their client left), and `tcp_auth_p95_ms` is the duration of TCP `AUTH`. Prometheus exports them as `elysiandb_heavy_queries_total`, `elysiandb_heavy_queued_total`, `elysiandb_heavy_rejected_total`, `elysiandb_requests_abandoned_total` and `elysiandb_heavy_waiting`, and the state of the checkpoints as the gauge `elysiandb_checkpoints_stopped` (`0` or `1`). Hook statistics give the number of `ctx.query` calls, the rows they read, their cache hits and the time per run spent in them (`avg_query_ms`, the rest of `avg_ms` being the script).
 
 The disk adds `disk_read_bytes_rps` and `disk_write_bytes_rps` (the data folder), `disk_syncs_rps` and `disk_sync_ms` (synchronizations and their average duration), `disk_free_bytes`, `refused_writes_rps` (writes refused for a full or failing disk) and `index_upkeep_bytes` (index changes of large batches waiting to be applied, see Mass inserts). `disk_bytes`, `threads` and `open_fds` give the size of the data folder, the threads of the process and its file descriptors. Backups add `backup_running`, `backup_last_ok` (`1` or `0`, absent before the first backup), `backup_duration_ms`, `backup_bytes` and `backup_age_seconds`, and `startup_ms` is the time from the start of the process until it could serve. Prometheus exports them as `elysiandb_disk_read_bytes_total`, `elysiandb_disk_write_bytes_total`, `elysiandb_disk_syncs_total`, `elysiandb_disk_sync_seconds_total`, `elysiandb_disk_free_bytes`, `elysiandb_refused_writes_total`, `elysiandb_index_upkeep_bytes`, `elysiandb_backups_total{result}`, `elysiandb_backup_running`, `elysiandb_backup_last_ok`, `elysiandb_backup_last_bytes`, `elysiandb_backup_last_duration_seconds`, `elysiandb_backup_age_seconds` and `elysiandb_startup_seconds`.
 
@@ -276,10 +304,26 @@ The memory budget adds `memory_budget_bytes`, `memory_live_bytes` (memory alloca
 
 `GET /health` and `GET /ready` never require credentials, in every authentication mode.
 
-* `GET /health` tells whether the process is up: `503` with an empty body while it starts, then `200`.
-* `GET /ready` tells whether the instance can serve requests now. It answers `200` `{"status":"ready"}`, or `503` `{"status":"not ready"}` while the instance starts, while the views kept by hooks are not computed yet, while the memory pressure is critical (`memory_pressure` `2`) and once the shutdown has begun.
+* `GET /health` tells whether the process is alive: `503` with an empty body while it starts, then `200`. It stays at `200` during a full disk, a failing log disk and stopped checkpoints.
+* `GET /ready` tells whether traffic can be sent to the instance now. It answers `200` `{"status":"ready"}`, or `503` `{"status":"not ready"}` while the instance starts, while the views kept by hooks are not computed yet, while the memory pressure is critical (`memory_pressure` `2`) and once the shutdown has begun.
 
-`/ready` is meant for readiness checks and load balancers: unlike `/health`, it goes back to `503` when the instance can no longer serve.
+Use them as follows:
+
+* the Docker `HEALTHCHECK` and the Kubernetes `startupProbe` and `livenessProbe`: `/health`;
+* load balancers and the Kubernetes `readinessProbe`: `/ready`. A load balancer never uses `/health`;
+* supervision and alerts: `/monitoring/status`, `/metrics` and the critical problems.
+
+While the log is replayed at startup, the HTTP server is not listening yet: neither route answers, and a probe gets a refused connection rather than a `503`. The replay lasts as long as the log written since the last checkpoint (see Crash recovery limits). The `HEALTHCHECK` of the image gives a container 6 minutes (`--start-period=6m`) before failed probes count; give a Kubernetes `startupProbe` the same room.
+
+| State | `/health` | `/ready` |
+|---|---|---|
+| Log replay at startup | no answer | no answer |
+| Hook views computed for the first time | `503` | `503` |
+| Normal | `200` | `200` |
+| Critical memory pressure | `200` | `503` |
+| Full disk, failing log disk | `200` | `200` |
+| Stopped checkpoints | `200` | `200`, with the critical problem `checkpoints_stopped` |
+| Shutdown | `200` | `503` |
 
 ---
 
@@ -379,10 +423,11 @@ A document write (`POST`, `PUT` or `DELETE` under `/api/<entity>`, or `POST /api
 | `503` | `{"error":"server shutting down"}`, with `Retry-After: 1` | The write arrives while the server shuts down | Nothing of the request |
 | `500` | `{"error":"cannot encode the document"}` | A document of the request cannot be encoded | Nothing of the request |
 | `507` | `{"error":"entity cannot hold more documents"}`, without `Retry-After` | A document is created in an entity that has no sequence numbers left | Nothing of the request. Updates of the existing documents of that entity still work |
+| `503` | `{"error":"storage write failed"}`, with `Retry-After: 30` | Checkpoints are stopped and one of their bounds is reached (see Stopped checkpoints), or a disk error on the log lasts (see Degraded cases). Deletions are refused as well | Nothing of the request |
 
 An import is not all or nothing: each entity of the dump is emptied, then written in batches of 1,000 documents, each batch on its own. An import refused with one of these answers can leave entities replaced, partly replaced or emptied, and the answer gives the first error met. On a `500` or a `507`, the import goes on with the other batches and entities. On a `503`, nothing more is written once the storage has closed for the shutdown: the entities written before stay replaced, the entity in progress can be left emptied or partly written, and the next ones are left as they were. Run the import again once the cause is gone.
 
-A full disk and a failing log disk refuse writes as well (see Degraded cases).
+A full disk and a failing log disk refuse writes as well (see Degraded cases). Deletions are served while free space is under `store.minFreeDiskMB`, and refused during a disk error on the log. Stopped checkpoints that reach one of their bounds refuse both writes and deletions: `DELETE` under `/api/` and `/kv/` gets the same `503` as a write, and TCP answers `ERR` to `SET`, `DEL` and `RESET` (see Stopped checkpoints).
 
 ### Export and Import
 
@@ -579,7 +624,7 @@ All of them but the last two fix defects of 0.2.4:
 * `countOnly` no longer runs `post_read` hooks, which cannot change a count.
 * Sessions are kept in memory and `sessions.json` is written when they change. Expired sessions are removed at the next session change instead of during a request, and a change made to `sessions.json` by hand needs a restart.
 * `GET /api/backup` and `POST /api/restore` no longer have the limits of the other routes, and `GET /api/backup` no longer answers with a `Content-Length`.
-* `GET /health` answers `503` until the server can serve, which includes the first computation of the hook views.
+* `GET /health` answers `503` while the hook views are computed for the first time; during the log replay that comes before, the server does not listen yet (see Health and readiness).
 * The `elysiandb` commands open the data folder without background work and close it cleanly, so the next start no longer reports an unclean shutdown. They cannot run on the folder of a running server.
 * The REST API filters through references (for example `filter[author.name]`) and the sort indexes use the referenced documents' current values.
 * Under overload, heavy requests beyond `api.query.maxQueued`, or waiting longer than `api.query.queueTimeoutMs`, are answered `503` `{"error":"server busy"}` with `Retry-After: 1` instead of waiting; set both to `-1` to wait as 0.2.4 did. The work of a request whose client left is stopped (`api.query.cancelOnDisconnect`). With an explicit `store.memory.limitMB`, a request that the memory budget cannot hold gets the same answer.
@@ -727,7 +772,7 @@ The API cache keeps its own limit, `api.cache.maxMB` (128 MB by default), and re
 
 **Shutdown.** On `SIGTERM`, ElysianDB stops accepting requests, lets the requests in flight finish (up to 5 seconds), writes the log, then writes a last checkpoint for up to 3 seconds. It therefore leaves within the 10 seconds that `docker stop` gives it. When the checkpoint cannot finish in time, a `WARN` says so and the next start replays the log, which is already written, without any loss. When the log itself cannot be written, an `ERROR` `cannot flush the log at shutdown` says so: it happens during a disk error on the log, when the server should be kept running (see Degraded cases).
 
-**Starting.** A start reads the last checkpoint, then replays the log written since. The log is bounded: a checkpoint starts at `store.crashRecovery.maxLogMB`, and another one follows at once if the log reaches twice that value, or 256 MB when that is more. The index changes of a replay are grouped like those of a mass insert, so the duration of a start follows the size of this log, not the volume of the data. The logs announce it: `replaying the log` with the size and an estimate, `log replay in progress` every 5 seconds, `log replayed` with the duration, and `ready to serve` with the total. `GET /health` answers `503` until then, for at most 5 minutes while the hook views are computed for the first time.
+**Starting.** A start reads the last checkpoint, then replays the log written since. The log is bounded: a checkpoint starts at `store.crashRecovery.maxLogMB`, and another one follows at once if the log reaches twice that value, or 256 MB when that is more. The index changes of a replay are grouped like those of a mass insert, so the duration of a start follows the size of this log, not the volume of the data. The logs announce it: `replaying the log` with the size and an estimate, `log replay in progress` every 5 seconds, `log replayed` with the duration, and `ready to serve` with the total. During the replay the HTTP server is not listening yet, so `GET /health` gets no answer; it then answers `503` for at most 5 minutes while the hook views are computed for the first time. The `HEALTHCHECK` of the image covers both with a start period of 6 minutes.
 
 **Degraded cases.**
 
@@ -735,12 +780,29 @@ The API cache keeps its own limit, `api.cache.maxMB` (128 MB by default), and re
 | ---- | --------- |
 | Free space under `store.minFreeDiskMB` | Writes that add data are refused with `507` `{"error":"disk full"}` and `Retry-After: 30`, TCP answers `ERR`, an `ERROR` is logged and `refused_writes_rps` counts them. Reads, queries and deletions are served, since deleting is how space comes back. Writes resume by themselves once the space is back |
 | Disk error on the log, including a disk that answers that it is full | Writes and deletions are refused with `503` `{"error":"storage write failed"}`, or with `507` `{"error":"disk full"}` when the disk answers that it is full, and `Retry-After: 30`. TCP answers `ERR`, an `ERROR` is logged and the problem `recovery_write_failing` is raised. Reads and queries are served. Since deletions are refused too, space has to be freed on the volume itself. The log write is retried until it succeeds, then writes resume by themselves. Keep the server running meanwhile (see below) |
-| Failed checkpoint | An `ERROR` is logged and the problem `flush_failing` is raised. Nothing is lost: the data stays in the log and the checkpoint is tried again |
+| Failed checkpoint | An `ERROR` is logged and the problem `flush_failing` is raised. Nothing is lost: the data stays in the log and the checkpoint is tried again. When the pages could not be synchronized to disk, an `ERROR` says so and the checkpoint is tried again 10 seconds later; the third such failure stops checkpoints until a restart (see Stopped checkpoints) |
 | Memory at the container limit | With an explicit `store.memory.limitMB`, a budget above 90 % of the limit of the container is lowered to it with a `WARN`, and the process stays within it (see Memory budget) |
 
 **During a disk error on the log, keep the server running.** Do not stop it, restart it, or let an orchestrator or a supervisor replace it while the problem `recovery_write_failing` is raised. This error does not change the answers of `/health` and `/ready`, since reads are served. Repair the storage instead (free space, quota, volume): the log write is retried by itself, and writes resume without a restart. With the default durability, the last confirmed writes that were not synced yet are held in memory until that retry succeeds, so stopping the server at that point has the effect of a power cut. With `store.durability: fsync`, a stop loses no confirmed write.
 
 A write answered `507` or `503` while it was being written can still appear later, when the disk answers again or after the next start. With `store.crashRecovery.enabled` on, the opposite, a write answered as done that is lost, happens only in two cases, both without `store.durability: fsync`: a power cut, and a stop of the server during a disk error on the log.
+
+### Stopped checkpoints
+
+A checkpoint writes the changed pages to a new segment and synchronizes them to disk (fsync). When that synchronization fails, an `ERROR` is logged and the checkpoint is tried again 10 seconds later. Checkpoints get at most 3 such failures in all: at the third, they stop until the next restart, and an `ERROR` says so.
+
+Writes go on through the log while checkpoints are stopped, and every acknowledged write stays in the log, until the first of these bounds is reached:
+
+* the changed pages waiting for a checkpoint reach twice the checkpoint threshold;
+* more log than `store.crashRecovery.maxReplayMB` (512 MB by default) has been written since the last checkpoint (see Crash recovery limits).
+
+From then on, document and key writes and `DELETE` requests under `/api/` and `/kv/` are refused with `503` `{"error":"storage write failed"}` and `Retry-After: 30`, and TCP answers `ERR` to `SET`, `DEL` and `RESET`. A single `ERROR` is logged when this starts. Reads and queries are still served. The critical problem `checkpoints_stopped` and the gauge `elysiandb_checkpoints_stopped` (series `checkpoints_stopped`) show the state as soon as checkpoints stop; `/health` and `/ready` do not change.
+
+A restart replays the log and resumes normal work; the rule of 3 attempts applies again from there.
+
+A disk error on the log is handled as in Degraded cases, whether checkpoints are stopped or not: writes and deletions are refused while it lasts, then resume by themselves if no bound is reached. When the problem `recovery_write_failing` is raised, repair the storage and let it clear before the restart (see Degraded cases).
+
+The conversion of the data folder at the first start and the end of a restore also try up to 3 times before they fail. The last checkpoint of a shutdown is tried once: when it fails, the next start replays the log.
 
 
 ---
@@ -1536,7 +1598,7 @@ security:
 
 The `authentication` block must be nested under `security`. Written at the root of the file, it is ignored (authentication stays disabled) and a warning about the unknown key is printed at startup.
 
-`GET /health` never requires credentials, so the Docker `HEALTHCHECK`, orchestrators and load balancers can use it in every mode. It returns `200` with an empty body. `GET /ready` never requires credentials either (see Health and readiness).
+`GET /health` never requires credentials, so the Docker `HEALTHCHECK` and the liveness probes of orchestrators can use it in every mode. It returns `200` with an empty body. `GET /ready` never requires credentials either, and is the route for load balancers and readiness probes (see Health and readiness).
 
 ---
 

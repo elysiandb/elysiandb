@@ -87,6 +87,7 @@ impl Engine {
         let limit = 2 * self.dirty_flush_bytes();
         if !self.opts.background
             || self.dirty.load(Ordering::SeqCst) < limit
+            || self.checkpoints_stopped()
             || self.write_refusal().is_some()
         {
             return;
@@ -96,6 +97,7 @@ impl Engine {
         let deadline = Instant::now() + WRITER_WAIT_LIMIT;
         while self.dirty.load(Ordering::SeqCst) >= limit
             && !self.closed.load(Ordering::SeqCst)
+            && !self.checkpoints_stopped()
             && Instant::now() < deadline
         {
             let seen = self.bell.flushed();
@@ -117,6 +119,7 @@ impl Engine {
     pub(crate) fn brake_until(&self, ops: usize) -> Option<Instant> {
         if !self.opts.background
             || self.closed.load(Ordering::SeqCst)
+            || self.checkpoints_stopped()
             || self.write_refusal().is_some()
         {
             return None;

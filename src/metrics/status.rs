@@ -190,13 +190,22 @@ pub(super) fn evaluate(now: &Moment) -> Vec<Problem> {
         problems.push(Problem::new("flush_failing", SEVERITY_CRITICAL).since(since));
     }
 
+    let state = sampler::evaluation(RECENT_FAILURE_WINDOW);
+
+    if state
+        .latest
+        .as_ref()
+        .is_some_and(|s| s.gauge_or_zero(Series::CheckpointsStopped) > 0.0)
+    {
+        problems.push(Problem::new("checkpoints_stopped", SEVERITY_CRITICAL));
+    }
+
     if let (Some(at), _) = RECOVERY_STATE.lock().get()
         && now.sub(&at) < RECENT_FAILURE_WINDOW
     {
         problems.push(Problem::new("recovery_write_failing", SEVERITY_CRITICAL));
     }
 
-    let state = sampler::evaluation(RECENT_FAILURE_WINDOW);
     let cur = state.window.as_ref().map(|(_, cur)| cur.clone());
 
     if let Some((prev, cur)) = &state.window {

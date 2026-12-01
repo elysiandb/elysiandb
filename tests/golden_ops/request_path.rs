@@ -113,8 +113,8 @@ fn path_times(read: u64, wait: u64, slot: u64, handler: u64, write: u64) -> metr
 #[test]
 fn request_path_series_are_listed_after_the_existing_ones() {
     let names = metrics::series_names();
-    if names.len() != 121 {
-        panic!("expected 121 series, got {}", names.len());
+    if names.len() != 122 {
+        panic!("expected 122 series, got {}", names.len());
     }
     if names[98] != "startup_ms" {
         panic!(
@@ -122,8 +122,11 @@ fn request_path_series_are_listed_after_the_existing_ones() {
             names[98]
         );
     }
-    if names[99..] != REQUEST_PATH_SERIES {
-        panic!("unexpected new series: {:?}", &names[99..]);
+    if names[99..121] != REQUEST_PATH_SERIES {
+        panic!("unexpected new series: {:?}", &names[99..121]);
+    }
+    if names[121] != "checkpoints_stopped" {
+        panic!("unexpected last series: {:?}", names[121]);
     }
 }
 

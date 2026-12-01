@@ -61,6 +61,7 @@
             "flushInterval": "書き込み間隔",
             "crashRecovery": "クラッシュリカバリー",
             "maxLogMB": "ログの最大サイズ (MB)",
+            "maxReplayMB": "再生するログの最大サイズ (MB)",
             "http": "HTTP",
             "tcp": "TCP",
             "host": "ホスト",
@@ -189,6 +190,7 @@
         },
         "problems": {
             "flush_failing": "直近のディスクへの書き込みに失敗しました",
+            "checkpoints_stopped": "3 回試行してもページをディスクに同期できませんでした。再起動するまでチェックポイントは停止しています。書き込みは拒否される場合がありますが、読み取りは引き続き動作します。",
             "recovery_write_failing": "直近 5 分間にリカバリーログへの書き込みに失敗しました",
             "error_rate_high": "直近 5 分間でリクエストの 1% 以上が失敗しました",
             "latency_high": "p95 レイテンシーが 5 分間、低速リクエストのしきい値を超えています",

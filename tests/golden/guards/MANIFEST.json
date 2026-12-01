@@ -12,8 +12,8 @@
     },
     {
       "path": "capabilities.tsv",
-      "size": 3991,
-      "sha256": "1c69ec10e7837784529154f1216270eb08b3960e63671ea5749660e40406a478"
+      "size": 4027,
+      "sha256": "792d18473b38cad8216492defe2b8f06ad7c156714111bead3daa07348295081"
     },
     {
       "path": "go-tests.tsv",

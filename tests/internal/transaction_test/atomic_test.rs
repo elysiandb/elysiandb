@@ -79,6 +79,7 @@ fn configure(folder: &Path) {
             crash_recovery: CrashRecoveryConfig {
                 enabled: Some(true),
                 max_log_mb: 100,
+                max_replay_mb: 0,
             },
             ..StoreConfig::default()
         },

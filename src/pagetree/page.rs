@@ -198,6 +198,11 @@ impl Ref {
         self.id.store(id, Ordering::SeqCst);
     }
 
+    pub fn unwritten(&self) {
+        self.id.store(0, Ordering::SeqCst);
+        self.size.store(0, Ordering::SeqCst);
+    }
+
     pub fn attach(&self, p: Arc<Page>) -> Arc<Page> {
         let mut g = self.mem.write();
         match &*g {

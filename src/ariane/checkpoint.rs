@@ -826,7 +826,7 @@ impl Engine {
     }
 
     pub(crate) fn finish_upgrade(&self) -> Result<(), BoxError> {
-        if let Err(err) = self.checkpoint_with(true) {
+        if let Err(err) = self.checkpoint_patiently() {
             return Err(errors::wrap("cannot write the upgraded checkpoint: ", err));
         }
 
@@ -876,6 +876,14 @@ impl Engine {
     }
 
     pub(crate) fn checkpoint_with(&self, force: bool) -> Result<(), BoxError> {
+        if let Some(err) = self.page_sync_gate() {
+            return Err(err);
+        }
+
+        self.checkpoint_try(force)
+    }
+
+    pub(crate) fn checkpoint_once(&self, force: bool) -> Result<(), BoxError> {
         let mut ck = self.ckpt.lock();
 
         let start = Instant::now();
@@ -1133,6 +1141,7 @@ impl Engine {
 
     pub(crate) fn reclaim_due(&self) -> bool {
         if self.reclaim.load(Ordering::SeqCst) <= 0
+            || self.page_sync_waiting()
             || self.dirty.load(Ordering::SeqCst) >= self.dirty_flush_bytes() / 8
             || self.log_since_checkpoint() >= RECLAIM_QUIET_LOG
         {
