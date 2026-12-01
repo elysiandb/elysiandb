@@ -176,6 +176,7 @@ struct MixedLedger {
     docs: HashMap<String, String>,
     gone: HashSet<String>,
     in_flight: HashSet<String>,
+    steady: Vec<String>,
 }
 
 fn mixed_options(dir: &Path, fs: &MemFs, mode: journal::Mode) -> Options {
@@ -185,6 +186,24 @@ fn mixed_options(dir: &Path, fs: &MemFs, mode: journal::Mode) -> Options {
 }
 
 fn run_mixed_workload(e: &Engine, l: &mut MixedLedger, steps: usize) {
+    let steady: Vec<String> = (0..80).map(|i| format!("c{i:03}")).collect();
+    if e.update(|tx| {
+        tx.ensure_type(b"c");
+        for id in &steady {
+            tx.put(
+                b"c",
+                id.as_bytes(),
+                &doc(vec![("id", text(id.clone())), ("v", text("steady"))]),
+            )?;
+        }
+        Ok(())
+    })
+    .is_err()
+    {
+        return;
+    }
+    l.steady = steady;
+
     for i in 0..steps {
         let id = format!("m{:02}", i % 17);
         let value = format!("v{i}");
@@ -316,6 +335,21 @@ fn check_mixed(label: &str, e: &Engine, l: &MixedLedger) {
         }
         true
     });
+
+    let steady = e.snapshot(b"c");
+    for id in &l.steady {
+        let d = steady
+            .get(id.as_bytes())
+            .unwrap_or_else(|| panic!("{label}: confirmed document {id} of c is lost"));
+        let m = d
+            .decode()
+            .unwrap_or_else(|err| panic!("{label}: document {id} of c is unreadable: {err}"));
+        assert_eq!(
+            m.get("v").and_then(Value::as_str),
+            Some("steady"),
+            "{label}: document {id} of c changed"
+        );
+    }
 }
 
 fn crash_mixed(
