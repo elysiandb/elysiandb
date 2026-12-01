@@ -180,6 +180,15 @@ pub fn run_until_down(fs: &MemFs, e: &Engine, work: impl FnOnce() + Send) {
     });
 }
 
+fn from_a_down_disk(payload: &(dyn std::any::Any + Send)) -> bool {
+    let text = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or_default();
+    text.contains("the machine is down")
+}
+
 fn crash_run(dir: &Path, crash_at: i64, steps: usize) -> (MemFs, Ledger) {
     let fs = new_mem_fs();
     fs.set_crash_at(crash_at);
@@ -197,7 +206,7 @@ fn crash_run(dir: &Path, crash_at: i64, steps: usize) -> (MemFs, Ledger) {
     run_until_down(&fs, &e, || {
         if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run_workload(&e, &mut l, steps)
-        })) && !fs.down().wait_timeout(Duration::ZERO)
+        })) && !(fs.down().wait_timeout(Duration::ZERO) && from_a_down_disk(payload.as_ref()))
         {
             std::panic::resume_unwind(payload);
         }
