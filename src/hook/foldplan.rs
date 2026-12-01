@@ -72,6 +72,16 @@ pub(crate) struct FoldDef {
     pub(crate) locals: usize,
     pub(crate) body: Stmt,
     pub(crate) accumulating: bool,
+    pub(crate) reg_read: bool,
+    pub(crate) gates: Vec<(usize, usize)>,
+    pub(crate) decision: Vec<usize>,
+    pub(crate) writes: Vec<Stmt>,
+}
+
+impl FoldDef {
+    pub(crate) fn partitioned(&self) -> bool {
+        self.part_field.is_empty() && !self.frees.is_empty() && !self.reg_read
+    }
 }
 
 pub(crate) struct ScriptPlan {
@@ -578,6 +588,8 @@ impl<'a> Analysis<'a> {
             next_local: 0,
             reg_read: false,
             reg_assign: false,
+            gates: Vec::new(),
+            writes: Vec::new(),
             depth: 0,
             nested: 0,
             scopes: vec![FoldScope::default()],
@@ -593,6 +605,11 @@ impl<'a> Analysis<'a> {
 
         let (block, _) = c.stmt_list(&body.list)?;
 
+        let mut decision: HashSet<usize> = HashSet::new();
+        decision_columns(&block, &mut decision);
+        let mut decision: Vec<usize> = decision.into_iter().collect();
+        decision.sort_unstable();
+
         let def = FoldDef {
             id: Vec::new(),
             target: q.target.clone(),
@@ -606,6 +623,10 @@ impl<'a> Analysis<'a> {
             locals: c.next_local,
             body: block,
             accumulating: !c.reg_read && !c.reg_assign,
+            reg_read: c.reg_read,
+            gates: c.gates,
+            decision,
+            writes: c.writes,
         };
 
         if def.regs.is_empty() {
@@ -613,6 +634,107 @@ impl<'a> Analysis<'a> {
         }
 
         Ok(def)
+    }
+}
+
+fn decision_columns(s: &Stmt, into: &mut HashSet<usize>) {
+    match s {
+        Stmt::Nop | Stmt::Continue | Stmt::UpdateReg(..) | Stmt::UpdateLocal(..) => {}
+        Stmt::AssignReg(..) | Stmt::Write(..) => {}
+        Stmt::List(list) => {
+            for x in list {
+                decision_columns(x, into);
+            }
+        }
+        Stmt::Return(e) => {
+            if let Some(e) = e {
+                expr_columns(e, into);
+            }
+        }
+        Stmt::If(test, cons, alt) => {
+            expr_columns(test, into);
+            decision_columns(cons, into);
+            if let Some(a) = alt {
+                decision_columns(a, into);
+            }
+        }
+        Stmt::SetLocal(_, e) | Stmt::AssignLocal(_, _, e) => expr_columns(e, into),
+        Stmt::Gate(_, col, _) => {
+            into.insert(*col);
+        }
+    }
+}
+
+fn local_reads(e: &Expr, into: &mut HashSet<usize>) {
+    match e {
+        Expr::Local(i) => {
+            into.insert(*i);
+        }
+        Expr::Const(_) | Expr::Lit(_) | Expr::Reg(_) | Expr::Free(_) | Expr::Row(_) => {}
+        Expr::Length(x)
+        | Expr::Element(x, _)
+        | Expr::Not(x)
+        | Expr::Neg(x)
+        | Expr::Plus(x)
+        | Expr::TypeOf(x)
+        | Expr::ParseInt(x)
+        | Expr::Split(x, _) => local_reads(x, into),
+        Expr::Arith(_, a, b)
+        | Expr::StrictEq(_, a, b)
+        | Expr::LooseEq(_, a, b)
+        | Expr::Less(_, _, a, b)
+        | Expr::And(a, b)
+        | Expr::Or(a, b) => {
+            local_reads(a, into);
+            local_reads(b, into);
+        }
+        Expr::Cond(a, b, c) => {
+            local_reads(a, into);
+            local_reads(b, into);
+            local_reads(c, into);
+        }
+        Expr::Helper(args, _) => {
+            for (_, a) in args {
+                local_reads(a, into);
+            }
+        }
+    }
+}
+
+fn expr_columns(e: &Expr, into: &mut HashSet<usize>) {
+    match e {
+        Expr::Const(_) | Expr::Lit(_) | Expr::Local(_) | Expr::Reg(_) | Expr::Free(_) => {}
+        Expr::Row(col) => {
+            into.insert(*col);
+        }
+        Expr::Length(x)
+        | Expr::Element(x, _)
+        | Expr::Not(x)
+        | Expr::Neg(x)
+        | Expr::Plus(x)
+        | Expr::TypeOf(x)
+        | Expr::ParseInt(x)
+        | Expr::Split(x, _) => expr_columns(x, into),
+        Expr::Arith(_, a, b)
+        | Expr::StrictEq(_, a, b)
+        | Expr::LooseEq(_, a, b)
+        | Expr::Less(_, _, a, b)
+        | Expr::And(a, b)
+        | Expr::Or(a, b) => {
+            expr_columns(a, into);
+            expr_columns(b, into);
+        }
+        Expr::Cond(a, b, c) => {
+            expr_columns(a, into);
+            expr_columns(b, into);
+            expr_columns(c, into);
+        }
+        Expr::Helper(args, body) => {
+            for (_, a) in args {
+                expr_columns(a, into);
+            }
+            decision_columns(body, into);
+        }
     }
 }
 
@@ -923,6 +1045,8 @@ struct FoldCompiler<'a> {
     next_local: usize,
     reg_read: bool,
     reg_assign: bool,
+    gates: Vec<(usize, usize)>,
+    writes: Vec<Stmt>,
     depth: usize,
     nested: usize,
     scopes: Vec<FoldScope>,
@@ -1064,7 +1188,50 @@ impl FoldCompiler<'_> {
         let r = self.if_branches(t, test);
         self.nested -= 1;
 
-        r
+        let (st, ends) = r?;
+        Ok((st.map(|s| self.gate(s)), ends))
+    }
+
+    fn write(&mut self, s: Stmt) -> Stmt {
+        let id = self.writes.len();
+        self.writes.push(s.clone());
+
+        let mut reads: HashSet<usize> = HashSet::new();
+        if let Stmt::AssignReg(_, _, e) = &s {
+            local_reads(e, &mut reads);
+        }
+        let mut reads: Vec<usize> = reads.into_iter().collect();
+        reads.sort_unstable();
+
+        Stmt::Write(id, reads, Box::new(s))
+    }
+
+    fn gate(&mut self, s: Stmt) -> Stmt {
+        if self.scope_ref().inner {
+            return s;
+        }
+
+        let Stmt::If(Expr::StrictEq(true, l, r), cons, None) = &s else {
+            return s;
+        };
+        if !matches!(**cons, Stmt::Continue) {
+            return s;
+        }
+
+        let (col, free) = match (&**l, &**r) {
+            (Expr::Row(c), Expr::Free(f)) | (Expr::Free(f), Expr::Row(c)) => (*c, *f),
+            _ => return s,
+        };
+
+        let g = match self.gates.iter().position(|x| *x == (col, free)) {
+            Some(g) => g,
+            None => {
+                self.gates.push((col, free));
+                self.gates.len() - 1
+            }
+        };
+
+        Stmt::Gate(g, col, free)
     }
 
     fn if_branches(&mut self, t: &IfStatement, test: Expr) -> Compiled<(Option<Stmt>, bool)> {
@@ -1168,7 +1335,7 @@ impl FoldCompiler<'_> {
     fn update(&mut self, name: &str, delta: f64) -> Compiled<Stmt> {
         if self.is_reg(name) {
             let i = self.reg(name);
-            return Ok(Stmt::UpdateReg(i, delta));
+            return Ok(self.write(Stmt::UpdateReg(i, delta)));
         }
 
         if self.is_local(name) && self.scope_ref().set.contains(name) {
@@ -1208,7 +1375,7 @@ impl FoldCompiler<'_> {
             if op == 0 || op == b'*' {
                 self.reg_assign = true;
             }
-            return Ok(Stmt::AssignReg(i, op, right));
+            return Ok(self.write(Stmt::AssignReg(i, op, right)));
         }
 
         if self.is_local(&name) {
