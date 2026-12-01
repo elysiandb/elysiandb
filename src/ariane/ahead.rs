@@ -70,7 +70,14 @@ impl Engine {
             ents.retain(|e| e.name >= *c);
         }
 
+        struct Slicing<'a>(&'a Engine);
+        impl Drop for Slicing<'_> {
+            fn drop(&mut self) {
+                self.0.slicing.store(false, Ordering::SeqCst);
+            }
+        }
         self.slicing.store(true, Ordering::SeqCst);
+        let slicing = Slicing(self);
         let mut written = 0i64;
         let mut stopped_at: Option<Vec<u8>> = None;
         let mut failure: Option<BoxError> = None;
@@ -120,7 +127,7 @@ impl Engine {
                 Box::new(err),
             ));
         }
-        self.slicing.store(false, Ordering::SeqCst);
+        drop(slicing);
 
         {
             let mut st = self.ahead.lock();
