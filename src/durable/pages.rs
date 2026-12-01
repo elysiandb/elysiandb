@@ -21,6 +21,7 @@ pub const PAGE_HEADER_SIZE: i64 = 8;
 const PAGE_CLOSE_DELAY: Duration = Duration::from_secs(5 * 60);
 const PAGE_FLUSH_BYTES: usize = 4 << 20;
 const SWEEP_CHUNK: usize = 1024;
+const EVICT_CHUNK: usize = 4096;
 
 type PaceFn = Box<dyn Fn(Duration) -> Duration + Send + Sync>;
 
@@ -332,35 +333,44 @@ impl PageStore {
             return;
         }
 
-        let mut c = self.cache.lock();
-
         let mut spins = 0usize;
-        while self.resident.load(Ordering::SeqCst) > limit
-            && !c.ring.is_empty()
-            && spins < 2 * c.ring.len() + 2
-        {
-            spins += 1;
-
-            if c.hand >= c.ring.len() {
-                c.hand = 0;
-            }
-
-            let hand = c.hand;
-            let r = c.ring[hand].r.upgrade();
-            if let Some(r) = &r
-                && r.take_hot()
+        loop {
+            let mut c = self.cache.lock();
+            let mut seen = 0usize;
+            while self.resident.load(Ordering::SeqCst) > limit
+                && !c.ring.is_empty()
+                && spins < 2 * c.ring.len() + 2
             {
-                c.hand += 1;
-                continue;
-            }
+                if seen == EVICT_CHUNK {
+                    break;
+                }
+                seen += 1;
+                spins += 1;
 
-            if let Some(r) = &r {
-                r.evict();
-            }
+                if c.hand >= c.ring.len() {
+                    c.hand = 0;
+                }
 
-            self.resident
-                .fetch_sub(c.ring[hand].bytes, Ordering::SeqCst);
-            c.ring.swap_remove(hand);
+                let hand = c.hand;
+                let r = c.ring[hand].r.upgrade();
+                if let Some(r) = &r
+                    && r.take_hot()
+                {
+                    c.hand += 1;
+                    continue;
+                }
+
+                if let Some(r) = &r {
+                    r.evict();
+                }
+
+                self.resident
+                    .fetch_sub(c.ring[hand].bytes, Ordering::SeqCst);
+                c.ring.swap_remove(hand);
+            }
+            if seen < EVICT_CHUNK {
+                return;
+            }
         }
     }
 
@@ -396,6 +406,11 @@ impl PageStore {
                 return;
             }
         }
+    }
+
+    #[doc(hidden)]
+    pub fn ring_bytes(&self) -> i64 {
+        self.cache.lock().ring.iter().map(|e| e.bytes).sum()
     }
 
     pub fn write(&self, r: &Arc<Ref>, p: &Arc<Page>) -> Result<(), BoxError> {

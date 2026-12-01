@@ -245,6 +245,91 @@ fn test_a_sweep_of_a_large_cache_keeps_live_pages_and_lets_readers_through() {
 }
 
 #[test]
+fn test_the_page_cache_counter_matches_its_entries_after_a_load() {
+    let _serial = crate::serial();
+    const KEYS: usize = 20000;
+    let dir = TempDir::new();
+    let store = match durable::open_page_store(None, dir.path(), 1 << 30, 0) {
+        Ok(store) => store,
+        Err(e) => panic!("{e}"),
+    };
+    let base = written_tree(&store, "key", KEYS);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let wrong = Arc::new(AtomicUsize::new(0));
+    let mut threads = Vec::new();
+    for t in 0..3usize {
+        let (tree, stop, wrong) = (base.clone(), stop.clone(), wrong.clone());
+        threads.push(thread::spawn(move || {
+            let mut i = t * 1013;
+            while !stop.load(Ordering::Relaxed) {
+                i = (i + 7919) % KEYS;
+                if tree.get(format!("key-{i:08}").as_bytes()).as_deref() != Some(&value_of(i)[..]) {
+                    wrong.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }));
+    }
+    {
+        let (store, base, stop) = (store.clone(), base.clone(), stop.clone());
+        threads.push(thread::spawn(move || {
+            let mut round = 0usize;
+            while !stop.load(Ordering::Relaxed) {
+                let tok = Token::new();
+                let mut tree = base.with_token(Some(&tok));
+                for i in (round % 97..KEYS).step_by(97) {
+                    tree = tree.put(format!("key-{i:08}").as_bytes(), &value_of(i)).0;
+                }
+                tok.freeze();
+                let tree = tree.with_token(None);
+                if let Err(e) = store.flush_tree(&tree) {
+                    panic!("{e}");
+                }
+                if let Err(e) = store.sync() {
+                    panic!("{e}");
+                }
+                round += 1;
+            }
+        }));
+    }
+    {
+        let (store, stop) = (store.clone(), stop.clone());
+        threads.push(thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                store.set_limit(64 << 10);
+                store.set_limit(1 << 30);
+                store.sweep();
+            }
+        }));
+    }
+
+    thread::sleep(EVICT_TIME);
+    stop.store(true, Ordering::Relaxed);
+    for t in threads {
+        if t.join().is_err() {
+            panic!("a thread of the test panicked");
+        }
+    }
+
+    assert_eq!(
+        wrong.load(Ordering::Relaxed),
+        0,
+        "a reader saw a wrong value"
+    );
+    assert_eq!(
+        store.stats().resident,
+        store.ring_bytes(),
+        "the cache counter differs from its entries"
+    );
+    store.sweep();
+    assert_eq!(
+        store.stats().resident,
+        store.ring_bytes(),
+        "the cache counter differs from its entries after a sweep"
+    );
+}
+
+#[test]
 fn test_a_dropped_tree_is_freed_after_a_drain() {
     let _serial = crate::serial();
     const KEYS: usize = 200_000;
