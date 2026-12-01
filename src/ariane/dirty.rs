@@ -117,11 +117,7 @@ impl Engine {
     }
 
     pub(crate) fn brake_until(&self, ops: usize) -> Option<Instant> {
-        if !self.opts.background
-            || self.closed.load(Ordering::SeqCst)
-            || self.checkpoints_stopped()
-            || self.write_refusal().is_some()
-        {
+        if !self.opts.background || self.closed.load(Ordering::SeqCst) {
             return None;
         }
 
@@ -136,7 +132,7 @@ impl Engine {
                 ops,
             ),
         );
-        if pause.is_zero() {
+        if pause.is_zero() || self.checkpoints_stopped() || self.write_refusal().is_some() {
             return None;
         }
 
