@@ -36,7 +36,7 @@ pub use checkpoint::{
     MANIFEST_FORMAT, MANIFEST_FORMAT_PAGES, Manifest, ManifestEntity, ManifestIndex, PageRoot,
     UnsupportedCheckpoint, decode_checkpoint, parse_manifest, read_checkpoint,
 };
-pub use compact::EngineStats;
+pub use compact::{EngineStats, MAX_FLUSH_PAUSE, flush_pause_at};
 pub use composite::{
     IRREGULAR_KEY, add_irregular, composite_keys, composite_prefix, composite_spec, irregular_count,
 };

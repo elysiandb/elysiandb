@@ -50,6 +50,15 @@ pub struct EngineStats {
     pub live_page_bytes: i64,
 }
 
+#[doc(hidden)]
+pub fn flush_pause_at(synced: Duration, dirty: i64, backlog: i64, flush: i64) -> Duration {
+    if dirty >= flush || backlog >= flush / 2 {
+        return Duration::ZERO;
+    }
+
+    synced.min(MAX_FLUSH_PAUSE)
+}
+
 impl Engine {
     pub(crate) fn maintenance_loop(&self) {
         let mut ticker = crate::sync::Ticker::new(Duration::from_secs(1));
@@ -190,14 +199,17 @@ impl Engine {
     }
 
     pub(crate) fn flush_pause(&self, synced: Duration) -> Duration {
-        if self.closed.load(Ordering::SeqCst)
-            || self.dirty.load(Ordering::SeqCst) >= self.dirty_flush_bytes() * 3 / 2
-        {
+        if self.closed.load(Ordering::SeqCst) {
             return Duration::ZERO;
         }
 
-        let pause = synced.min(MAX_FLUSH_PAUSE);
-        if self.slice_pause(pause) {
+        let pause = flush_pause_at(
+            synced,
+            self.dirty.load(Ordering::SeqCst),
+            self.backlog_bytes.load(Ordering::SeqCst),
+            self.dirty_flush_bytes(),
+        );
+        if pause > Duration::ZERO && self.slice_pause(pause) {
             return Duration::ZERO;
         }
 
