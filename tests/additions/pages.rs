@@ -94,6 +94,9 @@ fn test_pages_read_while_they_are_evicted_and_reloaded() {
     if let Err(e) = store.flush_tree(&tree) {
         panic!("{e}");
     }
+    if let Err(e) = store.sync() {
+        panic!("{e}");
+    }
 
     let loads = store.stats().loads;
     let stop = Arc::new(AtomicBool::new(false));

@@ -34,9 +34,8 @@ struct WriteState {
     cur_off: i64,
     buf: Vec<u8>,
     buf_start: i64,
-    flushing: Option<Arc<Vec<u8>>>,
-    flush_start: i64,
     spare: Option<Vec<u8>>,
+    pending: Vec<(Arc<Ref>, Arc<Page>)>,
 }
 
 struct IoState {
@@ -125,9 +124,8 @@ pub fn open_page_store(
             cur_off: 0,
             buf: Vec::new(),
             buf_start: 0,
-            flushing: None,
-            flush_start: 0,
             spare: None,
+            pending: Vec::new(),
         }),
         io: Mutex::new(IoState {
             unsynced: BTreeMap::new(),
@@ -262,27 +260,6 @@ impl PageStore {
         let (seg, off) = split_page_id(id);
         let need = PAGE_HEADER_SIZE + i64::from(size);
 
-        {
-            let w = self.write.lock();
-            if seg == w.cur_id && w.cur.is_some() {
-                if off >= w.buf_start {
-                    let start = off - w.buf_start;
-                    if start + need <= w.buf.len() as i64 {
-                        let from = (start + PAGE_HEADER_SIZE) as usize;
-                        return Ok(w.buf[from..from + size as usize].to_vec());
-                    }
-                } else if let Some(flushing) = &w.flushing
-                    && off >= w.flush_start
-                {
-                    let start = off - w.flush_start;
-                    if start + need <= flushing.len() as i64 {
-                        let from = (start + PAGE_HEADER_SIZE) as usize;
-                        return Ok(flushing[from..from + size as usize].to_vec());
-                    }
-                }
-            }
-        }
-
         let f = {
             let files = self.shared.files.read();
             files
@@ -409,11 +386,6 @@ impl PageStore {
             (page_id(w.cur_id, off), w.buf.len() >= PAGE_FLUSH_BYTES)
         };
 
-        if full {
-            self.flush_locked(&mut io)?;
-            self.settle(&mut io);
-        }
-
         r.persisted(id, payload.len() as u32);
         self.writes.fetch_add(1, Ordering::SeqCst);
 
@@ -423,7 +395,12 @@ impl PageStore {
         } else {
             p.clone()
         };
-        self.remember(r, &p);
+        self.write.lock().pending.push((r.clone(), p));
+
+        if full {
+            self.flush_locked(&mut io)?;
+            self.settle(&mut io);
+        }
 
         Ok(())
     }
@@ -499,7 +476,7 @@ impl PageStore {
     }
 
     fn flush_locked(&self, io: &mut IoState) -> Result<(), FsError> {
-        let (data, start, seg, f) = {
+        let (data, start, seg, f, pages) = {
             let mut w = self.write.lock();
             let Some(f) = w.cur.clone() else {
                 return Ok(());
@@ -509,12 +486,11 @@ impl PageStore {
             }
 
             let next = w.spare.take().unwrap_or_default();
-            let data = Arc::new(std::mem::replace(&mut w.buf, next));
+            let data = std::mem::replace(&mut w.buf, next);
             let start = w.buf_start;
-            w.flushing = Some(data.clone());
-            w.flush_start = start;
             w.buf_start = start + data.len() as i64;
-            (data, start, w.cur_id, f)
+            let pages = std::mem::take(&mut w.pending);
+            (data, start, w.cur_id, f, pages)
         };
 
         let (_, err) = f.write_at(&data, start as u64);
@@ -522,12 +498,13 @@ impl PageStore {
         let len = data.len() as i64;
         {
             let mut w = self.write.lock();
-            w.flushing = None;
-            let mut data = Arc::try_unwrap(data).unwrap_or_else(|shared| (*shared).clone());
+            let mut data = data;
             if let Some(err) = err {
                 data.extend_from_slice(&w.buf);
                 w.buf = data;
                 w.buf_start = start;
+                let later = std::mem::replace(&mut w.pending, pages);
+                w.pending.extend(later);
                 return Err(err);
             }
             data.clear();
@@ -537,6 +514,10 @@ impl PageStore {
         io.unsynced.insert(seg, f);
 
         self.shared.files.write().sizes.insert(seg, start + len);
+
+        for (r, p) in &pages {
+            self.remember(r, p);
+        }
 
         Ok(())
     }
