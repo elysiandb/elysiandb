@@ -1088,3 +1088,192 @@ fn a_view_shrinks_after_most_rows_are_deleted() {
         after.bytes
     );
 }
+
+const SIGNED_KEY_SCRIPT: &str = r#"function postRead(ctx) {
+  var key = ctx.entity.key
+  if (ctx.entity.nan) { key = 0 / 0 }
+  if (ctx.entity.negzero) { key = -0 }
+  var rows = ctx.query("numbers", {})
+  var total = 0, count = 0, inv = 0
+  for (var i = 0; i < rows.length; i++) {
+    var p = rows[i]
+    if (1 / (p.n - key) < 0) { continue }
+    total += p.amount
+    inv += 1 / (p.n - key)
+    count++
+  }
+  ctx.entity.total = total
+  ctx.entity.count = count
+  ctx.entity.inv = inv
+}"#;
+
+#[test]
+fn signed_zero_and_nan_values_on_grouped_rows() {
+    let _s = setup(true);
+    api::create_entity_type(b"numbers").expect("create numbers");
+
+    let ns = [-1.0, 0.0, -0.0, 0.5, 2.0];
+    for i in 0..1500 {
+        write(
+            "numbers",
+            obj(vec![
+                ("id", s(&format!("n{i:05}"))),
+                ("n", Value::Number(ns[i % 5])),
+                ("amount", Value::Number((i % 17) as f64 + 0.25)),
+            ]),
+        );
+    }
+
+    let parents = [
+        r#"{"id":"x","negzero":true}"#,
+        r#"{"id":"x","key":0}"#,
+        r#"{"id":"x","nan":true}"#,
+        r#"{"id":"x","key":0.5}"#,
+        r#"{"id":"x","key":-1}"#,
+    ];
+    let before = hook::folds();
+    for round in 0..2 {
+        for p in parents {
+            same(SIGNED_KEY_SCRIPT, p, &format!("round {round}"));
+        }
+    }
+    let after = hook::folds();
+    assert_eq!(
+        after.fallbacks - before.fallbacks,
+        10,
+        "every value should be answered without the script loop, stats {after:?}"
+    );
+}
+
+#[test]
+fn a_value_written_later_keeps_its_answer() {
+    let _s = setup(true);
+    api::create_entity_type(b"purchase").expect("create purchase");
+
+    let mut r = rng(7217);
+    for i in 0..1500 {
+        let d = random_purchase(&mut r, &format!("p{i:05}"));
+        write("purchase", d);
+    }
+
+    let later = month(40);
+    same(WEIGHTED_SCRIPT, &budget_parent(&later), "absent");
+    same(WEIGHTED_SCRIPT, &budget_parent(&month(41)), "absent");
+
+    write(
+        "purchase",
+        obj(vec![
+            ("id", s("later")),
+            ("budget_month", s(&later)),
+            ("status", s("achete")),
+            ("price", Value::Number(12.25)),
+            ("installments", Value::Number(3.0)),
+            ("installment_amount", Value::Number(4.5)),
+        ]),
+    );
+    for i in 38..44 {
+        same(WEIGHTED_SCRIPT, &budget_parent(&month(i)), "present");
+    }
+}
+
+const NEAR_SCRIPT: &str = r#"function postRead(ctx) {
+  var key = ctx.entity.key
+  var rows = ctx.query("near", {})
+  var total = 0, count = 0
+  for (var i = 0; i < rows.length; i++) {
+    var p = rows[i]
+    if (p.m > key) { continue }
+    total += p.amount
+    count++
+  }
+  ctx.entity.total = total
+  ctx.entity.count = count
+}"#;
+
+#[test]
+fn a_view_near_its_share_keeps_serving() {
+    let _s = setup(true);
+    api::create_entity_type(b"near").expect("create near");
+
+    let mut rows: Vec<(String, f64)> = Vec::new();
+    for i in 0..4000 {
+        let m = format!("{:04}", i % 500);
+        let amount = (i % 29) as f64 + 0.5;
+        rows.push((m.clone(), amount));
+        write(
+            "near",
+            obj(vec![
+                ("id", s(&format!("n{i:05}"))),
+                ("m", s(&m)),
+                ("amount", Value::Number(amount)),
+            ]),
+        );
+    }
+
+    let keys: Vec<String> = (0..160).map(|j| format!("{:04}", j * 3)).collect();
+    let check = |rows: &[(String, f64)], label: &str| {
+        for k in keys.iter().step_by(7) {
+            let got = outcome(NEAR_SCRIPT, &format!(r#"{{"id":"x","key":"{k}"}}"#), true);
+            let mut total = 0.0;
+            let mut count = 0;
+            for (m, a) in rows {
+                if m.as_str() <= k.as_str() {
+                    total += a;
+                    count += 1;
+                }
+            }
+            let words: Vec<&str> = got.split(' ').collect();
+            assert!(
+                words.contains(&format!("total={total}").as_str())
+                    && words.contains(&format!("count={count}").as_str()),
+                "{label} {k}: {got}"
+            );
+        }
+    };
+
+    for k in &keys {
+        outcome(NEAR_SCRIPT, &format!(r#"{{"id":"x","key":"{k}"}}"#), true);
+    }
+    check(&rows, "warm");
+    let warm = hook::folds();
+    let (held, traces) = (warm.bytes, warm.traces);
+    assert!(traces > 0, "stats {warm:?}");
+
+    let low = held - traces * 3 / 4;
+    let high = held - traces / 4;
+    let mut chosen = None;
+    let mut budget: i64 = 1 << 20;
+    while budget < 1 << 34 {
+        elysiandb::memory::configure(budget);
+        let half = elysiandb::memory::HOOK_RESULTS.effective() / 2;
+        if half > low && half < high {
+            chosen = Some(budget);
+            break;
+        }
+        budget += budget / 32;
+    }
+    let _budget = TightBudget;
+    assert!(chosen.is_some(), "no budget between {low} and {high}");
+
+    write(
+        "near",
+        obj(vec![
+            ("id", s("n99999")),
+            ("m", s("0003")),
+            ("amount", Value::Number(1.5)),
+        ]),
+    );
+    rows.push(("0003".to_string(), 1.5));
+
+    let before = hook::folds();
+    check(&rows, "near its share");
+    let after = hook::folds();
+    assert_eq!(
+        after.fallbacks, before.fallbacks,
+        "the view should keep answering, stats {after:?}"
+    );
+    assert!(
+        after.traces < before.traces && after.views == before.views && after.bytes > 0,
+        "the view should keep its rows, stats {before:?} -> {after:?}"
+    );
+}

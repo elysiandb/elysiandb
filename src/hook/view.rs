@@ -2717,6 +2717,7 @@ pub struct FoldStats {
     pub full_passes: i64,
     pub fallbacks: i64,
     pub probes: i64,
+    pub traces: i64,
     pub views: usize,
     pub interned: usize,
     pub bytes: i64,
@@ -2748,6 +2749,7 @@ pub fn folds() -> FoldStats {
         full_passes: FOLD_COUNTERS.full.load(Ordering::SeqCst),
         fallbacks: FOLD_COUNTERS.fallbacks.load(Ordering::SeqCst),
         probes: FOLD_COUNTERS.probes.load(Ordering::SeqCst),
+        traces: TRACE_BYTES.load(Ordering::SeqCst),
         views: list.len(),
         interned: list
             .iter()
