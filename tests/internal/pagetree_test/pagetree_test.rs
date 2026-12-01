@@ -86,7 +86,7 @@ fn loader(store: &Arc<MemStore>) -> Option<Arc<dyn Loader>> {
     Some(ld)
 }
 
-pub type Model = BTreeMap<Vec<u8>, Vec<u8>>;
+type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 
 fn show(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
@@ -99,7 +99,7 @@ fn keys0(keys: &[Vec<u8>]) -> Vec<u8> {
     keys[keys.len() / 2].clone()
 }
 
-pub fn check(step: usize, tr: &Tree, m: &Model) {
+fn check(step: usize, tr: &Tree, m: &Model) {
     let keys: Vec<Vec<u8>> = m.keys().cloned().collect();
     let n = keys.len();
     assert_eq!(tr.len(), n, "step {step}: len {}, want {n}", tr.len());

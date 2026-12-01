@@ -1,11 +1,52 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use elysiandb::gocompat::rand::{self, Rand};
 use elysiandb::pagetree::{Ref, Token, Tree};
 
-use super::pagetree_test::{Model, check};
-
 const KEYS: usize = 20000;
+
+type Model = BTreeMap<Vec<u8>, Vec<u8>>;
+
+fn check(step: usize, tr: &Tree, m: &Model) {
+    let keys: Vec<&Vec<u8>> = m.keys().collect();
+    let n = keys.len();
+    assert_eq!(tr.len(), n, "step {step}: len");
+
+    let mut i = 0;
+    tr.ascend_at(0, |k, v| {
+        assert!(
+            i < n && k == keys[i].as_slice() && v == m[keys[i]].as_slice(),
+            "step {step}: ascend at {i}"
+        );
+        i += 1;
+        true
+    });
+    assert_eq!(i, n, "step {step}: ascend count");
+
+    let mut j = n;
+    tr.descend_at(n as i64 - 1, |k, _| {
+        j -= 1;
+        assert_eq!(k, keys[j].as_slice(), "step {step}: descend at {j}");
+        true
+    });
+    assert_eq!(j, 0, "step {step}: descend count");
+
+    for p in (0..n).step_by((n / 97).max(1)).chain(n.checked_sub(1)) {
+        let got = tr.at(p as i64);
+        assert!(
+            got.as_ref()
+                .is_some_and(|(k, v)| **k == **keys[p] && **v == *m[keys[p]]),
+            "step {step}: at {p}"
+        );
+        assert_eq!(tr.rank(keys[p]), p, "step {step}: rank {p}");
+        assert!(
+            tr.get(keys[p]).is_some_and(|v| *v == *m[keys[p]]),
+            "step {step}: get {p}"
+        );
+    }
+    assert!(tr.at(n as i64).is_none(), "step {step}: at the end");
+}
 
 #[derive(Debug, Default)]
 struct Shape {
@@ -100,6 +141,7 @@ fn measured(name: &str, keys: &[Vec<u8>], val: &[u8]) -> Shape {
 
 #[test]
 fn ascending_keys_fill_three_quarters_of_each_leaf() {
+    let _serial = crate::serial();
     let s = measured("ascending", &ascending(KEYS), b"");
     assert!(s.fill() >= 0.74, "ascending fill {:.3}", s.fill());
     assert!(s.leaves <= KEYS / 48 + 1, "ascending leaves {}", s.leaves);
@@ -107,6 +149,7 @@ fn ascending_keys_fill_three_quarters_of_each_leaf() {
 
 #[test]
 fn random_keys_keep_the_same_shape() {
+    let _serial = crate::serial();
     let s = measured("random", &random(KEYS, 7), b"");
     assert!(
         (426..=470).contains(&s.leaves),
@@ -117,6 +160,7 @@ fn random_keys_keep_the_same_shape() {
 
 #[test]
 fn ascending_groups_in_random_order_stay_above_half_full() {
+    let _serial = crate::serial();
     let cases = [
         (8, false, 0.74),
         (8, true, 0.70),
@@ -142,6 +186,7 @@ fn ascending_groups_in_random_order_stay_above_half_full() {
 
 #[test]
 fn large_values_split_by_bytes_on_the_right_edge() {
+    let _serial = crate::serial();
     let val = vec![b'v'; 600];
     let s = measured("ascending, 600 B values", &ascending(4000), &val);
     let per_leaf = s.entries as f64 / s.leaves as f64;
@@ -157,6 +202,7 @@ fn large_values_split_by_bytes_on_the_right_edge() {
 
 #[test]
 fn mixed_ascending_and_random_keys_read_back_in_order() {
+    let _serial = crate::serial();
     let mut r = Rand::new(rand::new_source(21));
     let tok = Token::new();
     let mut tr = Tree::new(None).with_token(Some(&tok));
@@ -255,6 +301,7 @@ fn queue_totals(val: &[u8], start: usize, ks: std::ops::RangeInclusive<usize>) -
 
 #[test]
 fn a_queue_at_the_end_does_not_split_and_merge_in_turn() {
+    let _serial = crate::serial();
     let mv = queue_totals(b"", 1000, 1..=16);
     println!(
         "queue, small values: {} operations, {} splits, {} merges or removals",
