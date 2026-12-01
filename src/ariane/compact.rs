@@ -76,7 +76,9 @@ impl Engine {
                     self.journal().close_retired();
                 }
 
-                if last_compaction.elapsed() >= COMPACTION_INTERVAL {
+                if last_compaction.elapsed() >= COMPACTION_INTERVAL
+                    && self.journal().failure().is_none()
+                {
                     last_compaction = Instant::now();
                     match self.compact(self.compaction_budget()) {
                         Err(err) => ENGINE_LOG

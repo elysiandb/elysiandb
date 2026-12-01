@@ -8,6 +8,7 @@ use crate::kv;
 use crate::log::{self, Level, Logger, Throttle};
 use crate::metrics;
 use crate::stat;
+use crate::storage;
 use crate::sync::RwLock;
 use crate::transport::tcp::handler;
 use crate::transport::tcp::parsing;
@@ -163,6 +164,13 @@ pub fn route_line(line: &[u8], c: &dyn Conn, session: &mut Session) -> Vec<u8> {
     if parsing::eq_ascii(cmd, b"SET") {
         let ttl = extract_ttl_from_query(&mut query);
         return handler::handle_set(query, ttl);
+    }
+
+    if (parsing::eq_ascii(cmd, b"DEL") || parsing::eq_ascii(cmd, b"RESET"))
+        && storage::refuses_deletes()
+    {
+        storage::note_refused_write();
+        return b"ERR".to_vec();
     }
 
     if parsing::eq_ascii(cmd, b"DEL") {

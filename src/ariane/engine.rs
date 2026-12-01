@@ -859,6 +859,10 @@ impl Engine {
         self.journal().flush()
     }
 
+    pub fn refuses_deletes(&self) -> bool {
+        self.journal().failure().is_some()
+    }
+
     pub fn refused_writes(&self) -> i64 {
         self.stats.refused_writes.load(Ordering::SeqCst)
     }
