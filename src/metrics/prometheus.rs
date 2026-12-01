@@ -246,7 +246,7 @@ const PROM_COUNTERS: [PromCounter; 35] = [
     ),
 ];
 
-const PROM_GAUGES: [(&str, &str, Series); 23] = [
+const PROM_GAUGES: [(&str, &str, Series); 24] = [
     ("elysiandb_kv_keys", "Keys in the KV store.", Series::KvKeys),
     (
         "elysiandb_kv_keys_with_ttl",
@@ -357,6 +357,11 @@ const PROM_GAUGES: [(&str, &str, Series); 23] = [
         "elysiandb_backup_age_seconds",
         "Seconds since the last backup ended.",
         Series::BackupAgeSeconds,
+    ),
+    (
+        "elysiandb_checkpoints_stopped",
+        "Whether checkpoints are stopped until a restart after repeated page sync failures.",
+        Series::CheckpointsStopped,
     ),
 ];
 

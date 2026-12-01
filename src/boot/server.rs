@@ -78,9 +78,11 @@ pub fn refuse_writes_without_disk(next: Handler) -> Handler {
             return;
         }
 
-        if let Some(err) = storage::write_refusal()
-            && !ctx.is_delete()
-        {
+        if let Some(err) = refusal_for(
+            ctx.is_delete(),
+            storage::write_refusal(),
+            storage::refuses_deletes(),
+        ) {
             storage::note_refused_write();
             send_refused_write(ctx, err);
             return;
@@ -102,6 +104,23 @@ pub fn refuse_writes_without_disk(next: Handler) -> Handler {
             send_write_failure(ctx, failure);
         }
     })
+}
+
+#[doc(hidden)]
+pub fn refusal_for(
+    is_delete: bool,
+    refusal: Option<ariane::Error>,
+    refuses_deletes: bool,
+) -> Option<ariane::Error> {
+    if refuses_deletes {
+        return Some(refusal.unwrap_or(ERR_WRITE_FAILED));
+    }
+
+    if is_delete {
+        return None;
+    }
+
+    refusal
 }
 
 fn send_write_failure(ctx: &mut RequestCtx, failure: WriteFailure) {

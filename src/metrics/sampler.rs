@@ -163,6 +163,7 @@ pub struct EngineSample {
     pub index_count: i64,
     pub index_bytes: i64,
     pub checkpoint_ms: f64,
+    pub checkpoints_stopped: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -544,6 +545,10 @@ fn take_snapshot(now: &Moment, src: &Sources, slow: &SlowValues) -> Snapshot {
         s.set(Series::DirtyPageBytes, eng.dirty_page_bytes as f64);
         s.set(Series::IndexCount, eng.index_count as f64);
         s.set(Series::IndexBytes, eng.index_bytes as f64);
+        s.set(
+            Series::CheckpointsStopped,
+            if eng.checkpoints_stopped { 1.0 } else { 0.0 },
+        );
         s.value_cache_hits = eng.value_cache_hits;
         s.value_cache_misses = eng.value_cache_misses;
     }
@@ -851,6 +856,7 @@ pub(super) struct Evaluation {
     pub(super) slow: SlowValues,
     pub(super) backlog_from: Option<Moment>,
     pub(super) window: Option<(Arc<Snapshot>, Arc<Snapshot>)>,
+    pub(super) latest: Option<Arc<Snapshot>>,
 }
 
 pub(super) fn evaluation(d: Duration) -> Evaluation {
@@ -860,6 +866,7 @@ pub(super) fn evaluation(d: Duration) -> Evaluation {
         slow: s.slow.clone(),
         backlog_from: s.backlog_from.clone(),
         window: window(&s.recent, d),
+        latest: s.recent.back().cloned(),
     }
 }
 

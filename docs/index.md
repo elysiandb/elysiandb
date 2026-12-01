@@ -249,6 +249,7 @@ The status is `healthy`, `warning` or `critical`, with these problems:
 | Code | Severity | Condition |
 | ---- | -------- | --------- |
 | `flush_failing` | critical | The last checkpoint failed |
+| `checkpoints_stopped` | critical | Pages could not be synchronized to disk after 3 attempts: checkpoints are stopped until a restart, and writes may be refused (see Stopped checkpoints) |
 | `recovery_write_failing` | critical | A log write failed in the last 5 minutes, for example on a full disk. The writers wait, unanswered, until the write succeeds: no change is acknowledged before it is in the log |
 | `error_rate_high` | warning | More than 1 % of at least 20 HTTP requests answered `5xx` over 5 minutes |
 | `latency_high` | warning | p95 above `log.slowRequestMs` over 5 minutes |
@@ -262,7 +263,7 @@ The status is `healthy`, `warning` or `critical`, with these problems:
 
 With `monitoring.prometheus.enabled: true`, `GET /metrics` serves the counters, gauges and latency histograms in the Prometheus text format, for example `elysiandb_http_requests_total{status_class="5xx"}`, `elysiandb_http_request_duration_seconds`, `elysiandb_tcp_commands_total{command="GET"}`, `elysiandb_kv_keys` and `elysiandb_entities{entity_type="books"}`. Set `monitoring.prometheus.token` to let Prometheus authenticate with `Authorization: Bearer <token>`, since a scraper cannot log in with a session cookie in `user` mode.
 
-The CPU series are given two ways: `cpu_percent` is a share of all the CPUs the process may use (`usable_cpus`), so 100 % means every usable CPU is busy, and `cpu_cores` is the number of busy CPUs. The engine adds `log_since_checkpoint_bytes`, `log_bytes` (log on disk), `live_bytes` (data the log still holds), `checkpoint_ms`, `value_cache_hit_ratio` and `resident_bytes`, the heavy lane adds `heavy_queries_rps`, `heavy_queued_rps` (requests that waited for a slot), `heavy_waiting` (requests waiting now), `heavy_wait_p95_ms`, `heavy_rejected_rps` (answered `503` `server busy`, refused admissions included) and `abandoned_rps` (requests stopped because their client left), and `tcp_auth_p95_ms` is the duration of TCP `AUTH`. Prometheus exports them as `elysiandb_heavy_queries_total`, `elysiandb_heavy_queued_total`, `elysiandb_heavy_rejected_total`, `elysiandb_requests_abandoned_total` and `elysiandb_heavy_waiting`. Hook statistics give the number of `ctx.query` calls, the rows they read, their cache hits and the time per run spent in them (`avg_query_ms`, the rest of `avg_ms` being the script).
+The CPU series are given two ways: `cpu_percent` is a share of all the CPUs the process may use (`usable_cpus`), so 100 % means every usable CPU is busy, and `cpu_cores` is the number of busy CPUs. The engine adds `log_since_checkpoint_bytes`, `log_bytes` (log on disk), `live_bytes` (data the log still holds), `checkpoint_ms`, `checkpoints_stopped` (`1` once checkpoints are stopped until a restart, see Stopped checkpoints), `value_cache_hit_ratio` and `resident_bytes`, the heavy lane adds `heavy_queries_rps`, `heavy_queued_rps` (requests that waited for a slot), `heavy_waiting` (requests waiting now), `heavy_wait_p95_ms`, `heavy_rejected_rps` (answered `503` `server busy`, refused admissions included) and `abandoned_rps` (requests stopped because their client left), and `tcp_auth_p95_ms` is the duration of TCP `AUTH`. Prometheus exports them as `elysiandb_heavy_queries_total`, `elysiandb_heavy_queued_total`, `elysiandb_heavy_rejected_total`, `elysiandb_requests_abandoned_total` and `elysiandb_heavy_waiting`, and the state of the checkpoints as the gauge `elysiandb_checkpoints_stopped` (`0` or `1`). Hook statistics give the number of `ctx.query` calls, the rows they read, their cache hits and the time per run spent in them (`avg_query_ms`, the rest of `avg_ms` being the script).
 
 The disk adds `disk_read_bytes_rps` and `disk_write_bytes_rps` (the data folder), `disk_syncs_rps` and `disk_sync_ms` (synchronizations and their average duration), `disk_free_bytes`, `refused_writes_rps` (writes refused for a full or failing disk) and `index_upkeep_bytes` (index changes of large batches waiting to be applied, see Mass inserts). `disk_bytes`, `threads` and `open_fds` give the size of the data folder, the threads of the process and its file descriptors. Backups add `backup_running`, `backup_last_ok` (`1` or `0`, absent before the first backup), `backup_duration_ms`, `backup_bytes` and `backup_age_seconds`, and `startup_ms` is the time from the start of the process until it could serve. Prometheus exports them as `elysiandb_disk_read_bytes_total`, `elysiandb_disk_write_bytes_total`, `elysiandb_disk_syncs_total`, `elysiandb_disk_sync_seconds_total`, `elysiandb_disk_free_bytes`, `elysiandb_refused_writes_total`, `elysiandb_index_upkeep_bytes`, `elysiandb_backups_total{result}`, `elysiandb_backup_running`, `elysiandb_backup_last_ok`, `elysiandb_backup_last_bytes`, `elysiandb_backup_last_duration_seconds`, `elysiandb_backup_age_seconds` and `elysiandb_startup_seconds`.
 
@@ -377,10 +378,11 @@ A document write (`POST`, `PUT` or `DELETE` under `/api/<entity>`, or `POST /api
 | `503` | `{"error":"server shutting down"}`, with `Retry-After: 1` | The write arrives while the server shuts down | Nothing of the request |
 | `500` | `{"error":"cannot encode the document"}` | A document of the request cannot be encoded | Nothing of the request |
 | `507` | `{"error":"entity cannot hold more documents"}`, without `Retry-After` | A document is created in an entity that has no sequence numbers left | Nothing of the request. Updates of the existing documents of that entity still work |
+| `503` | `{"error":"storage write failed"}`, with `Retry-After: 30` | Checkpoints are stopped and one of their bounds is reached (see Stopped checkpoints), or a disk error on the log lasts (see Degraded cases). Deletions are refused as well | Nothing of the request |
 
 An import is not all or nothing: each entity of the dump is emptied, then written in batches of 1,000 documents, each batch on its own. An import refused with one of these answers can leave entities replaced, partly replaced or emptied, and the answer gives the first error met. On a `500` or a `507`, the import goes on with the other batches and entities. On a `503`, nothing more is written once the storage has closed for the shutdown: the entities written before stay replaced, the entity in progress can be left emptied or partly written, and the next ones are left as they were. Run the import again once the cause is gone.
 
-A full disk and a failing log disk refuse writes as well (see Degraded cases).
+A full disk and a failing log disk refuse writes as well (see Degraded cases). Deletions are served while free space is under `store.minFreeDiskMB`, and refused during a disk error on the log. Stopped checkpoints that reach one of their bounds refuse both writes and deletions: `DELETE` under `/api/` and `/kv/` gets the same `503` as a write, and TCP answers `ERR` to `SET`, `DEL` and `RESET` (see Stopped checkpoints).
 
 ### Export and Import
 
@@ -732,10 +734,27 @@ The API cache keeps its own limit, `api.cache.maxMB` (128 MB by default), and re
 | ---- | --------- |
 | Free space under `store.minFreeDiskMB`, or the disk answers that it is full | Writes that add data are refused with `507` `{"error":"disk full"}` and `Retry-After: 30`, TCP answers `ERR`, an `ERROR` is logged and `refused_writes_rps` counts them. Reads, queries and deletions are served, since deleting is how space comes back. Writes resume by themselves once the space is back |
 | Disk error on the log | Writes are refused with `503` `{"error":"storage write failed"}` and `Retry-After: 30`, an `ERROR` is logged, reads are served and the log write is retried until it succeeds |
-| Failed checkpoint | An `ERROR` is logged and the problem `flush_failing` is raised. Nothing is lost: the data stays in the log and the checkpoint is tried again |
+| Failed checkpoint | An `ERROR` is logged and the problem `flush_failing` is raised. Nothing is lost: the data stays in the log and the checkpoint is tried again. When the pages could not be synchronized to disk, an `ERROR` says so and the checkpoint is tried again 10 seconds later; the third such failure stops checkpoints until a restart (see Stopped checkpoints) |
 | Memory at the container limit | With an explicit `store.memory.limitMB`, a budget above 90 % of the limit of the container is lowered to it with a `WARN`, and the process stays within it (see Memory budget) |
 
 A write caught by a full disk while it was being written can be answered `507` and appear after the next start: it is the only uncertainty, never the opposite, a write answered as done that is lost.
+
+### Stopped checkpoints
+
+A checkpoint writes the changed pages to a new segment and synchronizes them to disk (fsync). When that synchronization fails, an `ERROR` is logged and the checkpoint is tried again 10 seconds later. Checkpoints get at most 3 such failures in all: at the third, they stop until the next restart, and an `ERROR` says so.
+
+Writes go on through the log while checkpoints are stopped, and every acknowledged write stays in the log, until the first of these bounds is reached:
+
+* the changed pages waiting for a checkpoint reach twice the checkpoint threshold;
+* more than 1 GiB of log has been written since the last checkpoint.
+
+From then on, document and key writes and `DELETE` requests under `/api/` and `/kv/` are refused with `503` `{"error":"storage write failed"}` and `Retry-After: 30`, and TCP answers `ERR` to `SET`, `DEL` and `RESET`. A single `ERROR` is logged when this starts. Reads and queries are still served. The critical problem `checkpoints_stopped` and the gauge `elysiandb_checkpoints_stopped` (series `checkpoints_stopped`) show the state as soon as checkpoints stop; `/health` and `/ready` do not change.
+
+A restart replays the log and resumes normal work; the rule of 3 attempts applies again from there.
+
+A disk error on the log is handled as in Degraded cases, whether checkpoints are stopped or not: writes and deletions are refused while it lasts, then resume by themselves if no bound is reached. When the problem `recovery_write_failing` is raised, repair the storage and let it clear before the restart (see Degraded cases).
+
+The conversion of the data folder at the first start and the end of a restore also try up to 3 times before they fail. The last checkpoint of a shutdown is tried once: when it fails, the next start replays the log.
 
 
 ---

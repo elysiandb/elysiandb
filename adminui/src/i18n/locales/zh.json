@@ -189,6 +189,7 @@
         },
         "problems": {
             "flush_failing": "上一次写入磁盘失败",
+            "checkpoints_stopped": "尝试 3 次后仍无法将页面同步到磁盘：检查点已停止，直到重启。写入可能会被拒绝；读取仍可正常进行。",
             "recovery_write_failing": "过去 5 分钟内写入恢复日志失败",
             "error_rate_high": "过去 5 分钟内超过 1% 的请求失败",
             "latency_high": "p95 延迟已连续 5 分钟高于慢请求阈值",

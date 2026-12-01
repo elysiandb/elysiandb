@@ -8,6 +8,7 @@ use crate::kv;
 use crate::log::{self, Level, Logger, Throttle};
 use crate::metrics;
 use crate::stat;
+use crate::storage;
 use crate::sync::RwLock;
 use crate::transport::tcp::handler;
 use crate::transport::tcp::parsing;
@@ -166,10 +167,16 @@ pub fn route_line(line: &[u8], c: &dyn Conn, session: &mut Session) -> Vec<u8> {
     }
 
     if parsing::eq_ascii(cmd, b"DEL") {
+        if let Some(refused) = refused_delete() {
+            return refused;
+        }
         return handler::handle_delete(query);
     }
 
     if parsing::eq_ascii(cmd, b"RESET") {
+        if let Some(refused) = refused_delete() {
+            return refused;
+        }
         let resp = handler::handle_reset();
         AUDIT_LOG.info(
             "store reset",
@@ -195,6 +202,15 @@ pub fn route_line(line: &[u8], c: &dyn Conn, session: &mut Session) -> Vec<u8> {
     }
 
     b"ERR".to_vec()
+}
+
+fn refused_delete() -> Option<Vec<u8>> {
+    if !storage::refuses_deletes() {
+        return None;
+    }
+
+    storage::note_refused_write();
+    Some(b"ERR".to_vec())
 }
 
 pub fn reset_throttles() {

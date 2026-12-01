@@ -189,6 +189,7 @@
         },
         "problems": {
             "flush_failing": "Das letzte Schreiben auf die Festplatte ist fehlgeschlagen",
+            "checkpoints_stopped": "Seiten konnten nach 3 Versuchen nicht auf die Festplatte synchronisiert werden: Checkpoints sind bis zum Neustart angehalten. Schreibvorgänge können abgelehnt werden; Lesevorgänge funktionieren weiter.",
             "recovery_write_failing": "Das Schreiben in das Wiederherstellungsprotokoll ist in den letzten 5 Minuten fehlgeschlagen",
             "error_rate_high": "Mehr als 1 % der Anfragen sind in den letzten 5 Minuten fehlgeschlagen",
             "latency_high": "Die p95-Latenz liegt seit 5 Minuten über dem Schwellenwert für langsame Anfragen",

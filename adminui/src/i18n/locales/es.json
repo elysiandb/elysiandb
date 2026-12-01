@@ -189,6 +189,7 @@
         },
         "problems": {
             "flush_failing": "La última escritura en disco falló",
+            "checkpoints_stopped": "No se pudieron sincronizar las páginas con el disco tras 3 intentos: los checkpoints están detenidos hasta el reinicio. Las escrituras pueden rechazarse; las lecturas siguen funcionando.",
             "recovery_write_failing": "La escritura en el registro de recuperación falló en los últimos 5 minutos",
             "error_rate_high": "Más del 1 % de las solicitudes fallaron en los últimos 5 minutos",
             "latency_high": "La latencia p95 supera el umbral de solicitudes lentas desde hace 5 minutos",

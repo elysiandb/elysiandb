@@ -146,6 +146,7 @@ fn engine_sample() -> EngineSample {
         index_count: count(st.index_count),
         index_bytes: st.index_bytes,
         checkpoint_ms: st.last_checkpoint_ms,
+        checkpoints_stopped: st.checkpoints_stopped,
     }
 }
 
