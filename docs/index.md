@@ -249,7 +249,7 @@ The status is `healthy`, `warning` or `critical`, with these problems:
 | Code | Severity | Condition |
 | ---- | -------- | --------- |
 | `flush_failing` | critical | The last checkpoint failed |
-| `recovery_write_failing` | critical | A log write failed in the last 5 minutes, for example on a full disk. The write in progress is answered with an error within 2 s and the next ones are refused until the log write succeeds: no change is acknowledged before it is in the log. Keep the server running while it is raised (see Degraded cases) |
+| `recovery_write_failing` | critical | A log write failed in the last 5 minutes, for example on a full disk. The write in progress is answered with an error and the next ones are refused until the log write succeeds: no change is acknowledged before it is in the log. Keep the server running while it is raised (see Degraded cases) |
 | `error_rate_high` | warning | More than 1 % of at least 20 HTTP requests answered `5xx` over 5 minutes |
 | `latency_high` | warning | p95 above `log.slowRequestMs` over 5 minutes |
 | `hook_failing` | warning | A hook script failed in the last 5 minutes |
