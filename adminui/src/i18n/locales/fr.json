@@ -61,6 +61,7 @@
             "flushInterval": "Intervalle d'écriture",
             "crashRecovery": "Reprise après incident",
             "maxLogMB": "Taille max. du journal (Mo)",
+            "maxReplayMB": "Taille max. du journal à rejouer (Mo)",
             "http": "HTTP",
             "tcp": "TCP",
             "host": "Hôte",

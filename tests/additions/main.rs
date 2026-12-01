@@ -14,6 +14,7 @@ mod checkpoint;
 mod checks;
 mod clients;
 mod commit;
+mod crash_recovery_limits;
 mod entity_lock;
 mod hook;
 mod http_hook;

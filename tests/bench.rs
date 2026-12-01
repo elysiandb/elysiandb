@@ -49,6 +49,7 @@ fn config(folder: &str) -> Config {
             crash_recovery: CrashRecoveryConfig {
                 enabled: Some(std::env::var("ELYSIAN_BENCH_RECOVERY").as_deref() != Ok("0")),
                 max_log_mb: 100,
+                max_replay_mb: 0,
             },
             ..StoreConfig::default()
         },

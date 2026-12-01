@@ -61,6 +61,7 @@
             "flushInterval": "Intervalo de gravação",
             "crashRecovery": "Recuperação após falha",
             "maxLogMB": "Tamanho máx. do log (MB)",
+            "maxReplayMB": "Tamanho máx. do log a reproduzir (MB)",
             "http": "HTTP",
             "tcp": "TCP",
             "host": "Host",

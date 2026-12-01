@@ -61,6 +61,7 @@
             "flushInterval": "Intervalo de escritura",
             "crashRecovery": "Recuperación tras fallos",
             "maxLogMB": "Tamaño máx. del registro (MB)",
+            "maxReplayMB": "Tamaño máx. del registro a reproducir (MB)",
             "http": "HTTP",
             "tcp": "TCP",
             "host": "Host",

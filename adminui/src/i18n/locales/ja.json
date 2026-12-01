@@ -61,6 +61,7 @@
             "flushInterval": "書き込み間隔",
             "crashRecovery": "クラッシュリカバリー",
             "maxLogMB": "ログの最大サイズ (MB)",
+            "maxReplayMB": "再生するログの最大サイズ (MB)",
             "http": "HTTP",
             "tcp": "TCP",
             "host": "ホスト",

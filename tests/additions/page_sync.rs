@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use elysiandb::ariane::{
-    self, ERR_WRITE_FAILED, Engine, INDEX_SORT, IndexSpec, MANIFEST_FILE, Options,
-    STOPPED_LOG_LIMIT, is_error, stopped_limit,
+    self, DEFAULT_STOPPED_LOG_LIMIT, ERR_WRITE_FAILED, Engine, INDEX_SORT, IndexSpec,
+    MANIFEST_FILE, Options, is_error, stopped_limit,
 };
 use elysiandb::durable::{DirEntry, File, Fs, FsError, OpenFlags, OsFs};
 use elysiandb::gocompat::json::{Map, Value};
@@ -27,20 +27,20 @@ struct FailingSyncState {
 }
 
 #[derive(Clone)]
-struct FailingSyncFs {
+pub(crate) struct FailingSyncFs {
     inner: Arc<dyn Fs>,
     st: Arc<FailingSyncState>,
 }
 
 impl FailingSyncFs {
-    fn new() -> FailingSyncFs {
+    pub(crate) fn new() -> FailingSyncFs {
         FailingSyncFs {
             inner: Arc::new(OsFs),
             st: Arc::new(FailingSyncState::default()),
         }
     }
 
-    fn fail_syncs(&self, n: usize) {
+    pub(crate) fn fail_syncs(&self, n: usize) {
         self.st.fail_syncs.store(n, Ordering::SeqCst);
     }
 
@@ -48,7 +48,7 @@ impl FailingSyncFs {
         self.st.fail_writes.store(n, Ordering::SeqCst);
     }
 
-    fn sync_failures(&self) -> usize {
+    pub(crate) fn sync_failures(&self) -> usize {
         self.st.sync_failures.load(Ordering::SeqCst)
     }
 }
@@ -320,10 +320,13 @@ fn manifest(dir: &Path) -> Vec<u8> {
 
 #[test]
 fn the_limits_after_a_stop() {
-    assert_eq!(stopped_limit(0, 100, 0), None);
-    assert_eq!(stopped_limit(199, 100, STOPPED_LOG_LIMIT - 1), None);
-    assert_eq!(stopped_limit(200, 100, 0), Some("dirty_pages"));
-    assert_eq!(stopped_limit(0, 100, STOPPED_LOG_LIMIT), Some("log_size"));
+    let limit = DEFAULT_STOPPED_LOG_LIMIT;
+    assert_eq!(limit, 512 << 20);
+    assert_eq!(stopped_limit(0, 100, 0, limit), None);
+    assert_eq!(stopped_limit(199, 100, limit - 1, limit), None);
+    assert_eq!(stopped_limit(200, 100, 0, limit), Some("dirty_pages"));
+    assert_eq!(stopped_limit(0, 100, limit, limit), Some("log_size"));
+    assert_eq!(stopped_limit(0, 100, 1000, 1000), Some("log_size"));
 }
 
 #[test]

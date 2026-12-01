@@ -137,8 +137,35 @@ fn prometheus_text() -> String {
     String::from_utf8_lossy(&metrics::prometheus()).into_owned()
 }
 
-fn stop_checkpoints_and_reach_a_bound() {
-    unimplemented!("needs an engine hook that stops checkpoints and reaches a bound")
+struct PreviousHooks(storage::Hooks);
+
+impl Drop for PreviousHooks {
+    fn drop(&mut self) {
+        storage::set_hooks(self.0.clone());
+        let _ = storage::close();
+    }
+}
+
+fn stop_checkpoints_and_reach_a_bound(fs: &crate::page_sync::FailingSyncFs) {
+    fs.fail_syncs(3);
+    assert!(
+        storage::checkpoint_patiently().is_err(),
+        "three failed page syncs are reported"
+    );
+    assert_eq!(fs.sync_failures(), 3);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    let mut n = 0usize;
+    while !storage::refuses_deletes() {
+        assert!(std::time::Instant::now() < deadline, "no bound was reached");
+        let mut doc = Map::from([
+            ("id".to_string(), Value::String(format!("p{n}"))),
+            ("pad".to_string(), Value::String("p".repeat(2000))),
+        ]);
+        api::write_entity(ENTITY, &mut doc);
+        let _ = api::take_write_failure();
+        n += 1;
+    }
 }
 
 #[test]
@@ -205,13 +232,22 @@ fn test_deletes_are_served_while_checkpoints_run() {
 }
 
 #[test]
-#[ignore = "needs an engine hook that stops checkpoints and reaches a bound"]
 fn test_stopped_checkpoints_past_a_bound_refuse_writes_and_deletes() {
-    let _setup = crate::hook::setup_with(open_config);
+    let fs = crate::page_sync::FailingSyncFs::new();
+    let previous = storage::hooks();
+    let _setup = crate::hook::setup_with(|cfg| {
+        let mut hooks = previous.clone();
+        hooks.fs = Some(Arc::new(fs.clone()));
+        hooks.dirty_flush_bytes = Some(Arc::new(|_: &Config| 64 << 10));
+        storage::set_hooks(hooks);
+        open_config(cfg);
+        cfg.store.crash_recovery.enabled = Some(true);
+    });
+    let _hooks = PreviousHooks(previous.clone());
     seed();
     let refused_before = storage::refused_writes();
 
-    stop_checkpoints_and_reach_a_bound();
+    stop_checkpoints_and_reach_a_bound(&fs);
     let Some(e) = storage::engine() else {
         panic!("the storage engine is not open");
     };

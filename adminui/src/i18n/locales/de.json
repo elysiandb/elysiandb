@@ -61,6 +61,7 @@
             "flushInterval": "Schreibintervall",
             "crashRecovery": "Wiederherstellung nach Absturz",
             "maxLogMB": "Max. Protokollgröße (MB)",
+            "maxReplayMB": "Max. Wiederholungsgröße des Protokolls (MB)",
             "http": "HTTP",
             "tcp": "TCP",
             "host": "Host",

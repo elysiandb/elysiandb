@@ -96,6 +96,7 @@ pub struct Options {
     pub flush_interval: Duration,
     pub checkpoint_every: Duration,
     pub max_log_bytes: i64,
+    pub max_replay_bytes: i64,
     pub cache_bytes: i64,
     pub page_cache_bytes: i64,
     pub page_segment_size: i64,
@@ -779,12 +780,10 @@ impl Engine {
         self.settle_all();
 
         let mut errs: Vec<Option<BoxError>> = Vec::new();
-        if !self.checkpoints_stopped() {
-            let res = self.checkpoint_once(true);
-            self.pages.take_sync_failure();
-            if let Err(err) = res {
-                errs.push(Some(err));
-            }
+        if !self.checkpoints_stopped()
+            && let Err(err) = self.checkpoint_once(true)
+        {
+            errs.push(Some(err));
         }
 
         if let Err(err) = self.journal().close() {

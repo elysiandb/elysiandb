@@ -61,6 +61,7 @@
             "flushInterval": "Schrijfinterval",
             "crashRecovery": "Herstel na crash",
             "maxLogMB": "Max. logboekgrootte (MB)",
+            "maxReplayMB": "Max. af te spelen logboekgrootte (MB)",
             "http": "HTTP",
             "tcp": "TCP",
             "host": "Host",

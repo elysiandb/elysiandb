@@ -61,6 +61,7 @@
             "flushInterval": "写入间隔",
             "crashRecovery": "崩溃恢复",
             "maxLogMB": "日志最大大小 (MB)",
+            "maxReplayMB": "需重放的日志最大大小 (MB)",
             "http": "HTTP",
             "tcp": "TCP",
             "host": "主机",

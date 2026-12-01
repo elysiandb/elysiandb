@@ -61,6 +61,7 @@
             "flushInterval": "Flush Interval",
             "crashRecovery": "Crash Recovery",
             "maxLogMB": "MaxLogMB",
+            "maxReplayMB": "MaxReplayMB",
             "http": "HTTP",
             "tcp": "TCP",
             "host": "Host",

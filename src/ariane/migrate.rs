@@ -81,14 +81,29 @@ pub(crate) fn migrate_if_needed(
         }
     };
 
-    let mut report = match write_migration(&tmp, &data, opts.shards, opts.fs.clone()) {
-        Ok(r) => r,
-        Err(err) => {
-            let _ = remove_tree(&*files, &tmp);
-            return Err(errors::wrap(
-                "migration failed, the 0.2.4 files are untouched: ",
-                err,
-            ));
+    let mut attempt = 0u32;
+    let mut report = loop {
+        attempt += 1;
+        match write_migration(&tmp, &data, opts.shards, opts.fs.clone()) {
+            Ok(r) => break r,
+            Err((err, synced)) => {
+                let _ = remove_tree(&*files, &tmp);
+                if !synced || attempt >= super::pagesync::PAGE_SYNC_ATTEMPTS {
+                    return Err(errors::wrap(
+                        "migration failed, the 0.2.4 files are untouched: ",
+                        err,
+                    ));
+                }
+                ENGINE_LOG.error(
+                    "pages could not be synced, the migration will be retried",
+                    crate::kv![
+                        "attempt" => format!("{attempt}/{}", super::pagesync::PAGE_SYNC_ATTEMPTS),
+                        "retry_in_s" => super::pagesync::PAGE_SYNC_RETRY_AFTER.as_secs(),
+                        "err" => log::display(&err),
+                    ],
+                );
+                std::thread::sleep(super::pagesync::PAGE_SYNC_RETRY_AFTER);
+            }
         }
     };
 
@@ -255,8 +270,8 @@ fn write_migration(
     data: &Data,
     shards: i64,
     files: Option<Arc<dyn Fs>>,
-) -> Result<MigrationReport, BoxError> {
-    let e = open(nested_options(dir, shards, files))?;
+) -> Result<MigrationReport, (BoxError, bool)> {
+    let e = open(nested_options(dir, shards, files)).map_err(|err| (err, false))?;
 
     let mut report = MigrationReport::default();
     let result = (|| -> Result<(), BoxError> {
@@ -298,12 +313,13 @@ fn write_migration(
         Ok(())
     })();
 
-    if let Err(err) = result.and_then(|()| e.checkpoint_patiently()) {
+    if let Err(err) = result {
         e.abandon();
-        return Err(err);
+        return Err((err, false));
     }
 
-    e.close()?;
+    e.close()
+        .map_err(|err| (err, e.pages.take_sync_failure()))?;
 
     Ok(report)
 }

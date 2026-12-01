@@ -5,7 +5,7 @@ import { useLanguageStore } from "../../src/i18n/store.js";
 import { expectFullRows, expectNoRawTranslationKeys, mockApi, renderWithProviders, requestsTo } from "../helpers.jsx";
 
 const CONFIG = {
-    Store: { Folder: "/data", Shards: 64, FlushIntervalSeconds: 5, CrashRecovery: { Enabled: true, MaxLogMB: 100 } },
+    Store: { Folder: "/data", Shards: 64, FlushIntervalSeconds: 5, CrashRecovery: { Enabled: true, MaxLogMB: 100, MaxReplayMB: 512 } },
     Server: {
         HTTP: { Enabled: true, Host: "0.0.0.0", Port: 8089 },
         TCP: { Enabled: false, Host: "127.0.0.1", Port: 8088 },
@@ -37,6 +37,7 @@ describe("Configuration", () => {
             "Flush Interval: 10s",
             "Crash Recovery: true",
             "MaxLogMB: 100",
+            "MaxReplayMB: 512",
             "HTTP: Enabled",
             "Host: 0.0.0.0",
             "Port: 8089",

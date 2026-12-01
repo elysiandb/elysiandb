@@ -8,14 +8,19 @@ use super::engine::{ENGINE_LOG, Engine};
 
 pub const PAGE_SYNC_ATTEMPTS: u32 = 3;
 pub const PAGE_SYNC_RETRY_AFTER: Duration = Duration::from_secs(10);
-pub const STOPPED_LOG_LIMIT: i64 = 1 << 30;
+pub const DEFAULT_STOPPED_LOG_LIMIT: i64 = 512 << 20;
 
 #[doc(hidden)]
-pub fn stopped_limit(dirty: i64, flush: i64, log_since_checkpoint: i64) -> Option<&'static str> {
+pub fn stopped_limit(
+    dirty: i64,
+    flush: i64,
+    log_since_checkpoint: i64,
+    log_limit: i64,
+) -> Option<&'static str> {
     if dirty >= 2 * flush {
         return Some("dirty_pages");
     }
-    if log_since_checkpoint >= STOPPED_LOG_LIMIT {
+    if log_since_checkpoint >= log_limit {
         return Some("log_size");
     }
 
@@ -112,7 +117,7 @@ impl Engine {
         self.signal_flushed();
     }
 
-    pub(crate) fn checkpoint_patiently(&self) -> Result<(), BoxError> {
+    pub fn checkpoint_patiently(&self) -> Result<(), BoxError> {
         struct Patient<'a>(&'a Engine);
         impl Drop for Patient<'_> {
             fn drop(&mut self) {
@@ -149,6 +154,14 @@ impl Engine {
         }
     }
 
+    pub(crate) fn stopped_log_limit(&self) -> i64 {
+        if self.opts.max_replay_bytes > 0 {
+            return self.opts.max_replay_bytes;
+        }
+
+        DEFAULT_STOPPED_LOG_LIMIT
+    }
+
     pub(crate) fn sealed_now(&self) -> bool {
         if !self.checkpoints_stopped() {
             return false;
@@ -161,6 +174,7 @@ impl Engine {
             self.dirty.load(Ordering::SeqCst),
             self.dirty_flush_bytes(),
             self.log_since_checkpoint(),
+            self.stopped_log_limit(),
         ) else {
             return false;
         };

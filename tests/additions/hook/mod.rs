@@ -40,6 +40,7 @@ fn config(folder: &str, hooks_enabled: bool) -> Config {
             crash_recovery: CrashRecoveryConfig {
                 enabled: Some(false),
                 max_log_mb: 1,
+                max_replay_mb: 0,
             },
             ..StoreConfig::default()
         },
