@@ -46,7 +46,6 @@ struct IoState {
 #[derive(Default)]
 struct Files {
     files: BTreeMap<u32, Arc<dyn File>>,
-    sizes: BTreeMap<u32, i64>,
     retired: BTreeMap<u32, Arc<dyn File>>,
 }
 
@@ -67,6 +66,7 @@ pub struct PageStore {
     seg_size: i64,
     write: Mutex<WriteState>,
     io: Mutex<IoState>,
+    sizes: Mutex<BTreeMap<u32, i64>>,
     shared: Arc<Shared>,
     cache: Mutex<Ring>,
     resident: AtomicI64,
@@ -131,6 +131,7 @@ pub fn open_page_store(
             unsynced: BTreeMap::new(),
             pace: None,
         }),
+        sizes: Mutex::new(BTreeMap::new()),
         shared: Arc::new(Shared {
             files: RwLock::new(Files::default()),
             holds: AtomicI32::new(0),
@@ -180,11 +181,8 @@ pub fn open_page_store(
             }
         };
 
-        {
-            let mut files = s.shared.files.write();
-            files.files.insert(id, f);
-            files.sizes.insert(id, size as i64);
-        }
+        s.shared.files.write().files.insert(id, f);
+        s.sizes.lock().insert(id, size as i64);
         let mut w = s.write.lock();
         w.cur_id = w.cur_id.max(id);
     }
@@ -457,11 +455,8 @@ impl PageStore {
         }
         preallocate(&*f, &self.dir, self.seg_size);
 
-        {
-            let mut files = self.shared.files.write();
-            files.files.insert(id, f.clone());
-            files.sizes.insert(id, 0);
-        }
+        self.shared.files.write().files.insert(id, f.clone());
+        self.sizes.lock().insert(id, 0);
 
         {
             let mut w = self.write.lock();
@@ -513,7 +508,7 @@ impl PageStore {
 
         io.unsynced.insert(seg, f);
 
-        self.shared.files.write().sizes.insert(seg, start + len);
+        self.sizes.lock().insert(seg, start + len);
 
         for (r, p) in &pages {
             self.remember(r, p);
@@ -562,7 +557,7 @@ impl PageStore {
     }
 
     pub fn segment_sizes(&self) -> BTreeMap<u32, i64> {
-        self.shared.files.read().sizes.clone()
+        self.sizes.lock().clone()
     }
 
     pub fn remove(&self, ids: &mut [u32]) {
@@ -580,11 +575,20 @@ impl PageStore {
                     files.retired.insert(id, f);
                     retired.push(id);
                 }
-                files.sizes.remove(&id);
-                let _ = self
-                    .fs
-                    .remove(&filepath::join(&self.dir, page_segment_name(id)));
             }
+        }
+
+        {
+            let mut sizes = self.sizes.lock();
+            for id in ids.iter() {
+                sizes.remove(id);
+            }
+        }
+
+        for &id in ids.iter() {
+            let _ = self
+                .fs
+                .remove(&filepath::join(&self.dir, page_segment_name(id)));
         }
 
         let _ = self.fs.sync_dir(&self.dir);
@@ -606,11 +610,14 @@ impl PageStore {
                     continue;
                 }
 
-                let mut files = shared.files.write();
-                for id in &ids {
-                    if let Some(f) = files.retired.remove(id) {
-                        let _ = f.close();
-                    }
+                let closing: Vec<Arc<dyn File>> = {
+                    let mut files = shared.files.write();
+                    ids.iter()
+                        .filter_map(|id| files.retired.remove(id))
+                        .collect()
+                };
+                for f in closing {
+                    let _ = f.close();
                 }
                 return;
             }
@@ -637,14 +644,15 @@ impl PageStore {
             err
         };
 
-        {
+        let (open, retired) = {
             let mut files = self.shared.files.write();
-            for (_, f) in std::mem::take(&mut files.files) {
-                let _ = f.close();
-            }
-            for (_, f) in std::mem::take(&mut files.retired) {
-                let _ = f.close();
-            }
+            (
+                std::mem::take(&mut files.files),
+                std::mem::take(&mut files.retired),
+            )
+        };
+        for (_, f) in open.into_iter().chain(retired) {
+            let _ = f.close();
         }
 
         match err {
