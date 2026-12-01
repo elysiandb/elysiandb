@@ -2328,7 +2328,7 @@ function postRead(ctx) {
 }
 ```
 
-Unlike `!==` inside the loop, an equality in the filter follows the `eq` filter: on strings, it ignores case and treats `*` as a wildcard.
+Unlike `!==` inside the loop, an equality in the filter follows the `eq` filter: on strings, it ignores case, treats `*` as a wildcard and compares dates as dates. A value with a wildcard or a date keeps the loop in JavaScript, as described above.
 
 ---
 
