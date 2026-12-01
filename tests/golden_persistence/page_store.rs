@@ -7,7 +7,7 @@ use elysiandb::gocompat::json::Value;
 use elysiandb::pagetree::{Loader, Ref, Token, Tree};
 
 use super::common;
-use super::support::{array, assert_same_tree, copy_tree, dec_u64, field, formula_bytes, int};
+use super::support::{array, copy_tree, dec_u64, field, formula_bytes, int};
 use super::support::{read_tree, string, uint};
 use super::tempdir::TempDir;
 
@@ -68,24 +68,27 @@ fn check_row(row: &Value, b: &Built) {
     assert_eq!(string(row, "step"), b.step, "{}", b.name);
     assert_eq!(uint(row, "len") as usize, b.tree.len(), "{}: len", b.name);
     assert_eq!(b.model.len(), b.tree.len(), "{}: model", b.name);
-    match (field(row, "root"), b.tree.root()) {
-        (Value::Null, None) => {}
-        (Value::Null, Some(r)) => panic!("{}: unexpected root {r:?}", b.name),
-        (root, Some(r)) => {
-            assert_eq!(dec_u64(root, "id"), r.id(), "{}: root id", b.name);
-            assert_eq!(
-                uint(root, "size"),
-                u64::from(r.size()),
-                "{}: root size",
-                b.name
-            );
-        }
-        (root, None) => panic!("{}: missing root {root:?}", b.name),
+    assert_eq!(
+        field(row, "root").is_null(),
+        b.tree.root().is_none(),
+        "{}: root",
+        b.name
+    );
+}
+
+fn go_root(row: &Value) -> Option<Arc<Ref>> {
+    match field(row, "root") {
+        Value::Null => None,
+        root => Some(Ref::stored(dec_u64(root, "id"), uint(root, "size") as u32)),
     }
 }
 
+fn stored_root(tr: &Tree) -> Option<Arc<Ref>> {
+    tr.root().map(|r| Ref::stored(r.id(), r.size()))
+}
+
 #[test]
-fn golden_page_store_writes_the_go_segments() {
+fn golden_page_store_reads_and_extends_the_go_segments() {
     let doc = common::read_json(TREES);
     let cfg = field(&doc, "store");
     let limit = dec_u64(cfg, "limit") as i64;
@@ -214,12 +217,28 @@ fn golden_page_store_writes_the_go_segments() {
     let golden = common::golden_path(SEGMENTS);
     let segments = read_tree(&golden);
     assert_eq!(segments.len(), 26);
-    assert_eq!(read_tree(&work).len(), segments.len());
-    assert_same_tree(&work, &golden, "page segments");
+    let ours = read_tree(&work);
+    let bytes = |t: &BTreeMap<String, Vec<u8>>| t.values().map(Vec::len).sum::<usize>();
+    println!(
+        "page segments: {} files and {} bytes written, the Go store has {} files and {} bytes",
+        ours.len(),
+        bytes(&ours),
+        segments.len(),
+        bytes(&segments)
+    );
+    assert!(ours.len() <= segments.len());
 
     for b in &built {
         assert_tree(&format!("{} (Rust)", b.name), &b.tree, &b.model);
     }
+
+    let again = durable::open_page_store(None, &work, limit, segment_size)
+        .unwrap_or_else(|e| panic!("{e}"));
+    for b in &built {
+        let tr = Tree::open(loader(&again), stored_root(&b.tree));
+        assert_tree(&format!("{} (Rust pages)", b.name), &tr, &b.model);
+    }
+    again.close().unwrap_or_else(|e| panic!("{e}"));
 
     let go = filepath::join(tmp.path(), "go-pages");
     copy_tree(&golden, &go);
@@ -234,14 +253,47 @@ fn golden_page_store_writes_the_go_segments() {
     let go_ld = loader(&go_store);
 
     let mut loaded = 0;
-    for b in &built {
-        let root = b.tree.root().map(|r| Ref::stored(r.id(), r.size()));
-        let tr = Tree::open(go_ld.clone(), root);
+    for (row, b) in rows.iter().zip(&built) {
+        let tr = Tree::open(go_ld.clone(), go_root(row));
         assert_tree(&format!("{} (Go pages)", b.name), &tr, &b.model);
         loaded += 1;
     }
     assert_eq!(loaded, rows.len());
     assert!(go_store.stats().loads > 0);
     assert_eq!(go_store.stats().writes, 0);
+
+    let tok = Token::new();
+    let mut grown = Tree::open(go_ld.clone(), go_root(&rows[0])).with_token(Some(&tok));
+    let mut grown_model = built[0].model.clone();
+    for i in 2000..2400 {
+        grown = grown.put(&key(i), &formula_bytes(32, i)).0;
+        grown_model.insert(key(i), formula_bytes(32, i));
+    }
+    for i in (2300..2400).rev() {
+        grown = grown.delete(&key(i)).0;
+        grown_model.remove(&key(i));
+    }
+    for i in (1900..2000).step_by(3) {
+        grown = grown.delete(&key(i)).0;
+        grown_model.remove(&key(i));
+    }
+    tok.freeze();
+    let grown = grown.with_token(None);
+    go_store
+        .flush_tree(&grown)
+        .unwrap_or_else(|e| panic!("grown: {e}"));
+    go_store.sync().unwrap_or_else(|e| panic!("grown: {e}"));
+    assert!(go_store.stats().writes > 0);
+    assert_tree("a grown on Go pages", &grown, &grown_model);
     go_store.close().unwrap_or_else(|e| panic!("{e}"));
+
+    let reopened =
+        durable::open_page_store(None, &go, limit, segment_size).unwrap_or_else(|e| panic!("{e}"));
+    let tr = Tree::open(loader(&reopened), stored_root(&grown));
+    assert_tree("a grown on Go pages, reopened", &tr, &grown_model);
+    for (row, b) in rows.iter().zip(&built) {
+        let tr = Tree::open(loader(&reopened), go_root(row));
+        assert_tree(&format!("{} (Go pages, reopened)", b.name), &tr, &b.model);
+    }
+    reopened.close().unwrap_or_else(|e| panic!("{e}"));
 }

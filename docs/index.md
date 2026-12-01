@@ -286,7 +286,7 @@ The memory budget adds `memory_budget_bytes`, `memory_live_bytes` (memory alloca
 ## REST API
 
 ElysianDB automatically exposes REST endpoints per entity. Entities are inferred from the URL.
-(All HTTP requests return a `X-Elysian-Version` header with the version the binary was built with, see Versioning below)
+`X-Elysian-Version` is sent on responses to requests that passed authentication, and on every API response when authentication is disabled. `/health`, `/ready`, `/api/security/login`, and `/metrics` when it is read with the Prometheus token, do not send it. Administrators can read the version from `GET /monitoring/overview`, and from `GET /stats` when `stats.enabled` is set.
 For some requests, there is a `X-Elysian-Cache` header with values : `HIT` or `MISS`
 
 ### CRUD Operations
@@ -1897,7 +1897,7 @@ Accounts, ACLs and hooks have no ACL of their own: every admin can manage all of
 * Passwords are never returned by the API
 * Passwords are hashed using bcrypt with a server-side secret
 * All responses are JSON
-* All endpoints return the `X-Elysian-Version` header
+* `X-Elysian-Version` is sent on responses to requests that passed authentication, and on every API response when authentication is disabled. `/health`, `/ready`, `/api/security/login`, and `/metrics` when it is read with the Prometheus token, do not send it. Administrators can read the version from `GET /monitoring/overview`, and from `GET /stats` when `stats.enabled` is set.
 
 ---
 
@@ -2294,7 +2294,7 @@ Each script is compiled once. Every run gets a fresh JavaScript runtime, as befo
 
 #### Cost of an Aggregate per Document
 
-An aggregation loop that keeps only the rows of the current document (the purchases of a month, the steps of a program) visits only those rows when the `ctx.query` filter holds the match, as an equality on a value of the document. When the match is a condition inside the loop instead, the loop has a single view, and computing it for one document goes through every row of the queried entity:
+An aggregation loop that keeps only the rows of the current document (the purchases of a month, the steps of a program) visits only those rows when the match is an equality on a value of the document. The equality can be in the `ctx.query` filter, or be a condition at the top of the loop, `if (p.field !== value) { continue }` (or `value !== p.field`), where `value` is set before the loop:
 
 ```javascript
 function postRead(ctx) {
@@ -2310,13 +2310,15 @@ function postRead(ctx) {
 }
 ```
 
-This cost is paid when the aggregate is computed cold: the first time, and again after each write that changes its kept result. Until then, the kept result is reused. For a page of N documents over M rows, a cold read goes through N × M rows.
+Inside the loop, the comparison stays the strict one of JavaScript: case and type count, and `null`, a missing field, each number and each boolean get rows of their own. Rows that do not reach such a condition, for example the purchases paid in instalments that the loop matches on a range of months, are grouped by the values of the fields the loop tests: each group is checked once per value of the document, the outcome is kept across writes, and a document only goes through the rows of the groups that apply to it, computing for each row only the values the loop adds. The result is unchanged: the rows are read in the same order, into the same sums, and a script error on a row is raised for the documents that reach it.
+
+The remaining cost is paid when the aggregate is computed cold: the first time, and again after each write that changes its kept result. Until then, the kept result is reused. A loop that reads its own result inside the loop, and the rows tested on too many different values (more than 4,096 groups), still go through every row for each document: for a page of N documents over M rows, a cold read goes through N × M rows. The groups of rows and the kept outcomes count in the share of hook results in the memory budget; when a view grouped this way does not fit, ElysianDB uses a single view for that loop instead, then the loop in JavaScript, with the same results.
 
 The fast forms:
 
-* **An equality in the filter**, when each row belongs to one document only: `ctx.query("purchase", { budget_month: { eq: month }, status: { neq: "cancelled" } })`, then the same loop without the condition. Each document only visits its own rows.
+* **An equality in the filter or at the top of the loop**, when each row belongs to one document only: `ctx.query("purchase", { budget_month: { eq: month }, status: { neq: "cancelled" } })`, then the same loop without the condition, or the loop above. Each document only visits its own rows.
 * **`ctx.group`**, when the aggregate is a count or a sum per value of a field (see Hook Context): one pass serves every document.
-* **One row per document for rows that apply to several documents.** A purchase paid in instalments counts in several months, but its `budget_month` holds only the first one. An equality on `budget_month`, like `ctx.group`, would count it in that month only and drop it from the others. Either keep the condition inside the loop, which stays correct and pays the cost above, or store one row per month it applies to, for example a `spending` entity with one document per instalment, each with its own `budget_month` and `amount`, and query that entity with an equality:
+* **One row per document for rows that apply to several documents.** A purchase paid in instalments counts in several months, but its `budget_month` holds only the first one. An equality on `budget_month` in the filter, like `ctx.group`, would count it in that month only and drop it from the others. Either keep the conditions inside the loop, as above, or store one row per month it applies to, for example a `spending` entity with one document per instalment, each with its own `budget_month` and `amount`, and query that entity with an equality:
 
 ```javascript
 function postRead(ctx) {
@@ -2333,7 +2335,7 @@ function postRead(ctx) {
 }
 ```
 
-Unlike `!==` inside the loop, an equality in the filter follows the `eq` filter: on strings, it ignores case and treats `*` as a wildcard.
+Unlike `!==` inside the loop, an equality in the filter follows the `eq` filter: on strings, it ignores case, treats `*` as a wildcard and compares dates as dates. A value with a wildcard or a date keeps the loop in JavaScript, as described above.
 
 ---
 
@@ -2677,7 +2679,7 @@ The binary embeds the Admin UI found in `adminui/dist` when it is built, or in t
 
 ### Versioning
 
-The version reported by `X-Elysian-Version` and `/stats` is set at build time. `make build`, `make install` and `make server` use `git describe --tags --always --dirty` without its leading `v` (for example `0.1.14` on a release tag, `0.1.14-3-g244e812` three commits later), and `dev` outside a git checkout, from a source archive for example. A plain `cargo build` reports `dev`. To set it yourself, with or without the leading `v`:
+The version returned on authenticated requests in the `X-Elysian-Version` header, and by `/stats`, is set at build time. `make build`, `make install` and `make server` use `git describe --tags --always --dirty` without its leading `v` (for example `0.1.14` on a release tag, `0.1.14-3-g244e812` three commits later), and `dev` outside a git checkout, from a source archive for example. A plain `cargo build` reports `dev`. To set it yourself, with or without the leading `v`:
 
 ```bash
 ELYSIANDB_VERSION=0.4.0 cargo build --release
