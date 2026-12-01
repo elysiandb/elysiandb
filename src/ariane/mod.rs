@@ -1,4 +1,5 @@
 mod advisor;
+mod ahead;
 mod backlog;
 mod bitmap;
 mod build;
@@ -25,6 +26,7 @@ pub use advisor::{
     ADVISOR_FILL_SHARE, ADVISOR_MIN_DOCS, BITMAP_MAX_DISTINCT, ORDERED_MIN_DISTINCT,
     PRESSURE_SWEEPS,
 };
+pub use ahead::{AHEAD_PASS_SPACING, AHEAD_SLICE_BYTES};
 pub use backlog::{BULK_BATCH_RECORDS, IndexOp, OpKind, apply_ops, change_ops};
 pub use bitmap::{bitmap_key, posting_count};
 pub use build::{INDEX_IDLE_AFTER, SMALL_ENTITY_DOCS};

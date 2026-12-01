@@ -57,11 +57,16 @@ impl Engine {
         let mut last_sweep = Instant::now();
         let mut compacted = false;
         loop {
-            let volume = match self.bell.wait_flush_or(ticker.deadline()) {
+            let deadline = if self.ahead_running() {
+                Instant::now()
+            } else {
+                ticker.deadline()
+            };
+            let volume = match self.bell.wait_flush_or(deadline) {
                 Wake::Stop => return,
                 Wake::Flush => true,
                 Wake::Tick => {
-                    if ticker.take(Instant::now()).is_none() {
+                    if ticker.take(Instant::now()).is_none() && !self.ahead_running() {
                         continue;
                     }
                     false
@@ -139,7 +144,10 @@ impl Engine {
             }
             self.measure_dirty();
             self.signal_flushed();
+            return;
         }
+
+        self.write_ahead_if_due();
     }
 
     fn log_checkpoint_failure(&self, err: &BoxError) {
@@ -188,7 +196,12 @@ impl Engine {
             return Duration::ZERO;
         }
 
-        synced.min(MAX_FLUSH_PAUSE)
+        let pause = synced.min(MAX_FLUSH_PAUSE);
+        if self.slice_pause(pause) {
+            return Duration::ZERO;
+        }
+
+        pause
     }
 
     fn checkpoint_spaced(&self) -> bool {

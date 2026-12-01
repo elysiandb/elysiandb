@@ -35,7 +35,7 @@ struct WriteState {
     buf: Vec<u8>,
     buf_start: i64,
     spare: Option<Vec<u8>>,
-    pending: Vec<(Arc<Ref>, Arc<Page>)>,
+    pending: Vec<(Arc<Ref>, Arc<Page>, bool)>,
 }
 
 struct IoState {
@@ -358,6 +358,14 @@ impl PageStore {
     }
 
     pub fn write(&self, r: &Arc<Ref>, p: &Arc<Page>) -> Result<(), BoxError> {
+        self.write_page(r, p, false)
+    }
+
+    pub fn write_ahead(&self, r: &Arc<Ref>, p: &Arc<Page>) -> Result<(), BoxError> {
+        self.write_page(r, p, true)
+    }
+
+    fn write_page(&self, r: &Arc<Ref>, p: &Arc<Page>, ahead: bool) -> Result<(), BoxError> {
         let payload = pagetree::encode(Vec::new(), p)?;
 
         let mut io = self.io.lock();
@@ -393,7 +401,7 @@ impl PageStore {
         } else {
             p.clone()
         };
-        self.write.lock().pending.push((r.clone(), p));
+        self.write.lock().pending.push((r.clone(), p, ahead));
 
         if full {
             self.flush_locked(&mut io)?;
@@ -510,8 +518,12 @@ impl PageStore {
 
         self.sizes.lock().insert(seg, start + len);
 
-        for (r, p) in &pages {
-            self.remember(r, p);
+        for (r, p, ahead) in &pages {
+            if *ahead && !r.hot() {
+                r.evict();
+            } else {
+                self.remember(r, p);
+            }
         }
 
         Ok(())

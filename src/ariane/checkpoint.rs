@@ -879,6 +879,7 @@ impl Engine {
         let mut ck = self.ckpt.lock();
 
         let start = Instant::now();
+        let current = self.pages.current_segment();
         let pos = self.journal().position();
         let lsn = self.journal().next_lsn().wrapping_sub(1);
         let last = self.last_checkpoint();
@@ -1071,6 +1072,7 @@ impl Engine {
         })));
         self.segment_live.store(Some(Arc::new(live.clone())));
         self.stats.checkpoints.fetch_add(1, Ordering::SeqCst);
+        self.ahead_stopped.store(false, Ordering::SeqCst);
         self.stats
             .checkpoint_nanos
             .store(start.elapsed().as_nanos() as i64, Ordering::SeqCst);
@@ -1087,7 +1089,7 @@ impl Engine {
         self.retire_dead_segments(retain, &live);
         let mut relocated = 0usize;
         self.guarded("page cleaning", || {
-            relocated = self.clean_pages(&snaps, &mut ck);
+            relocated = self.clean_pages(&snaps, current, &mut ck);
         });
         self.pages.sweep();
 
@@ -1174,7 +1176,12 @@ impl Engine {
         self.pages.stats()
     }
 
-    fn clean_pages(&self, snaps: &[EntitySnapshot], ck: &mut MutexGuard<'_, CkptState>) -> usize {
+    fn clean_pages(
+        &self,
+        snaps: &[EntitySnapshot],
+        current: u32,
+        ck: &mut MutexGuard<'_, CkptState>,
+    ) -> usize {
         if ck.page_removal.is_empty()
             && ck
                 .last_page_walk
@@ -1213,7 +1220,6 @@ impl Engine {
             }
         }
 
-        let current = self.pages.current_segment();
         let mut dead: Vec<u32> = Vec::new();
         let mut candidates: Vec<(u32, f64)> = Vec::new();
         let (mut total, mut held) = (0i64, 0i64);
