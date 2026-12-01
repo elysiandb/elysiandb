@@ -53,14 +53,14 @@ fn is_hex(c: u8) -> bool {
     c.is_ascii_digit() || (b'a'..=b'f').contains(&c)
 }
 
-fn is_uuid_v4(b: &[u8]) -> bool {
+fn is_uuid(b: &[u8]) -> bool {
     if b.len() < 36 {
         return false;
     }
     for (i, &c) in b[..36].iter().enumerate() {
         let ok = match i {
             8 | 13 | 18 | 23 => c == b'-',
-            14 => c == b'4',
+            14 => matches!(c, b'4' | b'7'),
             19 => matches!(c, b'8' | b'9' | b'a' | b'b'),
             _ => is_hex(c),
         };
@@ -76,7 +76,7 @@ impl UuidMasker {
         let mut out = Vec::with_capacity(b.len());
         let mut i = 0;
         while i < b.len() {
-            if is_uuid_v4(&b[i..]) {
+            if is_uuid(&b[i..]) {
                 let u = b[i..i + 36].to_vec();
                 let name = match self.seen.iter().find(|(k, _)| *k == u) {
                     Some((_, name)) => name.clone(),

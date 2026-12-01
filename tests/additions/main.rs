@@ -17,6 +17,7 @@ mod commit;
 mod entity_lock;
 mod hook;
 mod http_hook;
+mod ids;
 mod limits;
 mod pages;
 mod ready;

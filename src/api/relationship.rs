@@ -165,7 +165,7 @@ fn extract_id_and_check_fields(val: &Map) -> (String, bool) {
         .any(|k| k != "@entity" && k != "id" && k != "@id");
 
     if cur_id.is_empty() {
-        cur_id = uuid::new_v4();
+        cur_id = uuid::new_v7();
     }
 
     (cur_id, real_fields)

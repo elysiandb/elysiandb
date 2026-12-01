@@ -524,7 +524,7 @@ fn write_entity_tx(
 
     let has_id = matches!(data.get("id"), Some(Value::String(s)) if !s.is_empty());
     if !has_id {
-        data.insert("id".to_string(), Value::String(uuid::new_v4()));
+        data.insert("id".to_string(), Value::String(uuid::new_v7()));
     }
 
     write_sub_entities(tx, entity, data);

@@ -10,7 +10,7 @@ pub fn is_uuid(s: &str) -> bool {
             8 | 13 | 18 | 23 => c == b'-',
             _ => c.is_ascii_digit() || (b'a'..=b'f').contains(&c),
         })
-        && b[14] == b'4'
+        && b[14] == b'7'
         && matches!(b[19], b'8' | b'9' | b'a' | b'b')
 }
 
