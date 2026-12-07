@@ -135,6 +135,8 @@ pub(crate) struct EngineCounters {
     pub(crate) wall_waits: AtomicI64,
     pub(crate) braked_writes: AtomicI64,
     pub(crate) ahead_pages: AtomicI64,
+    pub(crate) relocation_pin_builds: AtomicI64,
+    pub(crate) relocation_batches: AtomicI64,
 }
 
 #[doc(hidden)]
@@ -906,6 +908,14 @@ impl Engine {
             braked_writes: self.stats.braked_writes.load(Ordering::SeqCst),
             wall_waits: self.stats.wall_waits.load(Ordering::SeqCst),
         }
+    }
+
+    #[doc(hidden)]
+    pub fn relocation_counters(&self) -> (i64, i64) {
+        (
+            self.stats.relocation_pin_builds.load(Ordering::SeqCst),
+            self.stats.relocation_batches.load(Ordering::SeqCst),
+        )
     }
 
     #[doc(hidden)]

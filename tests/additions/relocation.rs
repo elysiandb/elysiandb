@@ -351,7 +351,16 @@ fn relocation_over_several_batches_loads_no_page_under_the_entity_lock() {
 
     let e = open(&opts, &fs);
     let before = page_segments(tmp.path());
+    let (builds, batches) = e.relocation_counters();
     clean(&e);
+    let (builds, batches) = {
+        let (b, n) = e.relocation_counters();
+        (b - builds, n - batches)
+    };
+    assert!(
+        builds >= 1 && batches > builds,
+        "the internal pages were pinned {builds} times for {batches} batches"
+    );
 
     assert!(
         before
@@ -400,10 +409,17 @@ fn under_memory_pressure_only_the_batch_pages_are_pinned() {
 
     let e = open(&opts, &fs);
     let before = page_segments(tmp.path());
+    let (builds, batches) = e.relocation_counters();
     {
         let _p = Pressure::high();
         clean(&e);
     }
+    let (b, n) = e.relocation_counters();
+    assert_eq!(
+        b, builds,
+        "the internal pages were pinned under memory pressure"
+    );
+    assert!(n > batches, "no batch ran");
 
     assert!(
         before

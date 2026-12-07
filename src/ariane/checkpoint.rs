@@ -1325,48 +1325,60 @@ impl Engine {
             cleaning.preload_ms += log::since(start);
 
             let start = Instant::now();
+            let mut pins = Pins::default();
+            let mut nodes = memory::current() == Level::Normal;
+            if nodes {
+                self.pin_nodes(&ent, &noted, &mut pins);
+            }
             loop {
-                let pins = self.pin_batch(&ent, &mut noted);
+                if nodes && memory::current() != Level::Normal {
+                    pins.drop_nodes();
+                    nodes = false;
+                }
+                self.pin_victims(&ent, &mut noted, &mut pins);
                 let moved = self.relocate_batch(&ent, victim, &pins);
-                drop(pins);
+                pins.clear_batch();
+                self.stats.relocation_batches.fetch_add(1, Ordering::SeqCst);
                 cleaning.relocated += moved;
                 if moved < RELOCATE_BATCH || self.closed.load(Ordering::SeqCst) {
                     break;
                 }
             }
+            drop(pins);
             cleaning.copy_ms += log::since(start);
         }
     }
 
-    fn pin_batch(&self, ent: &Arc<Entity>, noted: &mut EntityNotes) -> Pins {
-        let victims = noted.victims();
-        let nodes = memory::current() == Level::Normal;
-        if victims == 0 && !nodes {
-            return Pins::default();
+    fn pin_nodes(&self, ent: &Arc<Entity>, noted: &EntityNotes, pins: &mut Pins) {
+        let cur = ent.root.load_full();
+        cur.slots.pin_nodes(&noted.slots, pins);
+        cur.ids.pin_nodes(&noted.ids, pins);
+        for (name, idx) in cur.indexes.iter() {
+            if !idx.ready || ent.backlog.is_running(name) {
+                continue;
+            }
+            if let Some(n) = noted.indexes.get(name) {
+                idx.tree.pin_nodes(n, pins);
+            }
         }
+        self.stats
+            .relocation_pin_builds
+            .fetch_add(1, Ordering::SeqCst);
+    }
 
-        let mut want = victims.min(RELOCATE_BATCH);
-        if nodes {
-            want += noted.nodes();
-        }
-        let mut pins = Pins::with_capacity(want);
-
+    fn pin_victims(&self, ent: &Arc<Entity>, noted: &mut EntityNotes, pins: &mut Pins) {
         let cur = ent.root.load_full();
         let mut left = RELOCATE_BATCH;
-        left -= cur
-            .slots
-            .pin_noted(&mut noted.slots, left, nodes, &mut pins);
-        left -= cur.ids.pin_noted(&mut noted.ids, left, nodes, &mut pins);
+        left -= cur.slots.pin_victims(&mut noted.slots, left, pins);
+        left -= cur.ids.pin_victims(&mut noted.ids, left, pins);
         for (name, idx) in cur.indexes.iter() {
             if !idx.ready || ent.backlog.is_running(name) {
                 continue;
             }
             if let Some(n) = noted.indexes.get_mut(name) {
-                left -= idx.tree.pin_noted(n, left, nodes, &mut pins);
+                left -= idx.tree.pin_victims(n, left, pins);
             }
         }
-
-        pins
     }
 
     fn relocate_batch(
@@ -1444,22 +1456,6 @@ struct EntityNotes {
     slots: Noted,
     ids: Noted,
     indexes: BTreeMap<Vec<u8>, Noted>,
-}
-
-impl EntityNotes {
-    fn all(&self) -> impl Iterator<Item = &Noted> {
-        [&self.slots, &self.ids]
-            .into_iter()
-            .chain(self.indexes.values())
-    }
-
-    fn victims(&self) -> usize {
-        self.all().map(Noted::victims).sum()
-    }
-
-    fn nodes(&self) -> usize {
-        self.all().map(Noted::nodes).sum()
-    }
 }
 
 #[derive(Default)]

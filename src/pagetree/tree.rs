@@ -22,14 +22,17 @@ pub struct PageRef(Arc<Page>);
 
 #[derive(Default)]
 pub struct Pins {
-    pages: HashMap<u64, Arc<Page>>,
+    nodes: HashMap<u64, Arc<Page>>,
+    batch: HashMap<u64, Arc<Page>>,
 }
 
 impl Pins {
-    pub fn with_capacity(n: usize) -> Pins {
-        Pins {
-            pages: HashMap::with_capacity(n),
-        }
+    pub fn drop_nodes(&mut self) {
+        self.nodes = HashMap::new();
+    }
+
+    pub fn clear_batch(&mut self) {
+        self.batch.clear();
     }
 
     fn get(&self, r: &Arc<Ref>) -> Option<Arc<Page>> {
@@ -37,7 +40,7 @@ impl Pins {
         if id == 0 {
             return None;
         }
-        self.pages.get(&id).cloned()
+        self.batch.get(&id).or_else(|| self.nodes.get(&id)).cloned()
     }
 }
 
@@ -45,16 +48,6 @@ impl Pins {
 pub struct Noted {
     nodes: Vec<Arc<Ref>>,
     victims: VecDeque<Arc<Ref>>,
-}
-
-impl Noted {
-    pub fn nodes(&self) -> usize {
-        self.nodes.len()
-    }
-
-    pub fn victims(&self) -> usize {
-        self.victims.len()
-    }
 }
 
 impl PageRef {
@@ -1162,41 +1155,36 @@ impl Tree {
         }
     }
 
-    pub fn pin_noted(
-        &self,
-        noted: &mut Noted,
-        limit: usize,
-        nodes: bool,
-        pins: &mut Pins,
-    ) -> usize {
-        if limit == 0 {
-            return 0;
-        }
-        if nodes {
-            for r in &noted.nodes {
-                self.pin(r, pins);
+    pub fn pin_nodes(&self, noted: &Noted, pins: &mut Pins) {
+        pins.nodes.reserve(noted.nodes.len());
+        for r in &noted.nodes {
+            let id = r.id();
+            if id == 0 || pins.nodes.contains_key(&id) {
+                continue;
             }
+            let p = self.fetch(r).into_arc();
+            pins.nodes.insert(id, p);
         }
+    }
 
+    pub fn pin_victims(&self, noted: &mut Noted, limit: usize, pins: &mut Pins) -> usize {
         let mut n = 0;
         while n < limit {
             let Some(r) = noted.victims.pop_front() else {
                 break;
             };
-            self.pin(&r, pins);
+            let id = r.id();
+            if id != 0 && !pins.batch.contains_key(&id) {
+                let p = match pins.nodes.get(&id) {
+                    Some(p) => p.clone(),
+                    None => self.fetch(&r).into_arc(),
+                };
+                pins.batch.insert(id, p);
+            }
             n += 1;
         }
 
         n
-    }
-
-    fn pin(&self, r: &Arc<Ref>, pins: &mut Pins) {
-        let id = r.id();
-        if id == 0 || pins.pages.contains_key(&id) {
-            return;
-        }
-        let p = self.fetch(r).into_arc();
-        pins.pages.insert(id, p);
     }
 
     fn height_pinned(&self, root: &Arc<Ref>, pins: &Pins) -> usize {
