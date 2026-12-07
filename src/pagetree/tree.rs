@@ -26,6 +26,12 @@ pub struct Pins {
 }
 
 impl Pins {
+    pub fn with_capacity(n: usize) -> Pins {
+        Pins {
+            pages: HashMap::with_capacity(n),
+        }
+    }
+
     fn get(&self, r: &Arc<Ref>) -> Option<Arc<Page>> {
         let id = r.id();
         if id == 0 {
@@ -39,6 +45,16 @@ impl Pins {
 pub struct Noted {
     nodes: Vec<Arc<Ref>>,
     victims: VecDeque<Arc<Ref>>,
+}
+
+impl Noted {
+    pub fn nodes(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn victims(&self) -> usize {
+        self.victims.len()
+    }
 }
 
 impl PageRef {
@@ -1146,12 +1162,20 @@ impl Tree {
         }
     }
 
-    pub fn pin_noted(&self, noted: &mut Noted, limit: usize, pins: &mut Pins) -> usize {
+    pub fn pin_noted(
+        &self,
+        noted: &mut Noted,
+        limit: usize,
+        nodes: bool,
+        pins: &mut Pins,
+    ) -> usize {
         if limit == 0 {
             return 0;
         }
-        for r in &noted.nodes {
-            self.pin(r, pins);
+        if nodes {
+            for r in &noted.nodes {
+                self.pin(r, pins);
+            }
         }
 
         let mut n = 0;

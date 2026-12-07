@@ -7,6 +7,7 @@ use elysiandb::ariane::{self, Engine, INDEX_SORT, IndexSpec, Options};
 use elysiandb::durable::{DirEntry, File, Fs, FsError, OpenFlags, OsFs, PAGES_FOLDER};
 use elysiandb::gocompat::json::{Map, Value};
 use elysiandb::journal;
+use elysiandb::memory::{self, Level};
 
 use crate::tempdir::TempDir;
 
@@ -327,6 +328,54 @@ fn relocation_over_several_batches_loads_no_page_under_the_entity_lock() {
         fs.locked.load(Ordering::SeqCst),
         0,
         "pages were loaded from the disk under the entity lock"
+    );
+    check_all("after cleaning", &e, &want);
+    e.close().unwrap_or_else(|err| panic!("{err}"));
+
+    let e = open(&opts, &fs);
+    check_all("after a restart", &e, &want);
+    e.close().unwrap_or_else(|err| panic!("{err}"));
+}
+
+struct Pressure;
+
+impl Pressure {
+    fn high() -> Pressure {
+        memory::set_level(Level::High);
+        Pressure
+    }
+}
+
+impl Drop for Pressure {
+    fn drop(&mut self) {
+        memory::set_level(Level::Normal);
+    }
+}
+
+#[test]
+fn under_memory_pressure_only_the_batch_pages_are_pinned() {
+    let _g = crate::serial();
+    let tmp = TempDir::new();
+    let fs = LoadFs::default();
+    let (opts, want) = cold_entity(&tmp, &fs, 12_000, 1 << 20);
+
+    let e = open(&opts, &fs);
+    let before = page_segments(tmp.path());
+    {
+        let _p = Pressure::high();
+        clean(&e);
+    }
+
+    assert!(
+        before
+            .difference(&page_segments(tmp.path()))
+            .next()
+            .is_some(),
+        "no page segment was cleaned"
+    );
+    assert!(
+        fs.locked.load(Ordering::SeqCst) > 0,
+        "the internal pages were pinned under memory pressure"
     );
     check_all("after cleaning", &e, &want);
     e.close().unwrap_or_else(|err| panic!("{err}"));

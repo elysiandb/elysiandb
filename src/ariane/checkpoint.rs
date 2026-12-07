@@ -16,6 +16,7 @@ use crate::hash::crc32c;
 use crate::journal::{Location, Position};
 use crate::json_struct;
 use crate::log;
+use crate::memory::{self, Level};
 use crate::pagetree::{Noted, Pins, Ref, Token, Tree};
 use crate::sync::MutexGuard;
 
@@ -1338,17 +1339,30 @@ impl Engine {
     }
 
     fn pin_batch(&self, ent: &Arc<Entity>, noted: &mut EntityNotes) -> Pins {
+        let victims = noted.victims();
+        if victims == 0 {
+            return Pins::default();
+        }
+
+        let nodes = memory::current() == Level::Normal;
+        let mut want = victims.min(RELOCATE_BATCH);
+        if nodes {
+            want += noted.nodes();
+        }
+        let mut pins = Pins::with_capacity(want);
+
         let cur = ent.root.load_full();
-        let mut pins = Pins::default();
         let mut left = RELOCATE_BATCH;
-        left -= cur.slots.pin_noted(&mut noted.slots, left, &mut pins);
-        left -= cur.ids.pin_noted(&mut noted.ids, left, &mut pins);
+        left -= cur
+            .slots
+            .pin_noted(&mut noted.slots, left, nodes, &mut pins);
+        left -= cur.ids.pin_noted(&mut noted.ids, left, nodes, &mut pins);
         for (name, idx) in cur.indexes.iter() {
             if !idx.ready || ent.backlog.is_running(name) {
                 continue;
             }
             if let Some(n) = noted.indexes.get_mut(name) {
-                left -= idx.tree.pin_noted(n, left, &mut pins);
+                left -= idx.tree.pin_noted(n, left, nodes, &mut pins);
             }
         }
 
@@ -1430,6 +1444,22 @@ struct EntityNotes {
     slots: Noted,
     ids: Noted,
     indexes: BTreeMap<Vec<u8>, Noted>,
+}
+
+impl EntityNotes {
+    fn all(&self) -> impl Iterator<Item = &Noted> {
+        [&self.slots, &self.ids]
+            .into_iter()
+            .chain(self.indexes.values())
+    }
+
+    fn victims(&self) -> usize {
+        self.all().map(Noted::victims).sum()
+    }
+
+    fn nodes(&self) -> usize {
+        self.all().map(Noted::nodes).sum()
+    }
 }
 
 #[derive(Default)]
