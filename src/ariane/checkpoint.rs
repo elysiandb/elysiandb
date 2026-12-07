@@ -1132,6 +1132,7 @@ impl Engine {
                 "choose_ms" => cleaning.choose_ms,
                 "preload_ms" => cleaning.preload_ms,
                 "copy_ms" => cleaning.copy_ms,
+                "locked_ms" => cleaning.locked_ms,
                 "sweep_ms" => sweep_ms,
             ],
         );
@@ -1336,7 +1337,8 @@ impl Engine {
                     nodes = false;
                 }
                 self.pin_victims(&ent, &mut noted, &mut pins);
-                let moved = self.relocate_batch(&ent, victim, &pins);
+                let (moved, locked) = self.relocate_batch(&ent, victim, &pins);
+                cleaning.locked_ms += locked;
                 pins.clear_batch();
                 self.stats.relocation_batches.fetch_add(1, Ordering::SeqCst);
                 cleaning.relocated += moved;
@@ -1386,8 +1388,9 @@ impl Engine {
         ent: &Arc<Entity>,
         victim: &dyn Fn(u64) -> bool,
         pins: &Pins,
-    ) -> usize {
+    ) -> (usize, f64) {
         let _g = ent.apply.lock();
+        let held = Instant::now();
 
         let cur = ent.root.load_full();
         let tok = Token::new();
@@ -1423,7 +1426,7 @@ impl Engine {
             ent.root.store(Arc::new(nr));
         }
 
-        moved
+        (moved, log::since(held))
     }
 
     fn retire_dead_segments(&self, pos: Position, live: &BTreeMap<u32, i64>) {
@@ -1464,6 +1467,7 @@ struct Cleaning {
     choose_ms: f64,
     preload_ms: f64,
     copy_ms: f64,
+    locked_ms: f64,
 }
 
 pub(crate) fn os_name(b: &[u8]) -> &std::ffi::OsStr {
