@@ -1,9 +1,10 @@
 tcp_benchmark:
 	cargo run --release --locked --bin elysian_bench -- -addr 127.0.0.1:8088   -vus 500 -duration 20s -keys 20000 -payload 16 -pair
-http_benchmark:
-	BASE_URL=http://localhost:8089 KEYS=5000 VUS=200 DURATION=30s k6 run elysian_k6.js
-api_benchmark:
-	BASE_URL=http://localhost:8089 KEYS=5000 VUS=200 DURATION=30s k6 run elysian_api_k6.js
+http_benchmark: http_benchmark_seed http_benchmark_run
+http_benchmark_seed:
+	PHASE=seed k6 run elysian_k6.js
+http_benchmark_run:
+	PHASE=run k6 run elysian_k6.js
 
 VERSION ?= $(or $(if $(wildcard .git),$(shell git describe --tags --always --dirty 2>/dev/null)),dev)
 CARGO_TARGET_DIR ?= target
