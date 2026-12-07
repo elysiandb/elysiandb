@@ -1,3 +1,4 @@
+use std::sync::mpsc;
 use std::time::{Duration as StdDuration, Instant};
 
 use crate::backup;
@@ -127,7 +128,12 @@ pub fn start_server() {
         Ok(false) => {}
     }
 
-    metrics::stop();
+    let (stopped_tx, stopped_rx) = mpsc::channel();
+    drop(spawn("metrics-stop", move || {
+        metrics::stop();
+        let _ = stopped_tx.send(());
+    }));
+    let _ = stopped_rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
 
     let uptime = since_started().round(Duration::SECOND).to_string();
     SERVER_LOG.info("shutdown complete", kv!["uptime" => uptime]);

@@ -71,6 +71,7 @@ struct State {
     inflight: Vec<Arc<Chunk>>,
     appended: u64,
     written: u64,
+    wrote: u64,
     pending_len: usize,
     write_err: Option<Arc<dyn StdError + Send + Sync>>,
     attempts: u64,
@@ -111,6 +112,7 @@ pub struct Journal {
     unsynced: AtomicU64,
     syncing_len: AtomicUsize,
     room_wanted: AtomicBool,
+    draining: AtomicBool,
 
     files: RwLock<Files>,
 }
@@ -186,6 +188,7 @@ pub fn open(dir: &Path, mut opts: Options) -> Result<Arc<Journal>, FsError> {
             inflight: Vec::new(),
             appended: 0,
             written: 0,
+            wrote: 0,
             pending_len: 0,
             write_err: None,
             held: Vec::new(),
@@ -209,6 +212,7 @@ pub fn open(dir: &Path, mut opts: Options) -> Result<Arc<Journal>, FsError> {
         unsynced: AtomicU64::new(0),
         syncing_len: AtomicUsize::new(0),
         room_wanted: AtomicBool::new(false),
+        draining: AtomicBool::new(false),
         files: RwLock::new(Files::default()),
     }))
 }
@@ -491,10 +495,27 @@ impl Journal {
     }
 
     pub fn write_pending(&self) -> Result<(), BoxError> {
-        let target = self.mu.lock().appended;
+        self.draining.store(true, Ordering::SeqCst);
+        let (target, start) = {
+            let st = self.mu.lock();
+            (st.appended, st.attempts)
+        };
 
         self.signal();
-        self.wait_written(target)
+        let mut st = self.mu.lock();
+        while st.wrote < target && !(st.write_err.is_some() && st.attempts > start) && !st.closed {
+            st = self.done.wait_until(st, Instant::now() + HELD_WAIT).0;
+        }
+
+        if st.wrote >= target {
+            return Ok(());
+        }
+
+        if let Some(e) = &st.write_err {
+            return Err(shared(e));
+        }
+
+        Err(Box::new(Error::Closed))
     }
 
     pub fn flush(&self) -> Result<(), BoxError> {
@@ -755,6 +776,7 @@ impl Journal {
             while st.held_len + self.syncing_len.load(Ordering::SeqCst) > HELD_HARD_LIMIT
                 && !st.closed
                 && !self.stop.is_stopped()
+                && !self.draining.load(Ordering::SeqCst)
             {
                 self.room_wanted.store(true, Ordering::SeqCst);
                 if st.held_len + self.syncing_len.load(Ordering::SeqCst) <= HELD_HARD_LIMIT {
@@ -813,6 +835,7 @@ impl Journal {
                 drop(st);
                 return Err(self.fail_attempt(None));
             }
+            st.wrote = target;
             st.held_len += bytes_of(&chunks);
             st.held.extend(chunks.iter().cloned());
         }

@@ -19,6 +19,7 @@ use elysiandb::transport::tcp::tcp_routing::{self, Conn, Security};
 use crate::tempdir::TempDir;
 
 const GUARD: Duration = Duration::from_secs(60);
+const SHUTDOWN_GUARD: Duration = Duration::from_secs(20);
 
 #[derive(Default)]
 struct State {
@@ -39,6 +40,7 @@ struct State {
     dir_synced: AtomicUsize,
     log_writes: AtomicUsize,
     slow_writes: AtomicBool,
+    sync_stall: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -208,6 +210,10 @@ impl File for FaultyFile {
                 .is_ok();
             if once || self.st.failing.load(Ordering::SeqCst) {
                 return Err(self.fail());
+            }
+            if self.st.sync_stall.swap(false, Ordering::SeqCst) {
+                self.st.sync_holding.store(true, Ordering::SeqCst);
+                wait_flag(&self.st.sync_release);
             }
             self.st
                 .ranges
@@ -1111,7 +1117,7 @@ fn shut_down(deadline: Duration) -> Result<bool, String> {
         let _ = done_tx.send(res.map_err(|err| err.to_string()));
     });
     done_rx
-        .recv_timeout(GUARD)
+        .recv_timeout(SHUTDOWN_GUARD)
         .unwrap_or_else(|_| panic!("the shutdown did not finish"))
 }
 
@@ -1175,4 +1181,85 @@ fn shutdown_without_crash_recovery_writes_the_whole_log_past_the_deadline() {
     for k in &keys {
         assert!(replayed.contains(k), "expected {k} in the log");
     }
+}
+
+fn log_folder() -> PathBuf {
+    PathBuf::from(
+        &elysiandb::globals::config()
+            .unwrap_or_else(|| panic!("no configuration"))
+            .store
+            .folder,
+    )
+    .join("log")
+}
+
+fn assert_logged(log: &Path, keys: &[&str]) {
+    let copy = TempDir::new();
+    copy_log(log, copy.path());
+    let replayed = replayed_keys(copy.path());
+    for k in keys {
+        assert!(replayed.contains(&k.to_string()), "expected {k} in the log");
+    }
+}
+
+#[test]
+fn shutdown_without_crash_recovery_writes_the_log_past_the_hard_limit() {
+    let fs = FaultyFs::new();
+    let (_setup, _hooks) = storage_on(&fs, false);
+    let limit = journal::journal::HELD_HARD_LIMIT;
+
+    fs.st.sync_stall.store(true, Ordering::SeqCst);
+    storage::put_key_value(b"first", &vec![b'x'; limit / 8 * 5])
+        .unwrap_or_else(|err| panic!("{err}"));
+    wait_flag(&fs.st.sync_holding);
+    assert!(
+        fs.st.sync_holding.load(Ordering::SeqCst),
+        "the sync was not held"
+    );
+
+    let writes = fs.st.log_writes.load(Ordering::SeqCst);
+    storage::put_key_value(b"second", &vec![b'y'; limit / 2]).unwrap_or_else(|err| panic!("{err}"));
+    wait_for("the second write", || {
+        fs.st.log_writes.load(Ordering::SeqCst) > writes
+    });
+    storage::put_key_value(b"third", b"value").unwrap_or_else(|err| panic!("{err}"));
+
+    let res = shut_down(Duration::from_millis(100));
+    assert_logged(&log_folder(), &["first", "second", "third"]);
+    fs.st.sync_release.store(true, Ordering::SeqCst);
+    assert_eq!(res, Ok(false), "expected the shutdown to report an error");
+}
+
+#[test]
+fn shutdown_without_crash_recovery_writes_the_log_while_a_rewrite_sync_hangs() {
+    let fs = FaultyFs::new();
+    let (_setup, _hooks) = storage_on(&fs, false);
+
+    fs.st.hold_armed.store(true, Ordering::SeqCst);
+    storage::put_key_value(b"first", &vec![b'x'; 17 << 20]).unwrap_or_else(|err| panic!("{err}"));
+    wait_flag(&fs.st.hold_waiting);
+    assert!(
+        fs.st.hold_waiting.load(Ordering::SeqCst),
+        "no background flush started"
+    );
+
+    fs.st.sync_stall.store(true, Ordering::SeqCst);
+    storage::put_key_value(b"second", b"value").unwrap_or_else(|err| panic!("{err}"));
+    std::thread::spawn(|| {
+        let _ = storage::checkpoint();
+    });
+    wait_flag(&fs.st.sync_holding);
+    assert!(
+        fs.st.hold_failed.load(Ordering::SeqCst),
+        "the write was not held"
+    );
+    assert!(
+        fs.st.sync_holding.load(Ordering::SeqCst),
+        "the sync was not held"
+    );
+
+    let res = shut_down(Duration::from_millis(100));
+    assert_logged(&log_folder(), &["first", "second"]);
+    fs.st.sync_release.store(true, Ordering::SeqCst);
+    assert_ne!(res, Ok(true), "expected the shutdown to report an error");
 }

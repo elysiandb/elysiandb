@@ -236,10 +236,12 @@ pub fn close_within(deadline: Instant, checkpoint_limit: Duration) -> Result<boo
     match closed_rx.recv_timeout(limit) {
         Ok(res) => res.map(|()| log_flushed),
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            STORAGE_LOG.warn(
-                "the last checkpoint did not finish in time, the log will be replayed at the next start",
-                kv!["limit_ms" => i64::try_from(limit.as_millis()).unwrap_or(i64::MAX)],
-            );
+            if log_flushed {
+                STORAGE_LOG.warn(
+                    "the last checkpoint did not finish in time, the log will be replayed at the next start",
+                    kv!["limit_ms" => i64::try_from(limit.as_millis()).unwrap_or(i64::MAX)],
+                );
+            }
             Ok(log_flushed)
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => match closer.join() {
