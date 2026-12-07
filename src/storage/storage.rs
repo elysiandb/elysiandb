@@ -174,36 +174,79 @@ pub fn note_refused_write() {
     }
 }
 
-pub fn close_within(limit: Duration) -> Result<(), BoxError> {
+pub fn close_within(deadline: Instant, checkpoint_limit: Duration) -> Result<bool, BoxError> {
     let Some(e) = CURRENT.load_full() else {
-        return Ok(());
+        return Ok(true);
     };
 
-    if let Err(err) = e.flush_log() {
-        STORAGE_LOG.error(
-            "cannot flush the log at shutdown",
-            kv!["err" => log::display(&err)],
-        );
-    }
-    drop(e);
-
-    let (done, result) = mpsc::channel();
+    let log_limit = deadline.saturating_duration_since(Instant::now());
+    let bounded_write = e.journal().mode() != journal::Mode::Background;
+    let (written_tx, written_rx) = mpsc::channel();
+    let (flushed_tx, flushed_rx) = mpsc::channel();
+    let (closed_tx, closed_rx) = mpsc::channel();
     let closer = spawn("storage-close", move || {
-        let _ = done.send(close());
+        let written = e.journal().write_pending();
+        let wrote = written.is_ok();
+        let _ = written_tx.send(written);
+        if wrote {
+            let _ = flushed_tx.send(e.flush_log());
+        }
+        drop(e);
+        let _ = closed_tx.send(close());
     });
 
-    match result.recv_timeout(limit) {
-        Ok(res) => res,
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            STORAGE_LOG.warn(
-                "the last checkpoint did not finish in time, the log will be replayed at the next start",
-                kv!["limit_ms" => i64::try_from(limit.as_millis()).unwrap_or(i64::MAX)],
+    let left = || deadline.saturating_duration_since(Instant::now());
+    let written = if bounded_write {
+        written_rx.recv_timeout(left())
+    } else {
+        written_rx
+            .recv()
+            .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+    };
+    let flushed = match written {
+        Ok(Ok(())) => flushed_rx.recv_timeout(left()),
+        other => other,
+    };
+
+    let log_flushed = match flushed {
+        Ok(Ok(())) => true,
+        Ok(Err(err)) => {
+            STORAGE_LOG.error(
+                "cannot flush the log at shutdown",
+                kv!["err" => log::display(&err)],
             );
-            Ok(())
+            false
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            STORAGE_LOG.error(
+                "cannot flush the log at shutdown",
+                kv!["limit_ms" => i64::try_from(log_limit.as_millis()).unwrap_or(i64::MAX)],
+            );
+            return Ok(false);
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            return match closer.join() {
+                Err(panic) => std::panic::resume_unwind(panic),
+                Ok(()) => Ok(false),
+            };
+        }
+    };
+
+    let limit = checkpoint_limit.min(left());
+    match closed_rx.recv_timeout(limit) {
+        Ok(res) => res.map(|()| log_flushed),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            if log_flushed {
+                STORAGE_LOG.warn(
+                    "the last checkpoint did not finish in time, the log will be replayed at the next start",
+                    kv!["limit_ms" => i64::try_from(limit.as_millis()).unwrap_or(i64::MAX)],
+                );
+            }
+            Ok(log_flushed)
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => match closer.join() {
             Err(panic) => std::panic::resume_unwind(panic),
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(log_flushed),
         },
     }
 }

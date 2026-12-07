@@ -1,3 +1,4 @@
+use std::sync::mpsc;
 use std::time::{Duration as StdDuration, Instant};
 
 use crate::backup;
@@ -16,6 +17,7 @@ const SERVER_LOG: Logger = log::for_component("boot");
 
 const SHUTDOWN_DRAIN_TIMEOUT: StdDuration = StdDuration::from_secs(5);
 const SHUTDOWN_CLOSE_TIMEOUT: StdDuration = StdDuration::from_secs(3);
+const SHUTDOWN_DEADLINE: StdDuration = StdDuration::from_secs(8);
 const READY_WITHIN: StdDuration = StdDuration::from_secs(5 * 60);
 const READY_POLL: StdDuration = StdDuration::from_millis(100);
 
@@ -102,6 +104,7 @@ pub fn start_server() {
     }
 
     let received = wait_for_shutdown_signal();
+    let deadline = Instant::now() + SHUTDOWN_DEADLINE;
 
     SERVER_LOG.info("shutdown requested", kv!["signal" => received]);
 
@@ -113,18 +116,24 @@ pub fn start_server() {
     SERVER_LOG.info("requests drained", kv!["duration_ms" => log::since(start)]);
 
     let start = Instant::now();
-    match storage::close_within(SHUTDOWN_CLOSE_TIMEOUT) {
+    match storage::close_within(deadline, SHUTDOWN_CLOSE_TIMEOUT) {
         Err(err) => SERVER_LOG.error(
             "cannot close the data folder cleanly",
             kv!["err" => log::display(&err)],
         ),
-        Ok(()) => SERVER_LOG.info(
+        Ok(true) => SERVER_LOG.info(
             "data flushed on shutdown",
             kv!["duration_ms" => log::since(start)],
         ),
+        Ok(false) => {}
     }
 
-    metrics::stop();
+    let (stopped_tx, stopped_rx) = mpsc::channel();
+    drop(spawn("metrics-stop", move || {
+        metrics::stop();
+        let _ = stopped_tx.send(());
+    }));
+    let _ = stopped_rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
 
     let uptime = since_started().round(Duration::SECOND).to_string();
     SERVER_LOG.info("shutdown complete", kv!["uptime" => uptime]);

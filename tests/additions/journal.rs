@@ -19,6 +19,7 @@ use elysiandb::transport::tcp::tcp_routing::{self, Conn, Security};
 use crate::tempdir::TempDir;
 
 const GUARD: Duration = Duration::from_secs(60);
+const SHUTDOWN_GUARD: Duration = Duration::from_secs(20);
 
 #[derive(Default)]
 struct State {
@@ -34,6 +35,12 @@ struct State {
     sync_hold: AtomicBool,
     sync_holding: AtomicBool,
     sync_release: AtomicBool,
+    dir_fail_next: AtomicUsize,
+    dir_failing: AtomicBool,
+    dir_synced: AtomicUsize,
+    log_writes: AtomicUsize,
+    slow_writes: AtomicBool,
+    sync_stall: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -98,7 +105,21 @@ impl Fs for FaultyFs {
     }
 
     fn sync_dir(&self, path: &Path) -> Result<(), FsError> {
-        self.inner.sync_dir(path)
+        let once = self
+            .st
+            .dir_fail_next
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+            .is_ok();
+        if once || self.st.dir_failing.load(Ordering::SeqCst) {
+            return Err(FsError::new(
+                "sync",
+                path,
+                io::Error::other("injected storage error"),
+            ));
+        }
+        self.inner.sync_dir(path)?;
+        self.st.dir_synced.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 }
 
@@ -155,7 +176,11 @@ impl File for FaultyFile {
                 .hold_skip
                 .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
                 .is_err();
+        if self.st.slow_writes.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(200));
+        }
         let res = self.file.write_at(buf, off);
+        self.st.log_writes.fetch_add(1, Ordering::SeqCst);
         self.note(off, buf.len());
         if hold {
             self.st.held_written.store(true, Ordering::SeqCst);
@@ -185,6 +210,10 @@ impl File for FaultyFile {
                 .is_ok();
             if once || self.st.failing.load(Ordering::SeqCst) {
                 return Err(self.fail());
+            }
+            if self.st.sync_stall.swap(false, Ordering::SeqCst) {
+                self.st.sync_holding.store(true, Ordering::SeqCst);
+                wait_flag(&self.st.sync_release);
             }
             self.st
                 .ranges
@@ -889,4 +918,378 @@ fn journal_refuses_http_and_tcp_deletes_while_storage_fails() {
     assert_eq!(tcp.run("SET t v"), "OK");
     assert_eq!(tcp.run("DEL t"), "Deleted 1");
     assert!(send("POST", "/reset").status < 300);
+}
+
+fn replayed_keys(dir: &Path) -> Vec<String> {
+    let j = journal::open(dir, journal::Options::default()).unwrap_or_else(|err| panic!("{err}"));
+    let mut keys = Vec::new();
+    j.replay(journal::Position::default(), |recs| {
+        for r in recs.iter() {
+            keys.push(String::from_utf8_lossy(&r.key).into_owned());
+        }
+        Ok(())
+    })
+    .unwrap_or_else(|err| panic!("{err}"));
+    j.close().unwrap_or_else(|err| panic!("{err}"));
+    keys
+}
+
+#[test]
+fn journal_syncs_the_folder_again_after_a_folder_sync_error() {
+    let tmp = TempDir::new();
+    let fs = FaultyFs::new();
+    let opts = journal::Options {
+        mode: journal::Mode::Write,
+        segment_size: 4 << 10,
+        fs: Some(Arc::new(fs.clone())),
+        ..journal::Options::default()
+    };
+    let j = journal::open(tmp.path(), opts).unwrap_or_else(|err| panic!("{err}"));
+    j.start();
+
+    let first = j
+        .append(&mut [record("first", b"one")])
+        .unwrap_or_else(|err| panic!("{err}"));
+    first.wait().unwrap_or_else(|err| panic!("{err}"));
+    j.flush().unwrap_or_else(|err| panic!("{err}"));
+    let synced = fs.st.dir_synced.load(Ordering::SeqCst);
+
+    fs.st.dir_failing.store(true, Ordering::SeqCst);
+    let active = j.active_segment();
+    let second = j
+        .append(&mut [record("second", &[b'x'; 8 << 10])])
+        .unwrap_or_else(|err| panic!("{err}"));
+    let _ = second.wait();
+    assert!(j.active_segment() > active, "no segment was created");
+    assert!(j.flush().is_err(), "the folder sync error is reported");
+    assert!(
+        j.failure().is_some(),
+        "writes are accepted during a folder sync error"
+    );
+
+    fs.st.dir_failing.store(false, Ordering::SeqCst);
+    wait_for("the recovery", || j.failure().is_none());
+    j.flush().unwrap_or_else(|err| panic!("{err}"));
+    assert!(
+        fs.st.dir_synced.load(Ordering::SeqCst) > synced,
+        "expected a folder sync"
+    );
+    j.close().unwrap_or_else(|err| panic!("{err}"));
+
+    let keys = replayed_keys(tmp.path());
+    assert!(keys.contains(&"first".to_string()), "{keys:?}");
+    assert!(keys.contains(&"second".to_string()), "{keys:?}");
+}
+
+#[test]
+fn journal_sync_write_follows_segment_creation() {
+    let tmp = TempDir::new();
+    let fs = FaultyFs::new();
+    let opts = journal::Options {
+        mode: journal::Mode::Sync,
+        segment_size: 4 << 10,
+        fs: Some(Arc::new(fs.clone())),
+        ..journal::Options::default()
+    };
+    let j = journal::open(tmp.path(), opts).unwrap_or_else(|err| panic!("{err}"));
+    j.start();
+
+    let first = j
+        .append(&mut [record("first", b"one")])
+        .unwrap_or_else(|err| panic!("{err}"));
+    first.wait().unwrap_or_else(|err| panic!("{err}"));
+    let synced = fs.st.dir_synced.load(Ordering::SeqCst);
+
+    fs.st.dir_fail_next.store(1, Ordering::SeqCst);
+    let active = j.active_segment();
+    let second = j
+        .append(&mut [record("second", &[b'x'; 8 << 10])])
+        .unwrap_or_else(|err| panic!("{err}"));
+    let acknowledged = second.wait().is_ok();
+    assert!(j.active_segment() > active, "no segment was created");
+    assert_eq!(
+        fs.st.dir_fail_next.load(Ordering::SeqCst),
+        0,
+        "the folder sync was not attempted"
+    );
+    if acknowledged {
+        assert!(
+            fs.st.dir_synced.load(Ordering::SeqCst) > synced,
+            "write returned Ok"
+        );
+    }
+
+    wait_for("the recovery", || j.failure().is_none());
+    j.flush().unwrap_or_else(|err| panic!("{err}"));
+    assert!(
+        fs.st.dir_synced.load(Ordering::SeqCst) > synced,
+        "expected a folder sync"
+    );
+    j.close().unwrap_or_else(|err| panic!("{err}"));
+
+    let keys = replayed_keys(tmp.path());
+    assert!(keys.contains(&"first".to_string()), "{keys:?}");
+    assert!(keys.contains(&"second".to_string()), "{keys:?}");
+}
+
+#[test]
+fn journal_bounds_the_bytes_it_holds() {
+    let tmp = TempDir::new();
+    let fs = FaultyFs::new();
+    let opts = journal::Options {
+        mode: journal::Mode::Write,
+        fs: Some(Arc::new(fs.clone())),
+        ..journal::Options::default()
+    };
+    let j = journal::open(tmp.path(), opts).unwrap_or_else(|err| panic!("{err}"));
+    j.start();
+
+    fs.st.sync_hold.store(true, Ordering::SeqCst);
+    let synced = j
+        .append(&mut [record(
+            "synced",
+            &vec![b'x'; journal::journal::HELD_HARD_LIMIT / 8 * 5],
+        )])
+        .unwrap_or_else(|err| panic!("{err}"));
+    synced.wait().unwrap_or_else(|err| panic!("{err}"));
+    wait_flag(&fs.st.sync_holding);
+    assert!(
+        fs.st.sync_holding.load(Ordering::SeqCst),
+        "the sync was not held"
+    );
+
+    let held = j
+        .append(&mut [record(
+            "held",
+            &vec![b'y'; journal::journal::HELD_HARD_LIMIT / 2],
+        )])
+        .unwrap_or_else(|err| panic!("{err}"));
+    held.wait().unwrap_or_else(|err| panic!("{err}"));
+    let writes = fs.st.log_writes.load(Ordering::SeqCst);
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let writer = j.clone();
+    std::thread::spawn(move || {
+        let res = writer
+            .append(&mut [record("small", b"value")])
+            .map(|t| t.wait().is_ok());
+        let _ = done_tx.send(res.unwrap_or(false));
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        fs.st.log_writes.load(Ordering::SeqCst),
+        writes,
+        "expected the write to wait"
+    );
+
+    fs.st.sync_release.store(true, Ordering::SeqCst);
+    let _ = done_rx.recv_timeout(GUARD);
+    wait_for("the recovery", || j.failure().is_none());
+    j.flush().unwrap_or_else(|err| panic!("{err}"));
+    let (counted, kept) = j.held_bytes();
+    assert_eq!(counted, kept);
+    j.close().unwrap_or_else(|err| panic!("{err}"));
+
+    let keys = replayed_keys(tmp.path());
+    for key in ["synced", "held", "small"] {
+        assert!(keys.contains(&key.to_string()), "{keys:?}");
+    }
+}
+
+fn storage_on(fs: &FaultyFs, recovers: bool) -> (crate::hook::Setup, PreviousHooks) {
+    let previous = storage::hooks();
+    let setup = crate::hook::setup_with(|cfg| {
+        let mut hooks = previous.clone();
+        hooks.fs = Some(Arc::new(fs.clone()));
+        storage::set_hooks(hooks);
+        cfg.api.hooks.enabled = false;
+        cfg.api.schema.enabled = false;
+        cfg.security.authentication.enabled = false;
+        cfg.store.crash_recovery.enabled = Some(recovers);
+    });
+    (setup, PreviousHooks(previous))
+}
+
+fn shut_down(deadline: Duration) -> Result<bool, String> {
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let res = storage::close_within(Instant::now() + deadline, Duration::from_secs(3));
+        let _ = done_tx.send(res.map_err(|err| err.to_string()));
+    });
+    done_rx
+        .recv_timeout(SHUTDOWN_GUARD)
+        .unwrap_or_else(|_| panic!("the shutdown did not finish"))
+}
+
+fn copy_log(from: &Path, to: &Path) {
+    for entry in std::fs::read_dir(from).unwrap_or_else(|err| panic!("{err}")) {
+        let path = entry.unwrap_or_else(|err| panic!("{err}")).path();
+        if is_log_file(&path) {
+            let name = path.file_name().unwrap_or_else(|| panic!("no file name"));
+            std::fs::copy(&path, to.join(name)).unwrap_or_else(|err| panic!("{err}"));
+        }
+    }
+}
+
+#[test]
+fn shutdown_ends_by_the_deadline_while_the_log_sync_hangs() {
+    let fs = FaultyFs::new();
+    let (_setup, _hooks) = storage_on(&fs, true);
+    storage::put_key_value(b"k", b"v").unwrap_or_else(|err| panic!("{err}"));
+
+    fs.st.sync_hold.store(true, Ordering::SeqCst);
+    let res = shut_down(Duration::from_millis(300));
+    fs.st.sync_release.store(true, Ordering::SeqCst);
+    assert_eq!(res, Ok(false), "expected the shutdown to report an error");
+}
+
+#[test]
+fn shutdown_reports_a_log_error_without_flushing() {
+    let fs = FaultyFs::new();
+    let (_setup, _hooks) = storage_on(&fs, true);
+    storage::put_key_value(b"k", b"v").unwrap_or_else(|err| panic!("{err}"));
+
+    fs.st.failing.store(true, Ordering::SeqCst);
+    let res = shut_down(Duration::from_secs(8));
+    fs.st.failing.store(false, Ordering::SeqCst);
+    assert_ne!(res, Ok(true), "expected the shutdown to report an error");
+}
+
+#[test]
+fn shutdown_without_crash_recovery_writes_the_whole_log_past_the_deadline() {
+    let fs = FaultyFs::new();
+    let (_setup, _hooks) = storage_on(&fs, false);
+    let folder = PathBuf::from(
+        &elysiandb::globals::config()
+            .unwrap_or_else(|| panic!("no configuration"))
+            .store
+            .folder,
+    );
+    let value = vec![b'v'; 10 << 10];
+    let keys: Vec<String> = (0..20).map(|i| format!("key{i:02}")).collect();
+
+    fs.st.slow_writes.store(true, Ordering::SeqCst);
+    for k in &keys {
+        storage::put_key_value(k.as_bytes(), &value).unwrap_or_else(|err| panic!("{err}"));
+    }
+    let _ = shut_down(Duration::from_millis(100));
+
+    let copy = TempDir::new();
+    copy_log(&folder.join("log"), copy.path());
+    fs.st.slow_writes.store(false, Ordering::SeqCst);
+    let replayed = replayed_keys(copy.path());
+    for k in &keys {
+        assert!(replayed.contains(k), "expected {k} in the log");
+    }
+}
+
+fn log_folder() -> PathBuf {
+    PathBuf::from(
+        &elysiandb::globals::config()
+            .unwrap_or_else(|| panic!("no configuration"))
+            .store
+            .folder,
+    )
+    .join("log")
+}
+
+fn assert_logged(log: &Path, keys: &[&str]) {
+    let copy = TempDir::new();
+    copy_log(log, copy.path());
+    let replayed = replayed_keys(copy.path());
+    for k in keys {
+        assert!(replayed.contains(&k.to_string()), "expected {k} in the log");
+    }
+}
+
+#[test]
+fn shutdown_without_crash_recovery_writes_the_log_past_the_hard_limit() {
+    let fs = FaultyFs::new();
+    let (_setup, _hooks) = storage_on(&fs, false);
+    let limit = journal::journal::HELD_HARD_LIMIT;
+
+    fs.st.sync_stall.store(true, Ordering::SeqCst);
+    storage::put_key_value(b"first", &vec![b'x'; limit / 8 * 5])
+        .unwrap_or_else(|err| panic!("{err}"));
+    wait_flag(&fs.st.sync_holding);
+    assert!(
+        fs.st.sync_holding.load(Ordering::SeqCst),
+        "the sync was not held"
+    );
+
+    let writes = fs.st.log_writes.load(Ordering::SeqCst);
+    storage::put_key_value(b"second", &vec![b'y'; limit / 2]).unwrap_or_else(|err| panic!("{err}"));
+    wait_for("the second write", || {
+        fs.st.log_writes.load(Ordering::SeqCst) > writes
+    });
+    storage::put_key_value(b"third", b"value").unwrap_or_else(|err| panic!("{err}"));
+
+    let res = shut_down(Duration::from_millis(100));
+    assert_logged(&log_folder(), &["first", "second", "third"]);
+    fs.st.sync_release.store(true, Ordering::SeqCst);
+    assert_eq!(res, Ok(false), "expected the shutdown to report an error");
+}
+
+#[test]
+fn shutdown_without_crash_recovery_writes_the_log_while_a_rewrite_sync_hangs() {
+    let fs = FaultyFs::new();
+    let (_setup, _hooks) = storage_on(&fs, false);
+
+    fs.st.hold_armed.store(true, Ordering::SeqCst);
+    storage::put_key_value(b"first", &vec![b'x'; 17 << 20]).unwrap_or_else(|err| panic!("{err}"));
+    wait_flag(&fs.st.hold_waiting);
+    assert!(
+        fs.st.hold_waiting.load(Ordering::SeqCst),
+        "no background flush started"
+    );
+
+    fs.st.sync_stall.store(true, Ordering::SeqCst);
+    storage::put_key_value(b"second", b"value").unwrap_or_else(|err| panic!("{err}"));
+    std::thread::spawn(|| {
+        let _ = storage::checkpoint();
+    });
+    wait_flag(&fs.st.sync_holding);
+    assert!(
+        fs.st.hold_failed.load(Ordering::SeqCst),
+        "the write was not held"
+    );
+    assert!(
+        fs.st.sync_holding.load(Ordering::SeqCst),
+        "the sync was not held"
+    );
+
+    let res = shut_down(Duration::from_millis(100));
+    assert_logged(&log_folder(), &["first", "second"]);
+    fs.st.sync_release.store(true, Ordering::SeqCst);
+    assert_ne!(res, Ok(true), "expected the shutdown to report an error");
+}
+
+#[test]
+fn shutdown_without_crash_recovery_keeps_the_log_across_storage_errors() {
+    let fs = FaultyFs::new();
+    let (_setup, _hooks) = storage_on(&fs, false);
+    for k in ["first", "second"] {
+        storage::put_key_value(k.as_bytes(), b"value").unwrap_or_else(|err| panic!("{err}"));
+    }
+
+    fs.st.sync_hold.store(true, Ordering::SeqCst);
+    storage::put_key_value(b"third", &vec![b'x'; 17 << 20]).unwrap_or_else(|err| panic!("{err}"));
+    wait_flag(&fs.st.sync_holding);
+    assert!(
+        fs.st.sync_holding.load(Ordering::SeqCst),
+        "the sync was not held"
+    );
+
+    fs.st.sync_holding.store(false, Ordering::SeqCst);
+    fs.st.slow_writes.store(true, Ordering::SeqCst);
+    fs.st.sync_stall.store(true, Ordering::SeqCst);
+    fs.st.sync_release.store(true, Ordering::SeqCst);
+    wait_for("the storage error", storage::refuses_deletes);
+    fs.st.sync_release.store(false, Ordering::SeqCst);
+
+    let res = shut_down(Duration::from_millis(100));
+    assert_logged(&log_folder(), &["first", "second", "third"]);
+    fs.st.slow_writes.store(false, Ordering::SeqCst);
+    fs.st.sync_release.store(true, Ordering::SeqCst);
+    assert_ne!(res, Ok(true), "expected the shutdown to report an error");
 }
