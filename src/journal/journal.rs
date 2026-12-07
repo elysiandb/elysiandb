@@ -5,7 +5,7 @@ use std::fmt;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -85,6 +85,7 @@ struct State {
 struct Files {
     files: HashMap<u32, Arc<dyn File>>,
     dirty: HashSet<u32>,
+    dir_unsynced: bool,
     retired: Vec<RetiredFile>,
 }
 
@@ -108,6 +109,8 @@ pub struct Journal {
     sync_mu: Mutex<()>,
     sync_kick: Signal,
     unsynced: AtomicU64,
+    syncing_len: AtomicUsize,
+    room_wanted: AtomicBool,
 
     files: RwLock<Files>,
 }
@@ -204,6 +207,8 @@ pub fn open(dir: &Path, mut opts: Options) -> Result<Arc<Journal>, FsError> {
         sync_mu: Mutex::new(()),
         sync_kick: Signal::new(),
         unsynced: AtomicU64::new(0),
+        syncing_len: AtomicUsize::new(0),
+        room_wanted: AtomicBool::new(false),
         files: RwLock::new(Files::default()),
     }))
 }
@@ -481,6 +486,17 @@ impl Journal {
         Err(Box::new(Error::Closed))
     }
 
+    pub fn mode(&self) -> Mode {
+        self.opts.mode
+    }
+
+    pub fn write_pending(&self) -> Result<(), BoxError> {
+        let target = self.mu.lock().appended;
+
+        self.signal();
+        self.wait_written(target)
+    }
+
     pub fn flush(&self) -> Result<(), BoxError> {
         let target = self.mu.lock().appended;
 
@@ -527,15 +543,17 @@ impl Journal {
     fn sync_dirty(&self) -> Result<(), BoxError> {
         let _sync = self.sync_mu.lock();
 
-        let (kept, full) = {
+        let kept = {
             let mut st = self.mu.lock();
-            let full = st.held_len > HELD_HARD_LIMIT;
+            self.syncing_len.store(st.held_len, Ordering::SeqCst);
             st.held_len = 0;
-            (std::mem::take(&mut st.held), full)
+            std::mem::take(&mut st.held)
         };
         match self.flush_files() {
             Ok(()) => {
-                if full {
+                self.syncing_len.store(0, Ordering::SeqCst);
+                if self.room_wanted.load(Ordering::SeqCst) {
+                    let _st = self.mu.lock();
                     self.room.notify_all();
                 }
                 Ok(())
@@ -546,6 +564,7 @@ impl Journal {
                 }
                 let err: Arc<dyn StdError + Send + Sync> = Arc::from(e);
                 let mut st = self.mu.lock();
+                self.syncing_len.store(0, Ordering::SeqCst);
                 let mut again = kept;
                 again.append(&mut st.held);
                 st.held_len = 0;
@@ -568,8 +587,9 @@ impl Journal {
     }
 
     fn flush_files(&self) -> Result<(), BoxError> {
-        let (mut ids, files) = {
+        let (mut ids, files, dir) = {
             let mut f = self.files.write();
+            let dir = std::mem::take(&mut f.dir_unsynced);
             let mut ids = Vec::with_capacity(f.dirty.len());
             let mut files = HashMap::with_capacity(f.dirty.len());
             for &id in &f.dirty {
@@ -579,12 +599,16 @@ impl Journal {
                 }
             }
             f.dirty = HashSet::new();
-            (ids, files)
+            (ids, files, dir)
         };
 
         sort::slice(&mut ids, |a, b| a < b);
 
         let mut errs: Vec<Option<BoxError>> = Vec::new();
+        if dir && let Err(e) = self.fs.sync_dir(&self.dir) {
+            errs.push(Some(Box::new(e)));
+            self.files.write().dir_unsynced = true;
+        }
         for id in ids {
             if let Err(e) = files[&id].sync() {
                 errs.push(Some(Box::new(e)));
@@ -728,9 +752,19 @@ impl Journal {
     fn write_once(&self) -> Result<(), BoxError> {
         let (chunks, target, pending_len, again, seen) = {
             let mut st = self.mu.lock();
-            while st.held_len > HELD_HARD_LIMIT && !st.closed && !self.stop.is_stopped() {
+            while st.held_len + self.syncing_len.load(Ordering::SeqCst) > HELD_HARD_LIMIT
+                && !st.closed
+                && !self.stop.is_stopped()
+            {
+                self.room_wanted.store(true, Ordering::SeqCst);
+                if st.held_len + self.syncing_len.load(Ordering::SeqCst) <= HELD_HARD_LIMIT {
+                    break;
+                }
                 self.sync_kick.kick();
                 st = self.room.wait_until(st, Instant::now() + HELD_WAIT).0;
+            }
+            if self.room_wanted.load(Ordering::SeqCst) {
+                self.room_wanted.store(false, Ordering::SeqCst);
             }
             if st.pending.is_empty() {
                 let again = st.rewrite;
@@ -887,10 +921,12 @@ impl Journal {
                 return Ok(existing);
             }
             files.files.insert(segment, f.clone());
+            if create {
+                files.dir_unsynced = true;
+            }
         }
 
         if create {
-            self.fs.sync_dir(&self.dir)?;
             durable::preallocate(&*f, &self.dir, self.opts.segment_size);
 
             let previous = self
