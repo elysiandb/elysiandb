@@ -29,6 +29,7 @@ mod pages;
 mod ready;
 mod relocation;
 mod restore;
+mod restricted_walk;
 mod schema;
 mod segments;
 mod smooth_writes;
