@@ -27,6 +27,7 @@ mod limits;
 mod page_sync;
 mod pages;
 mod ready;
+mod relocation;
 mod restore;
 mod schema;
 mod segments;
