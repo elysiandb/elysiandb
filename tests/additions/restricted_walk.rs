@@ -332,6 +332,7 @@ fn the_restricted_walk_reads_no_page_when_the_ancestors_are_pinned() {
     let tok = Token::new();
     let (out, moved) = t.with_token(Some(&tok)).relocate_noted(&noted, &pins);
     assert_eq!(store.loads(), before, "pages were read during the walk");
+    assert_eq!(pins.cold_reads(), 0, "a read from the store was counted");
     assert_eq!(moved, victims.len());
     drop(pins);
     let out = out.with_token(None);
@@ -613,4 +614,37 @@ fn a_second_batch_walks_only_its_own_targets() {
         );
         cur = next.with_token(None);
     }
+}
+
+#[test]
+fn reads_of_unpinned_ancestors_are_counted() {
+    let store = Store::new();
+    let t = reopen(&store, &build(&store, 0..6_000, 300));
+    let victims = every(&stored(&t), 9);
+    let mut noted = t.preload(|id| victims.contains(&id));
+    let mut pins = Pins::default();
+    t.pin_victims(&mut noted, 1 << 30, &mut pins);
+    store.evict_all();
+    let before = store.loads();
+    let tok = Token::new();
+    let (_, moved) = t.with_token(Some(&tok)).relocate_noted(&noted, &pins);
+    let loads = store.loads() - before;
+    assert_eq!(moved, victims.len());
+    assert!(loads > 0, "no ancestor was read");
+    assert_eq!(
+        pins.cold_reads(),
+        loads,
+        "the reads under the walk are miscounted"
+    );
+
+    let before = store.loads();
+    let tok = Token::new();
+    let (_, moved) = t.with_token(Some(&tok)).relocate_noted(&noted, &pins);
+    assert_eq!(moved, victims.len());
+    assert_eq!(store.loads(), before, "the ancestors were read again");
+    assert_eq!(
+        pins.cold_reads(),
+        loads,
+        "a page in memory was counted as read"
+    );
 }

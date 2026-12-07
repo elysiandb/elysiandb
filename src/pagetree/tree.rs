@@ -3,7 +3,7 @@ use std::fmt;
 use std::ops::Deref;
 use std::panic::panic_any;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::page::{
     EDGE_BYTES, EDGE_ENTRIES, MAX_BYTES, MAX_ENTRIES, MIN_ENTRIES, Page, Ref, Token, compare_keys,
@@ -24,6 +24,7 @@ pub struct PageRef(Arc<Page>);
 pub struct Pins {
     nodes: HashMap<u64, Arc<Page>>,
     batch: HashMap<u64, Arc<Page>>,
+    cold: AtomicUsize,
 }
 
 impl Pins {
@@ -33,6 +34,10 @@ impl Pins {
 
     pub fn clear_batch(&mut self) {
         self.batch.clear();
+    }
+
+    pub fn cold_reads(&self) -> usize {
+        self.cold.load(Ordering::Relaxed)
     }
 
     fn get(&self, r: &Arc<Ref>) -> Option<Arc<Page>> {
@@ -1206,7 +1211,12 @@ impl Tree {
                 }
                 PageRef(p)
             }
-            None => self.fetch(r),
+            None => {
+                if self.in_memory(r).is_none() {
+                    pins.cold.fetch_add(1, Ordering::Relaxed);
+                }
+                self.fetch(r)
+            }
         }
     }
 

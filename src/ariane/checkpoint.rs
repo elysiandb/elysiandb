@@ -1134,6 +1134,7 @@ impl Engine {
                 "copy_ms" => cleaning.copy_ms,
                 "locked_ms" => cleaning.locked_ms,
                 "locked_max_ms" => cleaning.locked_max_ms,
+                "locked_reads" => cleaning.locked_reads,
                 "sweep_ms" => sweep_ms,
             ],
         );
@@ -1348,6 +1349,7 @@ impl Engine {
                     break;
                 }
             }
+            cleaning.locked_reads += pins.cold_reads();
             drop(pins);
             cleaning.copy_ms += log::since(start);
         }
@@ -1463,6 +1465,7 @@ struct Cleaning {
     copy_ms: f64,
     locked_ms: f64,
     locked_max_ms: f64,
+    locked_reads: usize,
 }
 
 pub(crate) fn os_name(b: &[u8]) -> &std::ffi::OsStr {
