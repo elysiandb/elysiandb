@@ -2822,27 +2822,18 @@ To measure another configuration on the same data, restart the server with it on
 make http_benchmark_run BASE_URL=http://127.0.0.1:8089 AUTH_TOKEN=my-secret-token DURABILITY=default CACHE=on OUT=default-cache.json
 ```
 
-The results file holds the parameters, the labels, the server version and the indexes found before the measure, then one entry per measured window:
+The results file (`format`: `elysiandb-k6-bench/1`) holds the parameters, the labels, the server version and the indexes found before the measure, then one entry per measured window in `scenarios`:
 
-```json
-{
-  "scenario": "mix_95_5",
-  "target_rps": 4000,
-  "measured_seconds": 60,
-  "requests": 240000,
-  "throughput_rps": 4000,
-  "p50_ms": 0.21,
-  "p95_ms": 0.48,
-  "p99_ms": 0.9,
-  "max_ms": 12.3,
-  "avg_ms": 0.25,
-  "error_rate": 0,
-  "dropped_iterations": 0,
-  "ops": { "read": { "requests": 228000, "p50_ms": 0.2, "...": "..." }, "write": { "...": "..." } }
-}
-```
+| Field | Meaning |
+| ----- | ------- |
+| `scenario`, `target_rps`, `measured_seconds` | The scenario, its rate and the length of its window |
+| `requests`, `throughput_rps` | Answers received in the window, and that number divided by its length |
+| `p50_ms`, `p95_ms`, `p99_ms`, `max_ms`, `avg_ms` | Latency of these answers, in milliseconds |
+| `error_rate` | Share of answers with an error status, from `0` to `1` |
+| `dropped_iterations` | Requests k6 could not send in time. Above `0`, the window did not hold its rate: raise `MAX_VUS`, or lower the rate |
+| `ops` | For `mix_95_5` (`read`, `write`) and `kv_get_set` (`get`, `set`), the same counts and latencies per kind of request |
 
-The numbers above only show the format. `throughput_rps` is the number of answers received in the window divided by its length. A window whose `dropped_iterations` is above `0` did not hold its rate: raise `MAX_VUS`, or lower the rate. Run k6 on the same machine as the server only when that is the setup to measure: both then share the CPUs.
+k6 also prints these numbers as a table at the end of the run. Run k6 on the same machine as the server only when that is the setup to measure: both then share the CPUs.
 
 ---
 
