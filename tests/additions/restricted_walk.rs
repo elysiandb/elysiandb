@@ -574,3 +574,43 @@ fn a_root_collapsed_to_a_page_without_victims_is_not_read() {
     assert_eq!(store.loads(), before, "a page without victims was read");
     assert!(out.equal(&w));
 }
+
+#[test]
+fn a_second_batch_walks_only_its_own_targets() {
+    let store = Store::new();
+    let t = reopen(&store, &build(&store, 0..24_000, 300));
+    let h = height(&t);
+    assert!(h >= 3, "the tree has {h} levels");
+    let victims = every(&stored(&t), 3);
+    let batch = 50;
+    assert!(victims.len() > 2 * batch);
+    let mut noted = t.preload(|id| victims.contains(&id));
+
+    let mut cur = t.clone();
+    for round in 0..2 {
+        let mut pins = Pins::default();
+        cur.pin_nodes(&noted, &mut pins);
+        assert_eq!(cur.pin_victims(&mut noted, batch, &mut pins), batch);
+        let tok = Token::new();
+        let (next, moved, walk) = cur
+            .with_token(Some(&tok))
+            .relocate_noted_walk(&noted, &pins);
+        assert_eq!(moved, batch, "round {round}: moved {moved} pages");
+        assert_eq!(
+            walk.targets, batch,
+            "round {round}: {} targets were examined for a batch of {batch}",
+            walk.targets
+        );
+        assert!(
+            walk.nodes <= batch * h,
+            "round {round}: {} pages were visited for {batch} paths of at most {h} pages",
+            walk.nodes
+        );
+        assert!(
+            walk.examined <= batch * h,
+            "round {round}: targets were examined {} times for {batch} paths of at most {h} pages",
+            walk.examined
+        );
+        cur = next.with_token(None);
+    }
+}

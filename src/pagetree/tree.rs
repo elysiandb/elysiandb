@@ -1270,12 +1270,20 @@ impl Tree {
     }
 
     pub fn relocate_noted(&self, noted: &Noted, pins: &Pins) -> (Tree, usize) {
+        let (t, moved, _) = self.relocate_noted_walk(noted, pins);
+        (t, moved)
+    }
+
+    #[doc(hidden)]
+    pub fn relocate_noted_walk(&self, noted: &Noted, pins: &Pins) -> (Tree, usize, Walk) {
+        let mut walk = Walk::default();
         let Some(root) = &self.root else {
-            return (self.clone(), 0);
+            return (self.clone(), 0, walk);
         };
 
         let mut targets = Vec::with_capacity(noted.batch.len());
         for v in &noted.batch {
+            walk.targets += 1;
             let Some(p) = pins.get(&v.r) else {
                 continue;
             };
@@ -1291,80 +1299,83 @@ impl Tree {
             });
         }
         targets.sort_by(|a, b| compare_keys(&a.key, &b.key));
-        let targets: Vec<&Target<'_>> = targets.iter().filter(|t| leads(root, t)).collect();
+        let targets: Vec<(usize, &Target<'_>)> = targets
+            .iter()
+            .filter(|t| leads(root, t))
+            .map(|t| (0, t))
+            .collect();
         if targets.is_empty() {
-            return (self.clone(), 0);
+            return (self.clone(), 0, walk);
         }
 
         let mut moved = 0;
         let mut t = self.clone();
-        t.root = Some(self.restrict_rec(root, &targets, &mut moved, pins));
+        t.root = Some(self.restrict_rec(root, &targets, &mut moved, pins, &mut walk));
 
-        (t, moved)
+        (t, moved, walk)
     }
 
     fn restrict_rec(
         &self,
         r: &Arc<Ref>,
-        targets: &[&Target<'_>],
+        targets: &[(usize, &Target<'_>)],
         moved: &mut usize,
         pins: &Pins,
+        walk: &mut Walk,
     ) -> Arc<Ref> {
+        walk.nodes += 1;
+        walk.examined += targets.len();
         let id = r.id();
-        let is_victim = id != 0 && targets.iter().any(|t| t.id == id);
+        let is_victim = id != 0 && targets.iter().any(|&(_, t)| t.id == id);
 
         let p = self.fetch_pinned(r, pins);
         let mut routes: Vec<(usize, &Target<'_>)> = Vec::new();
         if !p.leaf {
-            for &t in targets {
+            for &(_, t) in targets {
                 if let Some(i) = route(&p, t) {
                     routes.push((i, t));
                 }
             }
             routes.sort_by_key(|&(i, _)| i);
         }
-        if !is_victim && routes.is_empty() {
+
+        let mut changed: Vec<(usize, Arc<Ref>)> = Vec::new();
+        let mut start = 0;
+        while start < routes.len() {
+            let i = routes[start].0;
+            let mut end = start + 1;
+            while end < routes.len() && routes[end].0 == i {
+                end += 1;
+            }
+            let kid = &p.kids[i];
+            let nk = self.restrict_rec(kid, &routes[start..end], moved, pins, walk);
+            if !Arc::ptr_eq(&nk, kid) {
+                changed.push((i, nk));
+            }
+            start = end;
+        }
+
+        if !is_victim && changed.is_empty() {
             return r.clone();
         }
-
-        let kids: Vec<(usize, Arc<Ref>)> = routes
-            .iter()
-            .map(|&(i, _)| i)
-            .collect::<std::collections::BTreeSet<usize>>()
-            .into_iter()
-            .map(|i| (i, p.kids[i].clone()))
-            .collect();
-        let mut pending = Some(p);
-        let mut c = None;
         if is_victim {
-            c = pending.take().map(|p| self.own(r, p));
             *moved += 1;
         }
-
-        for (i, kid) in &kids {
-            let group: Vec<&Target<'_>> = routes
-                .iter()
-                .filter(|&&(j, _)| j == *i)
-                .map(|&(_, t)| t)
-                .collect();
-            let nk = self.restrict_rec(kid, &group, moved, pins);
-            if Arc::ptr_eq(&nk, kid) {
-                continue;
-            }
-            if c.is_none() {
-                c = pending.take().map(|p| self.own(r, p));
-            }
-            if let Some(c) = c.as_mut() {
-                c.page().kids[*i] = nk;
-            }
+        let mut c = self.own(r, p);
+        for (i, nk) in changed {
+            c.page().kids[i] = nk;
         }
-        drop(pending);
 
-        match c {
-            Some(c) => c.finish(),
-            None => r.clone(),
-        }
+        c.finish()
     }
+}
+
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Walk {
+    pub nodes: usize,
+    pub examined: usize,
+    pub targets: usize,
 }
 
 struct Target<'a> {
