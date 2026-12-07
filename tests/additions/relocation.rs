@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use elysiandb::ariane::{self, Engine, INDEX_SORT, IndexSpec, Options};
+use elysiandb::ariane::{
+    self, Engine, INDEX_BITMAP, INDEX_COMPOSITE, INDEX_SORT, IRREGULAR_KEY, IndexSpec, Options,
+    composite_spec,
+};
 use elysiandb::durable::{DirEntry, File, Fs, FsError, OpenFlags, OsFs, PAGES_FOLDER};
 use elysiandb::gocompat::json::{Map, Value};
 use elysiandb::journal;
@@ -80,12 +83,15 @@ thread_local! {
     static CHURNING: Cell<bool> = const { Cell::new(false) };
 }
 
+type Hook = Box<dyn FnOnce(&Arc<Engine>) + Send>;
+
 #[derive(Clone, Default)]
 struct LoadFs {
     engine: Arc<Mutex<Weak<Engine>>>,
     loads: Arc<AtomicUsize>,
     locked: Arc<AtomicUsize>,
     churn: Arc<AtomicUsize>,
+    hook: Arc<Mutex<Option<(i64, Hook)>>>,
 }
 
 impl LoadFs {
@@ -105,6 +111,21 @@ impl LoadFs {
         if e.entity_lock_held(b"a") || e.entity_lock_held(b"b") {
             self.locked.fetch_add(1, Ordering::SeqCst);
             return;
+        }
+        let hook = {
+            let mut g = self.hook.lock().unwrap_or_else(|p| p.into_inner());
+            match g.take() {
+                Some((after, h)) if e.relocation_counters().1 >= after => Some(h),
+                other => {
+                    *g = other;
+                    None
+                }
+            }
+        };
+        if let Some(h) = hook {
+            CHURNING.with(|c| c.set(true));
+            h(&e);
+            CHURNING.with(|c| c.set(false));
         }
         let churn = self.churn.load(Ordering::SeqCst);
         if churn == 0 {
@@ -487,5 +508,210 @@ fn an_entity_without_victims_reads_nothing_under_the_entity_lock() {
     let e = open(&opts, &fs);
     check_all("after a restart", &e, &want);
     check_b("after a restart", &e, quiet);
+    e.close().unwrap_or_else(|err| panic!("{err}"));
+}
+
+fn rich(id: &str, i: usize, round: usize) -> Map {
+    let mut m = doc(id, &format!("g{}", (i + round) % 9));
+    if i.is_multiple_of(6) {
+        m.insert("v".to_string(), Value::Number(((i + round) % 9) as f64));
+    }
+    if !i.is_multiple_of(4) {
+        m.insert(
+            "n".to_string(),
+            Value::Number(((i * 31 + round) % 1000) as f64),
+        );
+    }
+    m.insert(
+        "tags".to_string(),
+        Value::Array(vec![
+            Value::String(format!("t{}", i % 5)),
+            Value::String(format!("r{round}")),
+        ]),
+    );
+    m
+}
+
+fn rich_specs() -> Vec<IndexSpec> {
+    vec![
+        IndexSpec::new(INDEX_SORT, "v"),
+        IndexSpec::new(INDEX_BITMAP, "tags"),
+        composite_spec(b"v", b"n"),
+    ]
+}
+
+fn all_entries(e: &Engine, specs: &[IndexSpec]) -> Vec<Vec<(Vec<u8>, u32)>> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let snap = e.indexed_snapshot(b"a");
+        if specs.iter().all(|s| snap.index(s).is_some()) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the indexes never became ready"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let snap = e.indexed_snapshot(b"a");
+    specs
+        .iter()
+        .map(|s| {
+            let view = snap
+                .index(s)
+                .unwrap_or_else(|| panic!("index {:?} is not ready", s.name()));
+            let mut out = Vec::new();
+            view.scan_range(None, None, |k, seq| {
+                out.push((k.to_vec(), seq));
+                true
+            });
+            out
+        })
+        .collect()
+}
+
+#[test]
+fn every_index_kind_stays_exact_through_a_relocation() {
+    let _g = crate::serial();
+    let tmp = TempDir::new();
+    let fs = LoadFs::default();
+    let opts = Options {
+        index_workers: 2,
+        ..options(tmp.path(), Arc::new(fs.clone()), 256 << 10)
+    };
+    let specs = rich_specs();
+    let docs = 3_000;
+
+    let e = open(&opts, &fs);
+    for round in 0..4 {
+        for start in (0..docs).step_by(50) {
+            e.update(|tx| {
+                tx.ensure_type(b"a");
+                for i in start..(start + 50).min(docs) {
+                    let key = id(i);
+                    tx.put(b"a", key.as_bytes(), &rich(&key, i, round))?;
+                }
+                Ok(())
+            })
+            .unwrap_or_else(|err| panic!("{err}"));
+        }
+        if round == 0 {
+            for spec in &specs {
+                e.ensure_index(b"a", spec);
+            }
+            all_entries(&e, &specs);
+        }
+        e.checkpoint().unwrap_or_else(|err| panic!("{err}"));
+    }
+    for i in (0..docs).step_by(3) {
+        let key = id(i);
+        e.update(|tx| tx.put(b"a", key.as_bytes(), &rich(&key, i, 9)))
+            .unwrap_or_else(|err| panic!("{err}"));
+    }
+    e.checkpoint().unwrap_or_else(|err| panic!("{err}"));
+    e.close().unwrap_or_else(|err| panic!("{err}"));
+
+    let e = open(&opts, &fs);
+    let want = all_entries(&e, &specs);
+    let composite = specs
+        .iter()
+        .position(|s| s.kind == INDEX_COMPOSITE)
+        .unwrap_or_else(|| panic!("no composite index"));
+    assert!(
+        want[composite]
+            .iter()
+            .any(|(k, _)| k.as_slice() == IRREGULAR_KEY),
+        "the composite index has no irregular entry"
+    );
+    let before = page_segments(tmp.path());
+    let (_, batches) = e.relocation_counters();
+    clean(&e);
+    let (_, after) = e.relocation_counters();
+    assert!(after > batches, "no batch ran");
+    assert!(
+        before
+            .difference(&page_segments(tmp.path()))
+            .next()
+            .is_some(),
+        "no page segment was cleaned"
+    );
+    assert_eq!(
+        fs.locked.load(Ordering::SeqCst),
+        0,
+        "pages were loaded from the disk under the entity lock"
+    );
+    assert!(
+        all_entries(&e, &specs) == want,
+        "an index changed during the relocation"
+    );
+    e.close().unwrap_or_else(|err| panic!("{err}"));
+
+    let e = open(&opts, &fs);
+    assert!(
+        all_entries(&e, &specs) == want,
+        "an index changed after a restart"
+    );
+    e.close().unwrap_or_else(|err| panic!("{err}"));
+}
+
+#[test]
+fn a_batch_whose_pages_were_rewritten_does_not_end_the_relocation() {
+    let _g = crate::serial();
+    let tmp = TempDir::new();
+    let fs = LoadFs::default();
+    let docs = 30_000;
+    let (opts, _) = cold_entity(&tmp, &fs, docs, 1 << 20, 0);
+
+    let e = open(&opts, &fs);
+    let (_, start) = e.relocation_counters();
+    let hook: Hook = Box::new(move |e: &Arc<Engine>| {
+        let e = e.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for start in (0..docs).step_by(500) {
+                e.update(|tx| {
+                    for i in start..(start + 500).min(docs) {
+                        tx.delete(b"a", id(i).as_bytes());
+                    }
+                    Ok(())
+                })
+                .unwrap_or_else(|err| panic!("{err}"));
+            }
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(60))
+            .unwrap_or_else(|_| panic!("the deletes never ended"));
+    });
+    *fs.hook.lock().unwrap_or_else(|p| p.into_inner()) = Some((start + 1, hook));
+    clean(&e);
+    assert!(
+        fs.hook.lock().unwrap_or_else(|p| p.into_inner()).is_none(),
+        "the documents were not deleted during the relocation"
+    );
+    let (_, end) = e.relocation_counters();
+    assert!(
+        end - start > 2,
+        "the relocation stopped after {} batches",
+        end - start
+    );
+    assert_eq!(
+        fs.locked.load(Ordering::SeqCst),
+        0,
+        "pages were loaded from the disk under the entity lock"
+    );
+    for i in 0..docs {
+        assert_eq!(value(&e, i), None, "document {} is back", id(i));
+    }
+    e.close().unwrap_or_else(|err| panic!("{err}"));
+
+    let e = open(&opts, &fs);
+    for i in 0..docs {
+        assert_eq!(
+            value(&e, i),
+            None,
+            "document {} is back after a restart",
+            id(i)
+        );
+    }
     e.close().unwrap_or_else(|err| panic!("{err}"));
 }
