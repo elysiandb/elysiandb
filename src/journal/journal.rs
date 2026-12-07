@@ -586,6 +586,7 @@ impl Journal {
                 let err: Arc<dyn StdError + Send + Sync> = Arc::from(e);
                 let mut st = self.mu.lock();
                 self.syncing_len.store(0, Ordering::SeqCst);
+                st.wrote = 0;
                 let mut again = kept;
                 again.append(&mut st.held);
                 st.held_len = 0;

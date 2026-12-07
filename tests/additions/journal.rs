@@ -1263,3 +1263,33 @@ fn shutdown_without_crash_recovery_writes_the_log_while_a_rewrite_sync_hangs() {
     fs.st.sync_release.store(true, Ordering::SeqCst);
     assert_ne!(res, Ok(true), "expected the shutdown to report an error");
 }
+
+#[test]
+fn shutdown_without_crash_recovery_keeps_the_log_across_storage_errors() {
+    let fs = FaultyFs::new();
+    let (_setup, _hooks) = storage_on(&fs, false);
+    for k in ["first", "second"] {
+        storage::put_key_value(k.as_bytes(), b"value").unwrap_or_else(|err| panic!("{err}"));
+    }
+
+    fs.st.sync_hold.store(true, Ordering::SeqCst);
+    storage::put_key_value(b"third", &vec![b'x'; 17 << 20]).unwrap_or_else(|err| panic!("{err}"));
+    wait_flag(&fs.st.sync_holding);
+    assert!(
+        fs.st.sync_holding.load(Ordering::SeqCst),
+        "the sync was not held"
+    );
+
+    fs.st.sync_holding.store(false, Ordering::SeqCst);
+    fs.st.slow_writes.store(true, Ordering::SeqCst);
+    fs.st.sync_stall.store(true, Ordering::SeqCst);
+    fs.st.sync_release.store(true, Ordering::SeqCst);
+    wait_for("the storage error", storage::refuses_deletes);
+    fs.st.sync_release.store(false, Ordering::SeqCst);
+
+    let res = shut_down(Duration::from_millis(100));
+    assert_logged(&log_folder(), &["first", "second", "third"]);
+    fs.st.slow_writes.store(false, Ordering::SeqCst);
+    fs.st.sync_release.store(true, Ordering::SeqCst);
+    assert_ne!(res, Ok(true), "expected the shutdown to report an error");
+}
