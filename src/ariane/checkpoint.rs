@@ -1357,12 +1357,9 @@ impl Engine {
         let cur = ent.root.load_full();
         cur.slots.pin_nodes(&noted.slots, pins);
         cur.ids.pin_nodes(&noted.ids, pins);
-        for (name, idx) in cur.indexes.iter() {
-            if !idx.ready || ent.backlog.is_running(name) {
-                continue;
-            }
-            if let Some(n) = noted.indexes.get(name) {
-                idx.tree.pin_nodes(n, pins);
+        for (name, n) in noted.indexes.iter() {
+            if cur.indexes.contains_key(name) {
+                cur.slots.pin_nodes(n, pins);
             }
         }
         self.stats

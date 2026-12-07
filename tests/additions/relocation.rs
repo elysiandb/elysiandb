@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, Weak, mpsc};
 
 use elysiandb::ariane::{
     self, Engine, INDEX_BITMAP, INDEX_COMPOSITE, INDEX_SORT, IRREGULAR_KEY, IndexSpec, Options,
@@ -16,6 +16,7 @@ use elysiandb::memory::{self, Level};
 use crate::tempdir::TempDir;
 
 const CLEANER: &str = "page-cleaner";
+const INDEXER: &str = "backlog";
 
 fn doc(id: &str, v: &str) -> Map {
     let mut m = Map::new();
@@ -92,9 +93,23 @@ struct LoadFs {
     locked: Arc<AtomicUsize>,
     churn: Arc<AtomicUsize>,
     hook: Arc<Mutex<Option<(i64, Hook)>>>,
+    gate: Arc<Mutex<Option<Gate>>>,
 }
 
+type Gate = (mpsc::SyncSender<()>, mpsc::Receiver<()>);
+
 impl LoadFs {
+    fn hold(&self) {
+        if std::thread::current().name() != Some(INDEXER) {
+            return;
+        }
+        let gate = self.gate.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some((held, release)) = gate {
+            let _ = held.send(());
+            let _ = release.recv_timeout(std::time::Duration::from_secs(60));
+        }
+    }
+
     fn note(&self) {
         if std::thread::current().name() != Some(CLEANER) || CHURNING.with(Cell::get) {
             return;
@@ -185,6 +200,7 @@ struct LoadFile {
 impl File for LoadFile {
     fn read_at(&self, buf: &mut [u8], off: u64) -> (usize, Option<FsError>) {
         if self.path.extension().is_some_and(|x| x == "pgs") {
+            self.fs.hold();
             self.fs.note();
         }
         self.file.read_at(buf, off)
@@ -713,5 +729,137 @@ fn a_batch_whose_pages_were_rewritten_does_not_end_the_relocation() {
             id(i)
         );
     }
+    e.close().unwrap_or_else(|err| panic!("{err}"));
+}
+
+#[test]
+fn an_index_that_ends_its_pass_during_the_relocation_is_not_read_under_the_lock() {
+    let _g = crate::serial();
+    let tmp = TempDir::new();
+    let fs = LoadFs::default();
+    let docs = 30_000;
+    let opts = options(tmp.path(), Arc::new(fs.clone()), 1 << 20);
+    let spec = IndexSpec::new(INDEX_SORT, "v");
+    let mut want = BTreeMap::new();
+    let e = open(&opts, &fs);
+    let value_of = |i: usize, round: usize| {
+        if round >= 1 && i < docs * 3 / 5 {
+            format!("z-{i:06}")
+        } else if round >= 1 && i.is_multiple_of(600) {
+            format!("v-{i:06}-b")
+        } else {
+            format!("v-{i:06}")
+        }
+    };
+    for round in 0..4 {
+        for start in (0..docs).step_by(500) {
+            e.update(|tx| {
+                tx.ensure_type(b"a");
+                for i in start..(start + 500).min(docs) {
+                    let key = id(i);
+                    let mut d = doc(&key, &value_of(i, round));
+                    d.insert("w".to_string(), Value::String(format!("w{round}")));
+                    tx.put(b"a", key.as_bytes(), &d)?;
+                }
+                Ok(())
+            })
+            .unwrap_or_else(|err| panic!("{err}"));
+        }
+        e.checkpoint().unwrap_or_else(|err| panic!("{err}"));
+        if round == 0 {
+            e.ensure_index(b"a", &spec);
+            assert!(
+                e.indexed_snapshot(b"a").index(&spec).is_some(),
+                "the index is not ready"
+            );
+            e.checkpoint().unwrap_or_else(|err| panic!("{err}"));
+        }
+    }
+    for i in 0..docs {
+        want.insert(i, Some(value_of(i, 3)));
+    }
+    e.update(|tx| {
+        for i in (0..docs).step_by(1000) {
+            let key = id(i);
+            let v = format!("{}-c", value_of(i, 3));
+            tx.put(b"a", key.as_bytes(), &doc(&key, &v))?;
+            want.insert(i, Some(v));
+        }
+        Ok(())
+    })
+    .unwrap_or_else(|err| panic!("{err}"));
+    e.checkpoint().unwrap_or_else(|err| panic!("{err}"));
+    e.close().unwrap_or_else(|err| panic!("{err}"));
+    let opts = Options {
+        background: true,
+        checkpoint_every: std::time::Duration::from_secs(3600),
+        ..opts
+    };
+
+    let e = open(&opts, &fs);
+    e.update(|tx| {
+        for i in 0..100 {
+            let key = id(i);
+            let v = match want.get(&i) {
+                Some(Some(v)) if i != 50 => v.clone(),
+                _ => format!("moved-{i}"),
+            };
+            tx.put(b"a", key.as_bytes(), &doc(&key, &v))?;
+        }
+        Ok(())
+    })
+    .unwrap_or_else(|err| panic!("{err}"));
+    for i in 0..100 {
+        if i == 50 || !matches!(want.get(&i), Some(Some(_))) {
+            want.insert(i, Some(format!("moved-{i}")));
+        }
+    }
+    assert!(
+        e.index_backlog_bytes() > 0,
+        "the index changes were not deferred"
+    );
+
+    let (held_tx, held_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    *fs.gate.lock().unwrap_or_else(|p| p.into_inner()) = Some((held_tx, release_rx));
+    held_rx
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .unwrap_or_else(|_| panic!("the index pass never read a page"));
+
+    let (_, start) = e.relocation_counters();
+    let hook: Hook = Box::new(move |e: &Arc<Engine>| {
+        let _ = release_tx.send(());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while e.index_backlog_bytes() > 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the index pass never ended"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    });
+    *fs.hook.lock().unwrap_or_else(|p| p.into_inner()) = Some((start + 1, hook));
+    fs.churn.store(docs, Ordering::SeqCst);
+    clean(&e);
+    fs.churn.store(0, Ordering::SeqCst);
+
+    assert!(
+        fs.hook.lock().unwrap_or_else(|p| p.into_inner()).is_none(),
+        "the index pass did not end during the relocation"
+    );
+    let (_, end) = e.relocation_counters();
+    assert!(end - start > 2, "only {} batches ran", end - start);
+    assert_eq!(
+        fs.locked.load(Ordering::SeqCst),
+        0,
+        "pages were loaded from the disk under the entity lock"
+    );
+    check_all("after cleaning", &e, &want);
+    let entries = e.indexed_snapshot(b"a").index(&spec).map(|v| v.len());
+    assert_eq!(entries, Some(docs as i64), "the index lost entries");
+    e.close().unwrap_or_else(|err| panic!("{err}"));
+
+    let e = open(&opts, &fs);
+    check_all("after a restart", &e, &want);
     e.close().unwrap_or_else(|err| panic!("{err}"));
 }
