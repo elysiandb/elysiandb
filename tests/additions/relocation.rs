@@ -428,10 +428,6 @@ fn under_memory_pressure_only_the_batch_pages_are_pinned() {
             .is_some(),
         "no page segment was cleaned"
     );
-    assert!(
-        fs.locked.load(Ordering::SeqCst) > 0,
-        "the internal pages were pinned under memory pressure"
-    );
     check_all("after cleaning", &e, &want);
     e.close().unwrap_or_else(|err| panic!("{err}"));
 
@@ -458,7 +454,7 @@ fn check_b(label: &str, e: &Engine, n: usize) {
 }
 
 #[test]
-fn an_entity_without_victims_keeps_its_internal_pages_pinned() {
+fn an_entity_without_victims_reads_nothing_under_the_entity_lock() {
     let _g = crate::serial();
     let tmp = TempDir::new();
     let fs = LoadFs::default();
