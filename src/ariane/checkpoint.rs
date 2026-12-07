@@ -1337,14 +1337,14 @@ impl Engine {
                     pins.drop_nodes();
                     nodes = false;
                 }
-                self.pin_victims(&ent, &mut noted, &mut pins);
-                let (moved, locked) = self.relocate_batch(&ent, victim, &pins);
+                let picked = self.pin_victims(&ent, &mut noted, &mut pins);
+                let (moved, locked) = self.relocate_batch(&ent, &noted, &pins);
                 cleaning.locked_ms += locked;
                 cleaning.locked_max_ms = cleaning.locked_max_ms.max(locked);
                 pins.clear_batch();
                 self.stats.relocation_batches.fetch_add(1, Ordering::SeqCst);
                 cleaning.relocated += moved;
-                if moved < RELOCATE_BATCH || self.closed.load(Ordering::SeqCst) {
+                if picked < RELOCATE_BATCH || self.closed.load(Ordering::SeqCst) {
                     break;
                 }
             }
@@ -1370,7 +1370,7 @@ impl Engine {
             .fetch_add(1, Ordering::SeqCst);
     }
 
-    fn pin_victims(&self, ent: &Arc<Entity>, noted: &mut EntityNotes, pins: &mut Pins) {
+    fn pin_victims(&self, ent: &Arc<Entity>, noted: &mut EntityNotes, pins: &mut Pins) -> usize {
         let cur = ent.root.load_full();
         let mut left = RELOCATE_BATCH;
         left -= cur.slots.pin_victims(&mut noted.slots, left, pins);
@@ -1383,14 +1383,11 @@ impl Engine {
                 left -= idx.tree.pin_victims(n, left, pins);
             }
         }
+
+        RELOCATE_BATCH - left
     }
 
-    fn relocate_batch(
-        &self,
-        ent: &Arc<Entity>,
-        victim: &dyn Fn(u64) -> bool,
-        pins: &Pins,
-    ) -> (usize, f64) {
+    fn relocate_batch(&self, ent: &Arc<Entity>, noted: &EntityNotes, pins: &Pins) -> (usize, f64) {
         let _g = ent.apply.lock();
         let held = Instant::now();
 
@@ -1399,25 +1396,23 @@ impl Engine {
 
         let mut nr = (*cur).clone();
         let mut moved = 0usize;
-        let mut relocate = |t: &Tree| -> Tree {
-            if moved >= RELOCATE_BATCH {
-                return t.clone();
-            }
-            let (out, n) =
-                t.with_token(Some(&tok))
-                    .relocate_pinned(victim, RELOCATE_BATCH - moved, pins);
-            moved += n;
+        let mut relocate = |t: &Tree, n: &Noted| -> Tree {
+            let (out, k) = t.with_token(Some(&tok)).relocate_noted(n, pins);
+            moved += k;
             out.with_token(None)
         };
 
-        nr.slots = relocate(&cur.slots);
-        nr.ids = relocate(&cur.ids);
+        nr.slots = relocate(&cur.slots, &noted.slots);
+        nr.ids = relocate(&cur.ids, &noted.ids);
         let mut indexes = (*cur.indexes).clone();
         for (name, idx) in cur.indexes.iter() {
-            if idx.ready && !ent.backlog.is_running(name) {
+            if !idx.ready || ent.backlog.is_running(name) {
+                continue;
+            }
+            if let Some(n) = noted.indexes.get(name) {
                 indexes.insert(
                     name.clone(),
-                    Index::ready(idx.spec.clone(), relocate(&idx.tree)),
+                    Index::ready(idx.spec.clone(), relocate(&idx.tree, n)),
                 );
             }
         }

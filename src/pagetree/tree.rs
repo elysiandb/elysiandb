@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use super::page::{
-    EDGE_BYTES, EDGE_ENTRIES, MAX_BYTES, MAX_ENTRIES, MIN_ENTRIES, Page, Ref, Token,
+    EDGE_BYTES, EDGE_ENTRIES, MAX_BYTES, MAX_ENTRIES, MIN_ENTRIES, Page, Ref, Token, compare_keys,
 };
 use crate::gocompat::errors::{self, BoxError};
 
@@ -47,7 +47,34 @@ impl Pins {
 #[derive(Default)]
 pub struct Noted {
     nodes: Vec<Arc<Ref>>,
-    victims: VecDeque<Arc<Ref>>,
+    victims: VecDeque<Marked>,
+    batch: Vec<Marked>,
+}
+
+struct Marked {
+    r: Arc<Ref>,
+    path: Vec<u64>,
+}
+
+impl Noted {
+    fn note(&mut self, r: &Arc<Ref>, path: &mut [(Arc<Ref>, bool)]) {
+        for (a, added) in path.iter_mut().rev() {
+            if *added {
+                break;
+            }
+            *added = true;
+            self.nodes.push(a.clone());
+        }
+        let ids = path
+            .iter()
+            .map(|(a, _)| a.id())
+            .filter(|&id| id != 0)
+            .collect();
+        self.victims.push_back(Marked {
+            r: r.clone(),
+            path: ids,
+        });
+    }
 }
 
 impl PageRef {
@@ -1103,29 +1130,11 @@ impl Tree {
             return noted;
         };
 
-        let height = self.noted_height(root, &mut noted.nodes);
-        self.preload_rec(root, height, &mut victim, &mut noted);
+        let height = self.height(root);
+        let mut path = Vec::new();
+        self.preload_rec(root, height, &mut victim, &mut path, &mut noted);
 
         noted
-    }
-
-    fn noted_height(&self, root: &Arc<Ref>, nodes: &mut Vec<Arc<Ref>>) -> usize {
-        let mut h = 1;
-        let mut p = self.fetch(root);
-        if p.leaf {
-            nodes.push(root.clone());
-        }
-        while !p.leaf {
-            let kid = p.kids[0].clone();
-            let next = self.fetch(&kid);
-            if next.leaf {
-                nodes.push(kid);
-            }
-            p = next;
-            h += 1;
-        }
-
-        h
     }
 
     fn preload_rec(
@@ -1133,26 +1142,26 @@ impl Tree {
         r: &Arc<Ref>,
         level: usize,
         victim: &mut dyn FnMut(u64) -> bool,
+        path: &mut Vec<(Arc<Ref>, bool)>,
         noted: &mut Noted,
     ) {
         let id = r.id();
-        let is_victim = id != 0 && victim(id);
-        if level == 1 {
-            if is_victim {
+        if id != 0 && victim(id) {
+            if level == 1 {
                 drop(self.fetch(r));
-                noted.victims.push_back(r.clone());
             }
+            noted.note(r, path);
+        }
+        if level == 1 {
             return;
         }
 
-        if is_victim {
-            noted.victims.push_back(r.clone());
-        }
-        noted.nodes.push(r.clone());
         let p = self.fetch(r);
+        path.push((r.clone(), false));
         for kid in &p.kids {
-            self.preload_rec(kid, level - 1, victim, noted);
+            self.preload_rec(kid, level - 1, victim, path, noted);
         }
+        path.pop();
     }
 
     pub fn pin_nodes(&self, noted: &Noted, pins: &mut Pins) {
@@ -1168,35 +1177,25 @@ impl Tree {
     }
 
     pub fn pin_victims(&self, noted: &mut Noted, limit: usize, pins: &mut Pins) -> usize {
+        noted.batch.clear();
         let mut n = 0;
         while n < limit {
-            let Some(r) = noted.victims.pop_front() else {
+            let Some(v) = noted.victims.pop_front() else {
                 break;
             };
-            let id = r.id();
+            let id = v.r.id();
             if id != 0 && !pins.batch.contains_key(&id) {
                 let p = match pins.nodes.get(&id) {
                     Some(p) => p.clone(),
-                    None => self.fetch(&r).into_arc(),
+                    None => self.fetch(&v.r).into_arc(),
                 };
                 pins.batch.insert(id, p);
             }
+            noted.batch.push(v);
             n += 1;
         }
 
         n
-    }
-
-    fn height_pinned(&self, root: &Arc<Ref>, pins: &Pins) -> usize {
-        let mut h = 1;
-        let mut p = self.fetch_pinned(root, pins);
-        while !p.leaf {
-            let next = self.fetch_pinned(&p.kids[0], pins);
-            p = next;
-            h += 1;
-        }
-
-        h
     }
 
     fn fetch_pinned(&self, r: &Arc<Ref>, pins: &Pins) -> PageRef {
@@ -1211,24 +1210,15 @@ impl Tree {
         }
     }
 
-    pub fn relocate(&self, victim: impl FnMut(u64) -> bool, limit: usize) -> (Tree, usize) {
-        self.relocate_pinned(victim, limit, &Pins::default())
-    }
-
-    pub fn relocate_pinned(
-        &self,
-        mut victim: impl FnMut(u64) -> bool,
-        limit: usize,
-        pins: &Pins,
-    ) -> (Tree, usize) {
+    pub fn relocate(&self, mut victim: impl FnMut(u64) -> bool, limit: usize) -> (Tree, usize) {
         let Some(root) = &self.root else {
             return (self.clone(), 0);
         };
 
         let mut moved = 0;
         let mut t = self.clone();
-        let height = self.height_pinned(root, pins);
-        t.root = Some(self.relocate_rec(root, height, &mut victim, &mut moved, limit, pins));
+        let height = self.height(root);
+        t.root = Some(self.relocate_rec(root, height, &mut victim, &mut moved, limit));
 
         (t, moved)
     }
@@ -1240,14 +1230,13 @@ impl Tree {
         victim: &mut dyn FnMut(u64) -> bool,
         moved: &mut usize,
         limit: usize,
-        pins: &Pins,
     ) -> Arc<Ref> {
         let is_victim = r.id() != 0 && victim(r.id()) && *moved < limit;
         if level == 1 && !is_victim {
             return r.clone();
         }
 
-        let p = self.fetch_pinned(r, pins);
+        let p = self.fetch(r);
         let kids = if level > 1 {
             p.kids.clone()
         } else {
@@ -1261,7 +1250,7 @@ impl Tree {
         }
 
         for (i, kid) in kids.iter().enumerate() {
-            let nk = self.relocate_rec(kid, level - 1, victim, moved, limit, pins);
+            let nk = self.relocate_rec(kid, level - 1, victim, moved, limit);
             if Arc::ptr_eq(&nk, kid) {
                 continue;
             }
@@ -1279,6 +1268,126 @@ impl Tree {
             None => r.clone(),
         }
     }
+
+    pub fn relocate_noted(&self, noted: &Noted, pins: &Pins) -> (Tree, usize) {
+        let Some(root) = &self.root else {
+            return (self.clone(), 0);
+        };
+
+        let mut targets = Vec::with_capacity(noted.batch.len());
+        for v in &noted.batch {
+            let Some(p) = pins.get(&v.r) else {
+                continue;
+            };
+            let key = if p.is_empty() {
+                Vec::new()
+            } else {
+                p.min_key().to_vec()
+            };
+            targets.push(Target {
+                id: v.r.id(),
+                key,
+                path: &v.path,
+            });
+        }
+        targets.sort_by(|a, b| compare_keys(&a.key, &b.key));
+        let targets: Vec<&Target<'_>> = targets.iter().filter(|t| leads(root, t)).collect();
+        if targets.is_empty() {
+            return (self.clone(), 0);
+        }
+
+        let mut moved = 0;
+        let mut t = self.clone();
+        t.root = Some(self.restrict_rec(root, &targets, &mut moved, pins));
+
+        (t, moved)
+    }
+
+    fn restrict_rec(
+        &self,
+        r: &Arc<Ref>,
+        targets: &[&Target<'_>],
+        moved: &mut usize,
+        pins: &Pins,
+    ) -> Arc<Ref> {
+        let id = r.id();
+        let is_victim = id != 0 && targets.iter().any(|t| t.id == id);
+
+        let p = self.fetch_pinned(r, pins);
+        let mut routes: Vec<(usize, &Target<'_>)> = Vec::new();
+        if !p.leaf {
+            for &t in targets {
+                if let Some(i) = route(&p, t) {
+                    routes.push((i, t));
+                }
+            }
+            routes.sort_by_key(|&(i, _)| i);
+        }
+        if !is_victim && routes.is_empty() {
+            return r.clone();
+        }
+
+        let kids: Vec<(usize, Arc<Ref>)> = routes
+            .iter()
+            .map(|&(i, _)| i)
+            .collect::<std::collections::BTreeSet<usize>>()
+            .into_iter()
+            .map(|i| (i, p.kids[i].clone()))
+            .collect();
+        let mut pending = Some(p);
+        let mut c = None;
+        if is_victim {
+            c = pending.take().map(|p| self.own(r, p));
+            *moved += 1;
+        }
+
+        for (i, kid) in &kids {
+            let group: Vec<&Target<'_>> = routes
+                .iter()
+                .filter(|&&(j, _)| j == *i)
+                .map(|&(_, t)| t)
+                .collect();
+            let nk = self.restrict_rec(kid, &group, moved, pins);
+            if Arc::ptr_eq(&nk, kid) {
+                continue;
+            }
+            if c.is_none() {
+                c = pending.take().map(|p| self.own(r, p));
+            }
+            if let Some(c) = c.as_mut() {
+                c.page().kids[*i] = nk;
+            }
+        }
+        drop(pending);
+
+        match c {
+            Some(c) => c.finish(),
+            None => r.clone(),
+        }
+    }
+}
+
+struct Target<'a> {
+    id: u64,
+    key: Vec<u8>,
+    path: &'a [u64],
+}
+
+fn leads(kid: &Arc<Ref>, t: &Target<'_>) -> bool {
+    let id = kid.id();
+    id == 0 || id == t.id || t.path.contains(&id)
+}
+
+fn route(p: &Page, t: &Target<'_>) -> Option<usize> {
+    let i = p.child_index(&t.key);
+    if leads(&p.kids[i], t) {
+        return Some(i);
+    }
+
+    p.kids.iter().position(|k| {
+        let id = k.id();
+        id != 0 && (id == t.id || t.path.contains(&id))
+    })
 }
 
 fn for_each_dirty(r: &Arc<Ref>, f: &mut DirtyVisit<'_>) -> Result<(), BoxError> {

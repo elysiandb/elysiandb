@@ -519,7 +519,7 @@ impl Page {
     }
 }
 
-fn compare_keys(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+pub(super) fn compare_keys(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
     if a.len() == 4 && b.len() == 4 {
         let x = u32::from_be_bytes([a[0], a[1], a[2], a[3]]);
         let y = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
