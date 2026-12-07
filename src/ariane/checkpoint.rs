@@ -16,7 +16,7 @@ use crate::hash::crc32c;
 use crate::journal::{Location, Position};
 use crate::json_struct;
 use crate::log;
-use crate::pagetree::{Ref, Token, Tree};
+use crate::pagetree::{Noted, Pins, Ref, Token, Tree};
 use crate::sync::MutexGuard;
 
 use super::engine::{ENGINE_LOG, Engine, MANIFEST_FILE};
@@ -1311,18 +1311,23 @@ impl Engine {
         for ent in self.all_entities() {
             let start = Instant::now();
             let cur = ent.root.load_full();
-            cur.slots.preload(victim);
-            cur.ids.preload(victim);
-            for idx in cur.indexes.values() {
+            let mut noted = EntityNotes {
+                slots: cur.slots.preload(victim),
+                ids: cur.ids.preload(victim),
+                indexes: BTreeMap::new(),
+            };
+            for (name, idx) in cur.indexes.iter() {
                 if idx.ready {
-                    idx.tree.preload(victim);
+                    noted.indexes.insert(name.clone(), idx.tree.preload(victim));
                 }
             }
             cleaning.preload_ms += log::since(start);
 
             let start = Instant::now();
             loop {
-                let moved = self.relocate_batch(&ent, victim);
+                let pins = self.pin_batch(&ent, &mut noted);
+                let moved = self.relocate_batch(&ent, victim, &pins);
+                drop(pins);
                 cleaning.relocated += moved;
                 if moved < RELOCATE_BATCH || self.closed.load(Ordering::SeqCst) {
                     break;
@@ -1332,7 +1337,30 @@ impl Engine {
         }
     }
 
-    fn relocate_batch(&self, ent: &Arc<Entity>, victim: &dyn Fn(u64) -> bool) -> usize {
+    fn pin_batch(&self, ent: &Arc<Entity>, noted: &mut EntityNotes) -> Pins {
+        let cur = ent.root.load_full();
+        let mut pins = Pins::default();
+        let mut left = RELOCATE_BATCH;
+        left -= cur.slots.pin_noted(&mut noted.slots, left, &mut pins);
+        left -= cur.ids.pin_noted(&mut noted.ids, left, &mut pins);
+        for (name, idx) in cur.indexes.iter() {
+            if !idx.ready || ent.backlog.is_running(name) {
+                continue;
+            }
+            if let Some(n) = noted.indexes.get_mut(name) {
+                left -= idx.tree.pin_noted(n, left, &mut pins);
+            }
+        }
+
+        pins
+    }
+
+    fn relocate_batch(
+        &self,
+        ent: &Arc<Entity>,
+        victim: &dyn Fn(u64) -> bool,
+        pins: &Pins,
+    ) -> usize {
         let _g = ent.apply.lock();
 
         let cur = ent.root.load_full();
@@ -1344,9 +1372,9 @@ impl Engine {
             if moved >= RELOCATE_BATCH {
                 return t.clone();
             }
-            let (out, n) = t
-                .with_token(Some(&tok))
-                .relocate(victim, RELOCATE_BATCH - moved);
+            let (out, n) =
+                t.with_token(Some(&tok))
+                    .relocate_pinned(victim, RELOCATE_BATCH - moved, pins);
             moved += n;
             out.with_token(None)
         };
@@ -1396,6 +1424,12 @@ impl Engine {
     pub(crate) fn dir_path(&self) -> std::path::PathBuf {
         self.folder().to_path_buf()
     }
+}
+
+struct EntityNotes {
+    slots: Noted,
+    ids: Noted,
+    indexes: BTreeMap<Vec<u8>, Noted>,
 }
 
 #[derive(Default)]

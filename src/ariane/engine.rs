@@ -908,6 +908,12 @@ impl Engine {
         }
     }
 
+    #[doc(hidden)]
+    pub fn entity_lock_held(&self, name: &[u8]) -> bool {
+        self.entity(name, false)
+            .is_some_and(|ent| ent.apply.try_lock().is_none())
+    }
+
     pub fn checkpoints_stopped(&self) -> bool {
         self.sync_stopped.load(Ordering::SeqCst)
     }

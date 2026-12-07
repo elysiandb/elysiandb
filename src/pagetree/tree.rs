@@ -1,3 +1,4 @@
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::ops::Deref;
 use std::panic::panic_any;
@@ -18,6 +19,27 @@ pub trait Loader: Send + Sync {
 }
 
 pub struct PageRef(Arc<Page>);
+
+#[derive(Default)]
+pub struct Pins {
+    pages: HashMap<u64, Arc<Page>>,
+}
+
+impl Pins {
+    fn get(&self, r: &Arc<Ref>) -> Option<Arc<Page>> {
+        let id = r.id();
+        if id == 0 {
+            return None;
+        }
+        self.pages.get(&id).cloned()
+    }
+}
+
+#[derive(Default)]
+pub struct Noted {
+    nodes: Vec<Arc<Ref>>,
+    victims: VecDeque<Arc<Ref>>,
+}
 
 impl PageRef {
     pub fn into_arc(self) -> Arc<Page> {
@@ -1066,38 +1088,135 @@ impl Tree {
         true
     }
 
-    pub fn preload(&self, mut victim: impl FnMut(u64) -> bool) {
+    pub fn preload(&self, mut victim: impl FnMut(u64) -> bool) -> Noted {
+        let mut noted = Noted::default();
         let Some(root) = &self.root else {
-            return;
+            return noted;
         };
 
-        self.preload_rec(root, self.height(root), &mut victim);
+        let height = self.noted_height(root, &mut noted.nodes);
+        self.preload_rec(root, height, &mut victim, &mut noted);
+
+        noted
     }
 
-    fn preload_rec(&self, r: &Arc<Ref>, level: usize, victim: &mut dyn FnMut(u64) -> bool) {
+    fn noted_height(&self, root: &Arc<Ref>, nodes: &mut Vec<Arc<Ref>>) -> usize {
+        let mut h = 1;
+        let mut p = self.fetch(root);
+        if p.leaf {
+            nodes.push(root.clone());
+        }
+        while !p.leaf {
+            let kid = p.kids[0].clone();
+            let next = self.fetch(&kid);
+            if next.leaf {
+                nodes.push(kid);
+            }
+            p = next;
+            h += 1;
+        }
+
+        h
+    }
+
+    fn preload_rec(
+        &self,
+        r: &Arc<Ref>,
+        level: usize,
+        victim: &mut dyn FnMut(u64) -> bool,
+        noted: &mut Noted,
+    ) {
+        let id = r.id();
+        let is_victim = id != 0 && victim(id);
         if level == 1 {
-            let id = r.id();
-            if id != 0 && victim(id) {
+            if is_victim {
                 drop(self.fetch(r));
+                noted.victims.push_back(r.clone());
             }
             return;
         }
 
+        if is_victim {
+            noted.victims.push_back(r.clone());
+        }
+        noted.nodes.push(r.clone());
         let p = self.fetch(r);
         for kid in &p.kids {
-            self.preload_rec(kid, level - 1, victim);
+            self.preload_rec(kid, level - 1, victim, noted);
         }
     }
 
-    pub fn relocate(&self, mut victim: impl FnMut(u64) -> bool, limit: usize) -> (Tree, usize) {
+    pub fn pin_noted(&self, noted: &mut Noted, limit: usize, pins: &mut Pins) -> usize {
+        if limit == 0 {
+            return 0;
+        }
+        for r in &noted.nodes {
+            self.pin(r, pins);
+        }
+
+        let mut n = 0;
+        while n < limit {
+            let Some(r) = noted.victims.pop_front() else {
+                break;
+            };
+            self.pin(&r, pins);
+            n += 1;
+        }
+
+        n
+    }
+
+    fn pin(&self, r: &Arc<Ref>, pins: &mut Pins) {
+        let id = r.id();
+        if id == 0 || pins.pages.contains_key(&id) {
+            return;
+        }
+        let p = self.fetch(r).into_arc();
+        pins.pages.insert(id, p);
+    }
+
+    fn height_pinned(&self, root: &Arc<Ref>, pins: &Pins) -> usize {
+        let mut h = 1;
+        let mut p = self.fetch_pinned(root, pins);
+        while !p.leaf {
+            let next = self.fetch_pinned(&p.kids[0], pins);
+            p = next;
+            h += 1;
+        }
+
+        h
+    }
+
+    fn fetch_pinned(&self, r: &Arc<Ref>, pins: &Pins) -> PageRef {
+        match pins.get(r) {
+            Some(p) => {
+                if !r.hot.load(Ordering::Relaxed) {
+                    r.hot.store(true, Ordering::Relaxed);
+                }
+                PageRef(p)
+            }
+            None => self.fetch(r),
+        }
+    }
+
+    pub fn relocate(&self, victim: impl FnMut(u64) -> bool, limit: usize) -> (Tree, usize) {
+        self.relocate_pinned(victim, limit, &Pins::default())
+    }
+
+    pub fn relocate_pinned(
+        &self,
+        mut victim: impl FnMut(u64) -> bool,
+        limit: usize,
+        pins: &Pins,
+    ) -> (Tree, usize) {
         let Some(root) = &self.root else {
             return (self.clone(), 0);
         };
 
         let mut moved = 0;
         let mut t = self.clone();
-        let height = self.height(root);
-        t.root = Some(self.relocate_rec(root, height, &mut victim, &mut moved, limit));
+        let height = self.height_pinned(root, pins);
+        t.root = Some(self.relocate_rec(root, height, &mut victim, &mut moved, limit, pins));
 
         (t, moved)
     }
@@ -1109,13 +1228,14 @@ impl Tree {
         victim: &mut dyn FnMut(u64) -> bool,
         moved: &mut usize,
         limit: usize,
+        pins: &Pins,
     ) -> Arc<Ref> {
         let is_victim = r.id() != 0 && victim(r.id()) && *moved < limit;
         if level == 1 && !is_victim {
             return r.clone();
         }
 
-        let p = self.fetch(r);
+        let p = self.fetch_pinned(r, pins);
         let kids = if level > 1 {
             p.kids.clone()
         } else {
@@ -1129,7 +1249,7 @@ impl Tree {
         }
 
         for (i, kid) in kids.iter().enumerate() {
-            let nk = self.relocate_rec(kid, level - 1, victim, moved, limit);
+            let nk = self.relocate_rec(kid, level - 1, victim, moved, limit, pins);
             if Arc::ptr_eq(&nk, kid) {
                 continue;
             }
