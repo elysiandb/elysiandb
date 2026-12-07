@@ -1340,11 +1340,11 @@ impl Engine {
 
     fn pin_batch(&self, ent: &Arc<Entity>, noted: &mut EntityNotes) -> Pins {
         let victims = noted.victims();
-        if victims == 0 {
+        let nodes = memory::current() == Level::Normal;
+        if victims == 0 && !nodes {
             return Pins::default();
         }
 
-        let nodes = memory::current() == Level::Normal;
         let mut want = victims.min(RELOCATE_BATCH);
         if nodes {
             want += noted.nodes();

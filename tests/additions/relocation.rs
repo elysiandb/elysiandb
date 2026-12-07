@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -75,27 +76,46 @@ fn open(opts: &Options, fs: &LoadFs) -> Arc<Engine> {
     e
 }
 
+thread_local! {
+    static CHURNING: Cell<bool> = const { Cell::new(false) };
+}
+
 #[derive(Clone, Default)]
 struct LoadFs {
     engine: Arc<Mutex<Weak<Engine>>>,
     loads: Arc<AtomicUsize>,
     locked: Arc<AtomicUsize>,
+    churn: Arc<AtomicUsize>,
 }
 
 impl LoadFs {
     fn note(&self) {
-        if std::thread::current().name() != Some(CLEANER) {
+        if std::thread::current().name() != Some(CLEANER) || CHURNING.with(Cell::get) {
             return;
         }
         self.loads.fetch_add(1, Ordering::SeqCst);
-        let e = self
+        let Some(e) = self
             .engine
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .upgrade();
-        if e.is_some_and(|e| e.entity_lock_held(b"a")) {
+            .upgrade()
+        else {
+            return;
+        };
+        if e.entity_lock_held(b"a") || e.entity_lock_held(b"b") {
             self.locked.fetch_add(1, Ordering::SeqCst);
+            return;
         }
+        let churn = self.churn.load(Ordering::SeqCst);
+        if churn == 0 {
+            return;
+        }
+        CHURNING.with(|c| c.set(true));
+        for k in 0..4 {
+            let i = (self.loads.load(Ordering::SeqCst) * 31 + k * 977) % churn;
+            let _ = e.snapshot(b"a").get(id(i).as_bytes());
+        }
+        CHURNING.with(|c| c.set(false));
     }
 }
 
@@ -175,9 +195,25 @@ fn cold_entity(
     fs: &LoadFs,
     docs: usize,
     segment: i64,
+    quiet: usize,
 ) -> (Options, BTreeMap<usize, Option<String>>) {
     let opts = options(tmp.path(), Arc::new(fs.clone()), segment);
     let e = open(&opts, fs);
+    for start in (0..quiet).step_by(50) {
+        e.update(|tx| {
+            tx.ensure_type(b"b");
+            for i in start..(start + 50).min(quiet) {
+                let key = id(i);
+                tx.put(b"b", key.as_bytes(), &doc(&key, &format!("b-{i}")))?;
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|err| panic!("{err}"));
+    }
+    if quiet > 0 {
+        e.close().unwrap_or_else(|err| panic!("{err}"));
+    }
+    let e = if quiet > 0 { open(&opts, fs) } else { e };
     e.ensure_index(b"a", &IndexSpec::new(INDEX_SORT, "v"));
     let mut want = BTreeMap::new();
     for round in 0..4 {
@@ -224,7 +260,7 @@ fn relocation_loads_no_page_under_the_entity_lock() {
     let _g = crate::serial();
     let tmp = TempDir::new();
     let fs = LoadFs::default();
-    let (opts, want) = cold_entity(&tmp, &fs, 600, 32 << 10);
+    let (opts, want) = cold_entity(&tmp, &fs, 600, 32 << 10, 0);
 
     let e = open(&opts, &fs);
     let before = e.page_stats().loads;
@@ -253,7 +289,7 @@ fn writes_and_deletes_during_relocation_keep_every_document() {
     let _g = crate::serial();
     let tmp = TempDir::new();
     let fs = LoadFs::default();
-    let (opts, mut want) = cold_entity(&tmp, &fs, 600, 32 << 10);
+    let (opts, mut want) = cold_entity(&tmp, &fs, 600, 32 << 10, 0);
 
     let e = open(&opts, &fs);
     let before = page_segments(tmp.path());
@@ -311,7 +347,7 @@ fn relocation_over_several_batches_loads_no_page_under_the_entity_lock() {
     let _g = crate::serial();
     let tmp = TempDir::new();
     let fs = LoadFs::default();
-    let (opts, want) = cold_entity(&tmp, &fs, 12_000, 1 << 20);
+    let (opts, want) = cold_entity(&tmp, &fs, 12_000, 1 << 20, 0);
 
     let e = open(&opts, &fs);
     let before = page_segments(tmp.path());
@@ -337,18 +373,21 @@ fn relocation_over_several_batches_loads_no_page_under_the_entity_lock() {
     e.close().unwrap_or_else(|err| panic!("{err}"));
 }
 
-struct Pressure;
+struct Pressure {
+    before: Level,
+}
 
 impl Pressure {
     fn high() -> Pressure {
+        let before = memory::current();
         memory::set_level(Level::High);
-        Pressure
+        Pressure { before }
     }
 }
 
 impl Drop for Pressure {
     fn drop(&mut self) {
-        memory::set_level(Level::Normal);
+        memory::set_level(self.before);
     }
 }
 
@@ -357,7 +396,7 @@ fn under_memory_pressure_only_the_batch_pages_are_pinned() {
     let _g = crate::serial();
     let tmp = TempDir::new();
     let fs = LoadFs::default();
-    let (opts, want) = cold_entity(&tmp, &fs, 12_000, 1 << 20);
+    let (opts, want) = cold_entity(&tmp, &fs, 12_000, 1 << 20, 0);
 
     let e = open(&opts, &fs);
     let before = page_segments(tmp.path());
@@ -382,5 +421,59 @@ fn under_memory_pressure_only_the_batch_pages_are_pinned() {
 
     let e = open(&opts, &fs);
     check_all("after a restart", &e, &want);
+    e.close().unwrap_or_else(|err| panic!("{err}"));
+}
+
+fn value_b(e: &Engine, i: usize) -> Option<String> {
+    let d = e.snapshot(b"b").get(id(i).as_bytes())?;
+    let m = d.decode().unwrap_or_else(|err| panic!("{err}"));
+    m.get("v").and_then(Value::as_str).map(str::to_string)
+}
+
+fn check_b(label: &str, e: &Engine, n: usize) {
+    for i in 0..n {
+        assert_eq!(
+            value_b(e, i).as_deref(),
+            Some(format!("b-{i}").as_str()),
+            "{label}: document {} of b is wrong",
+            id(i)
+        );
+    }
+}
+
+#[test]
+fn an_entity_without_victims_keeps_its_internal_pages_pinned() {
+    let _g = crate::serial();
+    let tmp = TempDir::new();
+    let fs = LoadFs::default();
+    let (opts, want) = cold_entity(&tmp, &fs, 12_000, 1 << 20, 12_000);
+    let quiet = 12_000;
+
+    let e = open(&opts, &fs);
+    let before = page_segments(tmp.path());
+    assert_eq!(value_b(&e, 0).as_deref(), Some("b-0"));
+    fs.churn.store(12_000, Ordering::SeqCst);
+    clean(&e);
+    fs.churn.store(0, Ordering::SeqCst);
+
+    assert!(
+        before
+            .difference(&page_segments(tmp.path()))
+            .next()
+            .is_some(),
+        "no page segment was cleaned"
+    );
+    assert_eq!(
+        fs.locked.load(Ordering::SeqCst),
+        0,
+        "pages were loaded from the disk under an entity lock"
+    );
+    check_all("after cleaning", &e, &want);
+    check_b("after cleaning", &e, quiet);
+    e.close().unwrap_or_else(|err| panic!("{err}"));
+
+    let e = open(&opts, &fs);
+    check_all("after a restart", &e, &want);
+    check_b("after a restart", &e, quiet);
     e.close().unwrap_or_else(|err| panic!("{err}"));
 }
