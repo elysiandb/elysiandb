@@ -270,6 +270,10 @@ fn test_a_response_read_while_the_access_rules_change_is_not_kept() {
 }
 
 fn list_as(user: &str) -> usize {
+    listed_as(user).0
+}
+
+fn listed_as(user: &str) -> (usize, bool) {
     let mut req = Request::new();
     req.set_request_uri("/api/items");
     req.header.set_method("GET");
@@ -278,10 +282,12 @@ fn list_as(user: &str) -> usize {
     ctx.set_param("entity", "items");
     ctx.set_user_value(security::USERNAME_KEY, user.as_bytes().to_vec());
     http_api::list_controller(&mut ctx);
-    match json::unmarshal_value(ctx.response.body_bytes()) {
+    let hit = ctx.response.header.peek("X-Elysian-Cache") == b"HIT";
+    let len = match json::unmarshal_value(ctx.response.body_bytes()) {
         Ok(Value::Array(ref a)) => a.len(),
         _ => usize::MAX,
-    }
+    };
+    (len, hit)
 }
 
 fn access(read_all: bool) -> Map {
@@ -422,4 +428,40 @@ fn test_a_cached_list_follows_a_change_of_the_access_rules() {
         expected(k),
         "the last list ignores the last rules"
     );
+}
+
+#[test]
+fn test_a_cached_list_follows_a_change_of_the_access_rules_alone() {
+    let _s = crate::hook::setup_with(|cfg| {
+        cfg.api.cache.enabled = true;
+        cfg.api.hooks.enabled = false;
+        cfg.security.authentication.enabled = true;
+        cfg.security.authentication.mode = "user".to_string();
+    });
+    api::index::register();
+    cache::init_cache(GoDuration(30 * GoDuration::SECOND.0));
+
+    for i in 0..LISTED {
+        let owner = if i == 0 { "u" } else { "someone" };
+        let mut d = obj(vec![
+            ("id", text(&format!("i{i}"))),
+            ("_elysiandb_core_username", text(owner)),
+        ]);
+        assert!(api::write_entity(b"items", &mut d).is_empty());
+    }
+
+    for round in 0..8 {
+        let read_all = round % 2 == 0;
+        let expected = if read_all { LISTED } else { 1 };
+        assert!(api::write_entity(ACL_ENTITY, &mut access(read_all)).is_empty());
+
+        let (first, _) = listed_as("u");
+        assert_eq!(
+            first, expected,
+            "round {round}: the list ignores the access rules just changed"
+        );
+        let (again, hit) = listed_as("u");
+        assert_eq!(again, expected, "round {round}: the cached list is wrong");
+        assert!(hit, "round {round}: the list was not served from the cache");
+    }
 }

@@ -2753,13 +2753,87 @@ Run tests:
 make test
 ```
 
-Run performance benchmarks:
+Run the TCP benchmark:
 
 ```bash
 make tcp_benchmark
-make http_benchmark # requires installing k6
-make api_benchmark # requires installing k6
 ```
+
+### Benchmarks
+
+`elysian_k6.js` benchmarks the HTTP API, key-value routes included (`/kv`), with [k6](https://k6.io). It does not cover the TCP protocol. Requests are sent at a fixed arrival rate (`constant-arrival-rate`), whatever the latency of the server, so a slow server does not slow the load down: requests k6 could not send in time are counted in `dropped_iterations`.
+
+Run it against a server of its own, on a data folder used for nothing else: it empties and refills the entities `bench_docs` and `bench_docs_writes` and the keys `bench-kv-*`.
+
+A run has two phases:
+
+1. **Seed** (`make http_benchmark_seed`): empties the two entities, loads `DOCS` documents of about `DOC_BYTES` bytes into `bench_docs` with the ids `doc-00000000` onwards, sets `KV_KEYS` keys of `KV_BYTES` bytes, then calls `POST /save`. Every document and value is derived from `SEED` and its number alone, so the same parameters always load the same data.
+2. **Run** (`make http_benchmark_run`): checks that `bench_docs` holds `DOCS` documents, empties `bench_docs_writes`, sends the list query of the benchmark until its indexes exist (the filter on `category`, the sort on `score`, and from 4,096 documents the composite index of both), waits until `GET /monitoring/details` shows them `ready`, calls `POST /save`, then runs the scenarios one after the other.
+
+`make http_benchmark` runs both. A second run on the same data needs only the run phase: writes go to `bench_docs_writes`, which the run phase empties, and the other writes rewrite documents and keys with their seeded content.
+
+| Scenario | Requests |
+| -------- | -------- |
+| `read_by_id` | `GET /api/bench_docs/<id>` |
+| `write_1kb` | `POST /api/bench_docs_writes` with one new document of `DOC_BYTES` bytes |
+| `mix_95_5` | `GET /api/bench_docs/<id>`, and for `MIX_WRITE_PERCENT` % of the requests (5 by default) `PUT /api/bench_docs/<id>` with the seeded document |
+| `list_filter_sort` | `GET /api/bench_docs?filter[category][eq]=<category>&sort[score]=desc&limit=20&offset=<0 to 80>` |
+| `kv_get_set` | `GET /kv/<key>`, and for `KV_SET_PERCENT` % of the requests (50 by default) `PUT /kv/<key>` with the seeded value |
+
+Ids, categories, pages and keys are drawn from `SEED` and the number of the request. Each scenario runs a warm-up of `WARMUP` seconds, then a measured window of `DURATION` seconds, with `PAUSE` seconds between windows. Only the measured windows are reported. With the defaults, the run phase lasts about 8 minutes, plus the wait for the indexes; the seed phase depends on `DOCS` and on the machine.
+
+Parameters are environment variables, or `make` variables:
+
+| Variable | Default | Meaning |
+| -------- | ------- | ------- |
+| `BASE_URL` | `http://127.0.0.1:8089` | Address of the server |
+| `AUTH_TOKEN` | | Token, for `token` authentication |
+| `AUTH_BASIC` | | `user:password` of an admin account, for `basic` authentication. `user` mode is not supported |
+| `SEED` | `42` | Seed of the data and of the requests |
+| `DOCS` | `1000000` | Documents of `bench_docs` |
+| `DOC_BYTES` | `1024` | Size of a document in JSON |
+| `CATEGORIES` | `1000` | Distinct values of `category` |
+| `KV_KEYS` | `100000` | Keys set by the seed phase |
+| `KV_BYTES` | `1024` | Size of a value |
+| `SCENARIOS` | all | Comma-separated scenarios to run |
+| `RATE` | | Requests per second of every scenario |
+| `RATE_READ`, `RATE_WRITE`, `RATE_MIX`, `RATE_LIST`, `RATE_KV` | `5000`, `1000`, `4000`, `1000`, `5000` | Requests per second of one scenario, over `RATE` |
+| `STEPS`, `STEPS_<SCENARIO>` | | Comma-separated rates, for example `STEPS_LIST_FILTER_SORT=250,500,1000`: the scenario runs a warm-up and a measured window at each rate, and each rate is reported on its own. Every step adds `WARMUP + DURATION + 2 × PAUSE` seconds |
+| `WARMUP` | `30` | Seconds of warm-up before each measured window, `0` for none |
+| `DURATION` | `60` | Seconds of each measured window |
+| `PAUSE` | `5` | Seconds between windows, during which the requests still running finish |
+| `PRE_VUS`, `MAX_VUS` | `50`, `1000` | Virtual users k6 starts with, and may grow to, to keep the rate |
+| `LIST_LIMIT`, `LIST_PAGES` | `20`, `5` | Page size and number of pages of the list scenario |
+| `MIX_WRITE_PERCENT`, `KV_SET_PERCENT` | `5`, `50` | Share of writes of `mix_95_5` and of sets of `kv_get_set` |
+| `INDEX_TIMEOUT` | `600` | Seconds to wait for the indexes before the run stops |
+| `SEED_BATCH`, `SEED_PARALLEL` | `500`, `8` | Documents per request and requests at a time during the seed phase |
+| `DURABILITY`, `CACHE`, `CONFIG_LABEL` | `unknown`, `unknown`, empty | Labels of the server settings in use, copied into the results. The script does not change the server: set `store.durability`, `store.crashRecovery.enabled` and `api.cache.enabled` in its configuration, and name them here |
+| `OUT` | `bench-result.json` | File of the results |
+
+`DOCS` and `SEED` must be the same in both phases. To reproduce a run, start a server on an empty data folder with the configuration to measure, then:
+
+```bash
+make http_benchmark BASE_URL=http://127.0.0.1:8089 AUTH_TOKEN=my-secret-token DURABILITY=fsync CACHE=off OUT=fsync-nocache.json
+```
+
+To measure another configuration on the same data, restart the server with it on the same folder and run only the run phase:
+
+```bash
+make http_benchmark_run BASE_URL=http://127.0.0.1:8089 AUTH_TOKEN=my-secret-token DURABILITY=default CACHE=on OUT=default-cache.json
+```
+
+The results file (`format`: `elysiandb-k6-bench/1`) holds the parameters, the labels, the server version and the indexes found before the measure, then one entry per measured window in `scenarios`:
+
+| Field | Meaning |
+| ----- | ------- |
+| `scenario`, `target_rps`, `measured_seconds` | The scenario, its rate and the length of its window |
+| `requests`, `throughput_rps` | Answers received in the window, and that number divided by its length |
+| `p50_ms`, `p95_ms`, `p99_ms`, `max_ms`, `avg_ms` | Latency of these answers, in milliseconds |
+| `error_rate` | Share of answers with an error status, from `0` to `1` |
+| `dropped_iterations` | Requests k6 could not send in time. Above `0`, the window did not hold its rate: raise `MAX_VUS`, or lower the rate |
+| `ops` | For `mix_95_5` (`read`, `write`) and `kv_get_set` (`get`, `set`), the same counts and latencies per kind of request |
+
+k6 also prints these numbers as a table at the end of the run. Run k6 on the same machine as the server only when that is the setup to measure: both then share the CPUs.
 
 ---
 

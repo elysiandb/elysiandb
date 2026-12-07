@@ -51,7 +51,7 @@ Please open an issue first so we can discuss it together.
    ```bash
    make test
    ```
-5. Bench (optional): see README (k6 for HTTP, built‑in TCP bench).
+5. Bench (optional): see the Benchmarks section of `docs/index.md` (k6 for HTTP, built‑in TCP bench).
 
 ---
 
