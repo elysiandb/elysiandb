@@ -107,9 +107,21 @@ pub fn spawn(
     folder: &Path,
     admin_password: Option<&str>,
 ) -> Arc<Server> {
+    spawn_with(binary, config, port, folder, admin_password, &[])
+}
+
+pub fn spawn_with(
+    binary: &str,
+    config: &Path,
+    port: u16,
+    folder: &Path,
+    admin_password: Option<&str>,
+    env: &[(&str, &str)],
+) -> Arc<Server> {
     let output = ServerLog::default();
 
     let mut cmd = Command::new(binary);
+    cmd.envs(env.iter().copied());
     cmd.arg("--config")
         .arg(config)
         .stdin(Stdio::null())

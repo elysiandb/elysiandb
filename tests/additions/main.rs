@@ -1,5 +1,9 @@
+#[path = "../support/http.rs"]
+mod http;
 #[path = "../internal/durable_test/memfs_test.rs"]
 mod memfs;
+#[path = "../support/process.rs"]
+mod process;
 #[path = "../internal/tempdir.rs"]
 mod tempdir;
 
@@ -25,6 +29,7 @@ mod ids;
 mod journal;
 mod limits;
 mod overload;
+mod overload_process;
 mod page_sync;
 mod pages;
 mod ready;
