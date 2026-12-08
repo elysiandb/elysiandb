@@ -178,7 +178,7 @@ impl Engine {
                     || self.log_since_checkpoint() >= self.forced_checkpoint_log()))
         {
             *compacted = false;
-            let res = self.checkpoint_with(volume);
+            let res = self.settled_checkpoint(volume);
             self.report_checkpoint(&res);
             if let Err(err) = res
                 && !self.page_sync_waiting()
@@ -191,6 +191,12 @@ impl Engine {
         }
 
         self.write_ahead_if_due()
+    }
+
+    #[doc(hidden)]
+    pub fn settled_checkpoint(&self, volume: bool) -> Result<(), BoxError> {
+        self.settle_backlogs();
+        self.checkpoint_with(volume)
     }
 
     fn report_checkpoint(&self, res: &Result<(), BoxError>) {

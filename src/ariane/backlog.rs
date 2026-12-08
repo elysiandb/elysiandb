@@ -29,6 +29,39 @@ pub const BACKLOG_TICK: Duration = Duration::from_millis(100);
 pub const BACKLOG_OP_OVERHEAD: i64 = 48;
 pub const BACKLOG_MAX_WAIT: Duration = Duration::from_secs(30);
 pub const BACKLOG_WAIT_POLL: Duration = Duration::from_millis(10);
+pub const BACKLOG_PASS_SHARE: i64 = 16;
+
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct Pending {
+    pub bytes: i64,
+    pub idle: bool,
+}
+
+#[doc(hidden)]
+pub fn backlog_passes(pending: &[Pending], total: i64, limit: i64) -> Vec<usize> {
+    let share = limit / BACKLOG_PASS_SHARE;
+    let mut picked: Vec<usize> = Vec::new();
+    let mut left = total;
+    for (i, p) in pending.iter().enumerate() {
+        if p.idle || p.bytes >= share {
+            picked.push(i);
+            left -= p.bytes;
+        }
+    }
+
+    let mut rest: Vec<usize> = (0..pending.len()).filter(|i| !picked.contains(i)).collect();
+    rest.sort_by_key(|&i| std::cmp::Reverse(pending[i].bytes));
+    for i in rest {
+        if left < limit {
+            break;
+        }
+        picked.push(i);
+        left -= pending[i].bytes;
+    }
+
+    picked
+}
 
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -549,30 +582,32 @@ impl Engine {
 
     pub(crate) fn drain_backlogs(&self) {
         let idle_since = now_nanos() - BACKLOG_IDLE_AFTER.as_nanos() as i64;
-        let mut largest: Option<Arc<Entity>> = None;
-        let mut largest_bytes = 0i64;
+        let mut ents: Vec<Arc<Entity>> = Vec::new();
+        let mut pending: Vec<Pending> = Vec::new();
         for ent in self.all_entities() {
             let b = &ent.backlog;
             if b.pending.load(Ordering::SeqCst) == 0 {
                 continue;
             }
 
-            if b.last_op.load(Ordering::SeqCst) <= idle_since {
-                self.run_index_pass(&ent);
-                continue;
-            }
-
-            let size = b.mu.lock().bytes;
-            if size > largest_bytes {
-                largest_bytes = size;
-                largest = Some(ent.clone());
-            }
+            pending.push(Pending {
+                bytes: b.mu.lock().bytes,
+                idle: b.last_op.load(Ordering::SeqCst) <= idle_since,
+            });
+            ents.push(ent);
         }
 
-        if let Some(ent) = largest
-            && self.backlog_bytes.load(Ordering::SeqCst) >= self.backlog_limit()
-        {
-            self.run_index_pass(&ent);
+        let total = self.backlog_bytes.load(Ordering::SeqCst);
+        for i in backlog_passes(&pending, total, self.backlog_limit()) {
+            self.run_index_pass(&ents[i]);
+        }
+    }
+
+    pub(crate) fn settle_backlogs(&self) {
+        for ent in self.all_entities() {
+            if ent.backlog.pending.load(Ordering::SeqCst) > 0 {
+                self.run_index_pass(&ent);
+            }
         }
     }
 

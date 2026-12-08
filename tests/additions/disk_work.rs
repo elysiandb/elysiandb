@@ -1,13 +1,17 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use elysiandb::ariane::{self, Engine, Options};
+use elysiandb::ariane::{self, Engine, INDEX_SORT, IndexSpec, Options};
 use elysiandb::gocompat::json::{Map, Value};
 use elysiandb::gocompat::rand::{self, Rand};
 use elysiandb::journal;
 use elysiandb::pagetree::{Ref, Token, Tree, encode};
 
+use elysiandb::durable::Fs;
+
+use crate::memfs::{MemFs, new_mem_fs};
 use crate::tempdir::TempDir;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -322,4 +326,316 @@ fn new_ids_take_the_next_sequence_and_known_ids_keep_theirs() {
     let e = ariane::open(options(tmp.path())).unwrap_or_else(|err| panic!("{err}"));
     check_model("after a checkpoint and a restart", &e, &m);
     e.abandon();
+}
+
+fn pending(bytes: i64, idle: bool) -> ariane::Pending {
+    ariane::Pending { bytes, idle }
+}
+
+#[test]
+fn every_entity_with_a_large_enough_queue_gets_a_pass() {
+    let limit = 1600;
+    let share = limit / ariane::BACKLOG_PASS_SHARE;
+    let list = [
+        pending(share, false),
+        pending(share - 1, false),
+        pending(1, true),
+        pending(3 * share, false),
+    ];
+    let total: i64 = list.iter().map(|p| p.bytes).sum();
+    assert_eq!(ariane::backlog_passes(&list, total, limit), vec![0, 2, 3]);
+    assert!(ariane::backlog_passes(&[pending(share - 1, false)], share - 1, limit).is_empty());
+}
+
+#[test]
+fn passes_continue_on_the_largest_queues_until_under_the_limit() {
+    let limit = 1600;
+    let share = limit / ariane::BACKLOG_PASS_SHARE;
+    let list = [
+        pending(share - 1, false),
+        pending(share - 2, false),
+        pending(share - 3, false),
+    ];
+    assert_eq!(ariane::backlog_passes(&list, limit, limit), vec![0]);
+    assert_eq!(
+        ariane::backlog_passes(&list, limit + share, limit),
+        vec![0, 1]
+    );
+    assert!(ariane::backlog_passes(&list, limit - 1, limit).is_empty());
+}
+
+fn index_entries(snap: &ariane::Snapshot, spec: &IndexSpec) -> Vec<(Vec<u8>, u32)> {
+    let view = snap
+        .index(spec)
+        .unwrap_or_else(|| panic!("the index is not ready"));
+    let mut out = Vec::new();
+    view.scan_prefix(b"", |k, seq| {
+        out.push((k.to_vec(), seq));
+        true
+    });
+    out
+}
+
+fn bulk(e: &Engine, entity: &[u8], start: usize, n: usize) {
+    e.update(|tx| {
+        tx.ensure_type(entity);
+        for i in start..start + n {
+            let mut d = Map::new();
+            d.insert(
+                "n".to_string(),
+                Value::String(format!("{:016x}", i * 7919 % 1013)),
+            );
+            tx.put(
+                entity,
+                &key((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
+                &d,
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap_or_else(|err| panic!("{err}"));
+}
+
+#[test]
+fn a_maintenance_checkpoint_writes_indexes_settled_and_ready() {
+    let _serial = crate::serial();
+    let tmp = TempDir::new();
+    let spec = IndexSpec::new(INDEX_SORT, "n");
+    let opts = Options {
+        background: true,
+        dirty_flush_bytes: 1 << 30,
+        ..options(tmp.path())
+    };
+    let entities: [&[u8]; 2] = [b"x", b"y"];
+
+    let e = ariane::open(opts.clone()).unwrap_or_else(|err| panic!("{err}"));
+    for ent in entities {
+        bulk(&e, ent, 0, 100);
+        e.ensure_index(ent, &spec);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while e.indexed_snapshot(ent).index(&spec).is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the index never became ready"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    for ent in entities {
+        bulk(&e, ent, 100, 400);
+    }
+    assert!(
+        e.index_backlog_bytes() > 0,
+        "bulk writes queue their index work"
+    );
+    e.settled_checkpoint(true)
+        .unwrap_or_else(|err| panic!("{err}"));
+    let want: Vec<Vec<(Vec<u8>, u32)>> = entities
+        .iter()
+        .map(|ent| index_entries(&e.indexed_snapshot(ent), &spec))
+        .collect();
+    for ent in entities {
+        bulk(&e, ent, 500, 100);
+    }
+    let after: Vec<Vec<(Vec<u8>, u32)>> = entities
+        .iter()
+        .map(|ent| index_entries(&e.indexed_snapshot(ent), &spec))
+        .collect();
+    e.abandon();
+
+    let e = ariane::open(opts).unwrap_or_else(|err| panic!("{err}"));
+    for (i, ent) in entities.iter().enumerate() {
+        let snap = e.snapshot(ent);
+        assert!(
+            !snap.index_dormant(&spec),
+            "the index of {} is dormant after a crash",
+            String::from_utf8_lossy(ent)
+        );
+        assert_eq!(want[i].len(), 500);
+        let got = index_entries(&e.indexed_snapshot(ent), &spec);
+        assert_eq!(got, after[i], "index after the crash and the replay");
+    }
+    e.abandon();
+}
+
+const CRASH_ROUNDS: usize = 6;
+const CRASH_BATCH: usize = 70;
+
+fn crash_options(dir: &Path, fs: &MemFs) -> Options {
+    let fs: Arc<dyn Fs> = Arc::new(fs.clone());
+    Options {
+        folder: dir.to_path_buf(),
+        shards: 4,
+        durability: journal::Mode::Sync,
+        segment_size: 16 << 10,
+        page_cache_bytes: 16 << 10,
+        page_segment_size: 32 << 10,
+        cache_bytes: 8 << 10,
+        dirty_flush_bytes: 1 << 30,
+        background: true,
+        fs: Some(fs),
+        ..Options::default()
+    }
+}
+
+#[derive(Clone, Default)]
+struct Acked {
+    docs: BTreeMap<Vec<u8>, String>,
+    pending: BTreeMap<Vec<u8>, String>,
+}
+
+fn crash_workload(e: &Engine, l: &mut Acked) {
+    let spec = IndexSpec::new(INDEX_SORT, "n");
+    for round in 0..CRASH_ROUNDS {
+        let mut batch = Vec::new();
+        for i in 0..CRASH_BATCH {
+            let n = round * CRASH_BATCH + i;
+            let k = key((n as u64 % 300).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            batch.push((k, format!("{:08x}", n * 7919 % 4093)));
+        }
+        batch.sort();
+        batch.dedup_by(|a, b| a.0 == b.0);
+        for (k, v) in &batch {
+            l.pending.insert(k.clone(), v.clone());
+        }
+        let res = e.update(|tx| {
+            tx.ensure_type(ENTITY);
+            for (k, v) in &batch {
+                let mut d = Map::new();
+                d.insert("n".to_string(), Value::String(v.clone()));
+                tx.put(ENTITY, k, &d)?;
+            }
+            Ok(())
+        });
+        if res.is_err() {
+            return;
+        }
+        for (k, v) in batch {
+            l.pending.remove(&k);
+            l.docs.insert(k, v);
+        }
+        if round == 0 {
+            e.ensure_index(ENTITY, &spec);
+            let _ = e.indexed_snapshot(ENTITY);
+        }
+        if round % 2 == 1 && e.settled_checkpoint(true).is_err() {
+            return;
+        }
+    }
+}
+
+fn check_acked(label: &str, e: &Engine, l: &Acked) {
+    let spec = IndexSpec::new(INDEX_SORT, "n");
+    let snap = e.indexed_snapshot(ENTITY);
+    let mut by_seq: BTreeMap<u32, String> = BTreeMap::new();
+    for (k, want) in &l.docs {
+        let d = snap
+            .get(k)
+            .unwrap_or_else(|| panic!("{label}: acknowledged document missing"));
+        let m = d.decode().unwrap_or_else(|err| panic!("{label}: {err}"));
+        let got = m
+            .get("n")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            got == *want || l.pending.get(k) == Some(&got),
+            "{label}: document is {got}, acknowledged {want}"
+        );
+    }
+    snap.ascend(0, |d| {
+        let m = d.decode().unwrap_or_else(|err| panic!("{label}: {err}"));
+        let n = m.get("n").and_then(Value::as_str).unwrap_or_default();
+        by_seq.insert(d.seq(), n.to_string());
+        true
+    });
+    assert!(
+        !label.starts_with("clean") || snap.index(&spec).is_some(),
+        "{label}: the index is not ready"
+    );
+    let Some(view) = snap.index(&spec) else {
+        assert!(
+            snap.index_dormant(&spec) || !snap.has_index(&spec),
+            "{label}: the index is neither ready nor dormant"
+        );
+        return;
+    };
+    let mut seen = 0;
+    view.scan_prefix(b"", |k, seq| {
+        let n = by_seq
+            .get(&seq)
+            .unwrap_or_else(|| panic!("{label}: the index points to a missing document"));
+        assert!(
+            k.windows(n.len()).any(|w| w == n.as_bytes()),
+            "{label}: the index key does not hold the document value"
+        );
+        seen += 1;
+        true
+    });
+    assert_eq!(seen, by_seq.len(), "{label}: index entries");
+}
+
+fn crash_run(dir: &Path, crash_at: i64) -> (MemFs, Acked) {
+    let fs = new_mem_fs();
+    fs.set_crash_at(crash_at);
+    let Ok(e) = ariane::open(crash_options(dir, &fs)) else {
+        assert!(crash_at > 0, "the engine does not open");
+        return (fs, Acked::default());
+    };
+    let mut l = Acked::default();
+    let finished = AtomicBool::new(false);
+    std::thread::scope(|sc| {
+        let h = sc.spawn(|| {
+            crash_workload(&e, &mut l);
+            finished.store(true, Ordering::SeqCst);
+        });
+        while !finished.load(Ordering::SeqCst) {
+            if fs.down().wait_timeout(std::time::Duration::from_millis(2)) {
+                break;
+            }
+        }
+        if !finished.load(Ordering::SeqCst) {
+            e.abandon();
+        }
+        if let Err(payload) = h.join()
+            && !fs.down().is_stopped()
+        {
+            std::panic::resume_unwind(payload);
+        }
+    });
+    e.abandon();
+    (fs, l)
+}
+
+fn reopen(label: &str, dir: &Path, image: &MemFs, l: &Acked) {
+    let e = ariane::open(crash_options(dir, image))
+        .unwrap_or_else(|err| panic!("{label}: cannot start after the crash: {err}"));
+    check_acked(label, &e, l);
+    e.abandon();
+}
+
+#[test]
+fn crash_points_around_settled_checkpoints_keep_documents_and_indexes() {
+    let _serial = crate::serial();
+    let tmp = TempDir::new();
+    let dir = tmp.path();
+    let (clean, acked) = crash_run(dir, 0);
+    assert_eq!(acked.docs.len(), 300);
+    reopen("clean run", dir, &clean.after_process_crash(), &acked);
+    let total = clean.ops();
+    for crash_at in 1..=total {
+        let (fs, l) = crash_run(dir, crash_at);
+        reopen(
+            &format!("power cut at operation {crash_at}/{total}"),
+            dir,
+            &fs.after_power_loss(),
+            &l,
+        );
+        reopen(
+            &format!("process crash at operation {crash_at}/{total}"),
+            dir,
+            &fs.after_process_crash(),
+            &l,
+        );
+    }
 }

@@ -28,7 +28,10 @@ pub use advisor::{
     PRESSURE_SWEEPS,
 };
 pub use ahead::{AHEAD_PASS_SPACING, AHEAD_SLICE_BYTES};
-pub use backlog::{BULK_BATCH_RECORDS, IndexOp, OpKind, apply_ops, change_ops};
+pub use backlog::{
+    BACKLOG_PASS_SHARE, BULK_BATCH_RECORDS, IndexOp, OpKind, Pending, apply_ops, backlog_passes,
+    change_ops,
+};
 pub use bitmap::{bitmap_key, posting_count};
 pub use build::{INDEX_IDLE_AFTER, SMALL_ENTITY_DOCS};
 pub use changes::stamp_slot;
