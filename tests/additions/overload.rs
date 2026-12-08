@@ -648,13 +648,23 @@ fn test_only_document_reads_are_dropped_when_their_client_left() {
     }
 }
 
-fn method_of(raw: &[u8]) -> &[u8] {
+fn request_line(raw: &[u8]) -> (&[u8], &[u8]) {
     let line = raw
         .split(|&c| c == b'\n')
         .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
         .find(|l| !l.is_empty())
         .unwrap_or_default();
-    line.split(|&c| c == b' ').next().unwrap_or_default()
+    let method = line.split(|&c| c == b' ').next().unwrap_or_default();
+    let after = line.get(method.len() + 1..).unwrap_or_default();
+    let target = match after.iter().rposition(|&c| c == b' ') {
+        Some(i) => &after[..i],
+        None => after,
+    };
+    let path = target
+        .split(|&c| c == b'?' || c == b'#')
+        .next()
+        .unwrap_or_default();
+    (method, path)
 }
 
 #[test]
@@ -692,11 +702,14 @@ fn test_malformed_request_bytes_never_make_the_abandon_check_panic_or_drop_a_wri
         }
         let dropped = stops_when_abandoned(&raw);
         if dropped {
-            let method = method_of(&raw);
+            let (method, path) = request_line(&raw);
             assert!(
                 method == b"GET" || method == b"HEAD" || method == b"POST",
                 "{raw:?}"
             );
+            if method == b"POST" {
+                assert!(path.ends_with(b"/api/query"), "{raw:?}");
+            }
         }
     }
     assert!(!stops_when_abandoned(&vec![b'/'; 1 << 16]));

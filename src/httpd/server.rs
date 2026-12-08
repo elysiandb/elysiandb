@@ -1991,22 +1991,22 @@ mod shed_tests {
         (st, peer)
     }
 
-    #[test]
-    fn test_a_refusal_that_cannot_be_sent_at_once_is_sent_whole_before_the_close() {
+    fn serving() -> (Server, std::thread::JoinHandle<io::Result<()>>) {
         let mut cfg = ServerConfig::new(handler(|_| {}));
         cfg.workers = 1;
         let server = Server::new(cfg);
         let ln = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let serving = server.clone();
-        let thread = std::thread::spawn(move || serving.serve(ln));
-        let inner = server.inner.clone();
+        let running = server.clone();
+        let thread = std::thread::spawn(move || running.serve(ln));
         let deadline = Instant::now() + Duration::from_secs(10);
-        while inner.poller.lock().is_none() {
+        while server.inner.poller.lock().is_none() {
             assert!(Instant::now() < deadline, "the poller starts");
             std::thread::sleep(Duration::from_millis(1));
         }
+        (server, thread)
+    }
 
-        let (st, mut peer) = pair();
+    fn fill(st: &ConnState) -> usize {
         let chunk = [b'x'; 64 << 10];
         let mut filler = 0;
         loop {
@@ -2019,16 +2019,46 @@ mod shed_tests {
                 }
             }
             if filler == before {
-                break;
+                return filler;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        inner.open.fetch_add(1, Ordering::SeqCst);
-        inner.shed(st, None);
+    }
+
+    fn pending(inner: &ServerInner) -> (usize, i64) {
+        let total = inner.pending_bytes.lock();
+        (total.bytes, total.writes)
+    }
+
+    fn refused_and_pending(inner: &ServerInner) -> (TcpStream, usize) {
+        for _ in 0..10 {
+            let (st, peer) = pair();
+            let filler = fill(&st);
+            inner.open.fetch_add(1, Ordering::SeqCst);
+            inner.shed(st, None);
+            if pending(inner).1 == 1 {
+                return (peer, filler);
+            }
+            drop(peer);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while pending(inner) != (0, 0) {
+                assert!(Instant::now() < deadline, "the refusal ends");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        panic!("the refusal never had to wait for the socket");
+    }
+
+    #[test]
+    fn test_a_refusal_that_cannot_be_sent_at_once_is_sent_whole_before_the_close() {
+        let (server, thread) = serving();
+        let inner = server.inner.clone();
+        let (mut peer, filler) = refused_and_pending(&inner);
 
         let mut all = Vec::new();
         peer.read_to_end(&mut all)
             .expect("the whole answer, then the close");
+        assert_eq!(pending(&inner), (0, 0));
         assert!(all.len() > filler);
         assert!(all[..filler].iter().all(|&b| b == b'x'));
         let answer = String::from_utf8_lossy(&all[filler..]);
@@ -2037,6 +2067,32 @@ mod shed_tests {
             "{answer}"
         );
         assert!(answer.ends_with(MSG_SERVER_BUSY), "{answer}");
+
+        let _ = server.shutdown_with_timeout(Duration::from_secs(5));
+        let _ = thread.join();
+    }
+
+    #[test]
+    fn test_a_refusal_still_unsent_at_its_deadline_is_dropped_while_the_peer_reads_slowly() {
+        let (server, thread) = serving();
+        let inner = server.inner.clone();
+        let (mut peer, _) = refused_and_pending(&inner);
+
+        let reading = Arc::new(AtomicBool::new(true));
+        let still = reading.clone();
+        let reader = std::thread::spawn(move || {
+            let mut b = [0u8; 1];
+            while still.load(Ordering::SeqCst) && peer.read(&mut b).is_ok_and(|n| n == 1) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pending(&inner) != (0, 0) {
+            assert!(Instant::now() < deadline, "the refusal is dropped");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        reading.store(false, Ordering::SeqCst);
+        let _ = reader.join();
 
         let _ = server.shutdown_with_timeout(Duration::from_secs(5));
         let _ = thread.join();
