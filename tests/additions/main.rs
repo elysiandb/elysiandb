@@ -28,6 +28,7 @@ mod page_sync;
 mod pages;
 mod ready;
 mod relocation;
+mod request_bodies;
 mod restore;
 mod restricted_walk;
 mod schema;
