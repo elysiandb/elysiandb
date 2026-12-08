@@ -107,9 +107,9 @@ impl Shedding {
         fresh
     }
 
-    fn left(&mut self, now: Instant, timed: bool) {
+    fn left(&mut self, now: Instant) {
         self.arrivals.pop_front();
-        self.assess(now, timed);
+        self.assess(now, false);
     }
 }
 
@@ -120,7 +120,6 @@ struct State {
     idle_reserve: usize,
     closed: bool,
     shedding: Shedding,
-    timed: bool,
 }
 
 struct Shared {
@@ -178,7 +177,6 @@ impl Pool {
                 idle_reserve: 0,
                 closed: false,
                 shedding: Shedding::default(),
-                timed: false,
             }),
             wake: (0..workers).map(|_| Condvar::new()).collect(),
             watch: Condvar::new(),
@@ -280,9 +278,7 @@ impl Pool {
         wrap: impl FnOnce(T) -> Job,
     ) -> Result<(), (T, Option<Overload>)> {
         let mut st = self.shared.state.lock();
-        let timed = expires.is_some();
-        st.timed = timed;
-        let fresh = st.shedding.assess(at, timed);
+        let fresh = st.shedding.assess(at, expires.is_some());
         let full = st.shedding.arrivals.len()
             >= self.ordinary.max(1).saturating_mul(HTTP_QUEUE_PER_WORKER);
         if st.shedding.active || full {
@@ -344,8 +340,7 @@ fn run(shared: &Shared, slot: Option<usize>) {
                 if let Some(w) = st.ordinary.pop_front() {
                     let now = Instant::now();
                     if w.http {
-                        let timed = st.timed;
-                        st.shedding.left(now, timed);
+                        st.shedding.left(now);
                     }
                     let expired = w.expires.is_some_and(|at| at <= now);
                     break (w.job, expired);
@@ -363,8 +358,7 @@ fn run(shared: &Shared, slot: Option<usize>) {
                 && let Some(w) = st.ordinary.pop_front()
             {
                 if w.http {
-                    let timed = st.timed;
-                    st.shedding.left(now, timed);
+                    st.shedding.left(now);
                 }
                 break (w.job, true);
             }
@@ -433,6 +427,19 @@ mod shedding_tests {
     fn offer(pool: &Pool, at: Instant) -> Result<(), Option<Overload>> {
         let expires = Some(at + Duration::from_secs(60));
         pool.submit_http((), at, expires, noop).map_err(|(_, o)| o)
+    }
+
+    #[test]
+    fn test_an_episode_opened_as_a_request_leaves_is_still_reported() {
+        let mut s = Shedding::default();
+        let t0 = Instant::now();
+        s.arrivals.push_back(t0);
+        s.arrivals.push_back(t0 + 300 * MS);
+        s.assess(t0 + 300 * MS, true);
+        s.left(t0 + 1400 * MS);
+        let t = t0 + 1500 * MS;
+        let fresh = s.assess(t, true);
+        assert!(s.refused(t) || fresh);
     }
 
     #[test]
