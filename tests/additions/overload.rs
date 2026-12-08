@@ -14,7 +14,7 @@ use elysiandb::httpd::{
 use elysiandb::log::{self, Options};
 use elysiandb::metrics::counters::{C_HTTP, C_HTTP5XX, C_REQUESTS_ABANDONED, COUNTERS};
 use elysiandb::sync::Mutex;
-use elysiandb::transport::http::api::left_before_work;
+use elysiandb::transport::http::api::{left_before_work, stops_when_abandoned};
 
 const QUEUE: usize = 64;
 const SHED_LINE: &str = "http requests shed, worker queue overloaded";
@@ -644,10 +644,96 @@ fn test_only_document_reads_are_dropped_when_their_client_left() {
         ("", false),
     ] {
         let raw = format!("{request}\r\nHost: h\r\n\r\n");
-        assert_eq!(
-            elysiandb::transport::http::api::stops_when_abandoned(raw.as_bytes()),
-            dropped,
-            "{request}"
-        );
+        assert_eq!(stops_when_abandoned(raw.as_bytes()), dropped, "{request}");
     }
+}
+
+fn method_of(raw: &[u8]) -> &[u8] {
+    let line = raw
+        .split(|&c| c == b'\n')
+        .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
+        .find(|l| !l.is_empty())
+        .unwrap_or_default();
+    line.split(|&c| c == b' ').next().unwrap_or_default()
+}
+
+#[test]
+fn test_malformed_request_bytes_never_make_the_abandon_check_panic_or_drop_a_write() {
+    const PIECES: [&[u8]; 16] = [
+        b"GET",
+        b"HEAD",
+        b"POST",
+        b"PUT",
+        b"DELETE",
+        b" ",
+        b"/",
+        b"/api/",
+        b"/api/query",
+        b"books",
+        b"\r\n",
+        b"\n",
+        b"?#",
+        b"//h",
+        b"\x00\xff",
+        b"HTTP/1.1",
+    ];
+    let mut seed: u64 = 0x2440_2440;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for _ in 0..20_000 {
+        let parts = next() % 12;
+        let mut raw = Vec::new();
+        for _ in 0..parts {
+            raw.extend_from_slice(PIECES[(next() % 16) as usize]);
+        }
+        let dropped = stops_when_abandoned(&raw);
+        if dropped {
+            let method = method_of(&raw);
+            assert!(
+                method == b"GET" || method == b"HEAD" || method == b"POST",
+                "{raw:?}"
+            );
+        }
+    }
+    assert!(!stops_when_abandoned(&vec![b'/'; 1 << 16]));
+    assert!(!stops_when_abandoned(&vec![b' '; 1 << 16]));
+    assert!(!stops_when_abandoned(&vec![b'\n'; 1 << 16]));
+}
+
+#[test]
+fn test_a_malformed_read_whose_client_left_is_answered_instead_of_dropped() {
+    let _setup = crate::hook::setup_with(|cfg| {
+        cfg.security.authentication.enabled = false;
+    });
+    let s = api_server();
+    let valid = "GET /api/books HTTP/1.1\r\nHost: h\r\n\r\n";
+    let malformed = "GET /api/books HTTP/1.1\r\nHost hh\r\n\r\n";
+    assert_eq!(valid.len(), malformed.len());
+    let mut conn = s.connect();
+    conn.write_all(valid.as_bytes())
+        .expect("send the first request");
+    let first = read_reply(&mut conn);
+    assert_eq!(first.status(), "HTTP/1.1 200 OK");
+
+    let _block = s.block("/block");
+    conn.write_all(malformed.as_bytes())
+        .expect("send the malformed request");
+    conn.shutdown(Shutdown::Write)
+        .expect("close the sending side");
+    s.wait_queued(1);
+    std::thread::sleep(Duration::from_millis(50));
+
+    s.gates.release("/block");
+    let answer = read_all(&mut conn);
+    assert!(answer.starts_with("HTTP/1.1 400 "), "{answer}");
+}
+
+fn read_all(conn: &mut TcpStream) -> String {
+    let mut out = Vec::new();
+    let _ = conn.read_to_end(&mut out);
+    String::from_utf8_lossy(&out).into_owned()
 }
