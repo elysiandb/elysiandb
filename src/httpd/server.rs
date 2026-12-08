@@ -19,7 +19,7 @@ use super::intake::{Chunks, Stage, Verdict, with_scratch};
 use super::listener::{Wait, WakePipe, configure_accepted, wait_readable};
 use super::poller::{Host, Interest, Parked, Poller};
 use super::request::{DEFAULT_MAX_REQUEST_BODY_SIZE, HeadError, RequestError, quiet_io};
-use super::workers::{Pool, PoolView, RESERVE_WORKERS, Turn, pool, started_pool};
+use super::workers::{Overload, Pool, PoolView, RESERVE_WORKERS, Turn, pool, started_pool};
 use crate::kv;
 use crate::log::{self, Logger, Throttle, for_component};
 use crate::metrics::{self, PathTimes};
@@ -29,6 +29,7 @@ pub type Handler = Arc<dyn Fn(&mut RequestCtx) + Send + Sync>;
 pub type HeaderReceived = fn(&mut RequestHeader) -> RequestConfig;
 pub type Reserved = fn(&RequestHeader) -> bool;
 pub type PathObserver = Arc<dyn Fn(&PathTimes) + Send + Sync>;
+pub type Abandoned = fn(&ConnHandle, &[u8]) -> bool;
 
 pub const DEFAULT_CONCURRENCY: usize = 256 * 1024;
 pub const MSG_TOO_MANY_CONNECTIONS: &str = "too many connections";
@@ -46,6 +47,7 @@ const ACCEPT_RETRY_MAX: Duration = Duration::from_secs(1);
 const ADMISSION_QUEUE_PER_PERMIT: usize = 64;
 const ADMISSION_QUEUE_BYTES: usize = 64 << 20;
 const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+const ABANDON_PROBE_AFTER: Duration = Duration::from_millis(10);
 
 static ACCEPT_THROTTLE: Throttle = Throttle::new(Duration::from_secs(60));
 
@@ -96,6 +98,8 @@ pub struct ServerConfig {
     pub max_request_body_size: usize,
     pub max_pending_write_bytes: usize,
     pub observe_path: Option<PathObserver>,
+    pub refused: Option<fn()>,
+    pub abandoned: Option<Abandoned>,
 }
 
 impl ServerConfig {
@@ -117,6 +121,8 @@ impl ServerConfig {
             max_request_body_size: DEFAULT_MAX_REQUEST_BODY_SIZE,
             max_pending_write_bytes: DEFAULT_MAX_PENDING_WRITE_BYTES,
             observe_path: None,
+            refused: None,
+            abandoned: None,
         }
     }
 }
@@ -606,7 +612,11 @@ impl Host<ConnState> for ServerInner {
             return;
         }
         st.stage = Stage::Ready;
-        self.dispatch(st, poller_now());
+        self.phases
+            .poller
+            .dispatched
+            .fetch_add(1, Ordering::Relaxed);
+        self.submit_conn(st, poller_now(), false);
     }
 
     fn drained(&self, st: ConnState) {
@@ -972,6 +982,7 @@ impl ServerInner {
         let open = self.open.fetch_add(1, Ordering::SeqCst) + 1;
         if usize::try_from(open).unwrap_or(0) > self.concurrency() {
             self.open.fetch_sub(1, Ordering::SeqCst);
+            self.count_refusal();
             self.write_fast_error(&stream, 503, MSG_TOO_MANY_CONNECTIONS);
             drop(stream);
             let mut last = self.last_overflow_log.lock();
@@ -1055,12 +1066,12 @@ impl ServerInner {
             .poller
             .dispatched
             .fetch_add(1, Ordering::Relaxed);
-        self.submit_conn(st, now);
+        self.submit_conn(st, now, true);
     }
 
     fn requeue(self: &Arc<Self>, st: ConnState) {
         self.phases.workers.requeued.fetch_add(1, Ordering::Relaxed);
-        self.submit_conn(st, Instant::now());
+        self.submit_conn(st, Instant::now(), true);
     }
 
     fn admission_permits(&self, admission: Admission) -> usize {
@@ -1204,7 +1215,7 @@ impl ServerInner {
         crate::sync::spawn("http-gate", move || watch_admissions(&gate, &server));
     }
 
-    fn submit_conn(self: &Arc<Self>, mut st: ConnState, now: Instant) {
+    fn submit_conn(self: &Arc<Self>, mut st: ConnState, now: Instant, bounded: bool) {
         let server = self.clone();
         let reserved = st.reserved;
         st.queued_at = Some(now);
@@ -1213,17 +1224,29 @@ impl ServerInner {
         } else {
             Some(now + self.cfg.queue_timeout)
         };
-        self.pool().submit(
-            Box::new(move |turn| server.run_conn(st, &turn)),
-            reserved,
-            expires,
-        );
+        if reserved || !bounded {
+            self.pool().submit(
+                Box::new(move |turn| server.run_conn(st, &turn)),
+                reserved,
+                expires,
+            );
+            return;
+        }
+        let submitted = self.pool().submit_http(st, now, expires, |st| {
+            Box::new(move |turn| server.run_conn(st, &turn))
+        });
+        if let Err((st, overload)) = submitted {
+            self.shed(st, overload);
+        }
     }
 
-    fn refuse(&self, mut st: ConnState) {
-        drop(st.pass.take());
-        let picked = Instant::now();
-        let (read, worker_wait) = st.queue_times(picked);
+    fn count_refusal(&self) {
+        if let Some(refused) = self.cfg.refused {
+            refused();
+        }
+    }
+
+    fn busy_reply(&self) -> RequestCtx {
         let mut ctx = RequestCtx::new();
         ctx.response.header.set("Content-Type", "application/json");
         ctx.response.header.set("Retry-After", "1");
@@ -1233,6 +1256,59 @@ impl ServerInner {
             ctx.response.header.set_server(self.server_name());
         }
         ctx.set_connection_close();
+        ctx
+    }
+
+    fn shed(&self, mut st: ConnState, overload: Option<Overload>) {
+        let _serving = ServingMark::new(&self.phases.workers);
+        if let Some(o) = overload {
+            http_log().warn(
+                "http requests shed, worker queue overloaded",
+                kv![
+                    "queued" => o.queued,
+                    "oldest_wait_ms" => u64::try_from(o.oldest_wait.as_millis()).unwrap_or(u64::MAX)
+                ],
+            );
+        }
+        self.count_refusal();
+        let picked = Instant::now();
+        let (read, worker_wait) = st.queue_times(picked);
+        let mut out = Vec::new();
+        let wrote = self.busy_reply().response.write(&mut out);
+        let sent = wrote.is_ok() && st.inner.send_available(&out).is_ok_and(|n| n == out.len());
+        if sent {
+            self.observe_path(&PathTimes {
+                read,
+                worker_wait,
+                write: picked.elapsed(),
+                ..PathTimes::default()
+            });
+        }
+        self.close_conn(st);
+    }
+
+    fn left_before_work(&self, st: &ConnState) -> bool {
+        let Some(abandoned) = self.cfg.abandoned else {
+            return false;
+        };
+        let waited = st
+            .queued_at
+            .is_some_and(|q| q.elapsed() >= ABANDON_PROBE_AFTER);
+        waited
+            && abandoned(
+                &ConnHandle {
+                    inner: st.inner.clone(),
+                },
+                &st.leftover,
+            )
+    }
+
+    fn refuse(&self, mut st: ConnState) {
+        self.count_refusal();
+        drop(st.pass.take());
+        let picked = Instant::now();
+        let (read, worker_wait) = st.queue_times(picked);
+        let mut ctx = self.busy_reply();
         st.inner
             .set_write_deadline(Some(Instant::now() + REFUSAL_WRITE_WINDOW));
         let mut w = ConnWriter::new(st.inner.clone(), self.cfg.write_buffer_size);
@@ -1253,6 +1329,10 @@ impl ServerInner {
         let serving = ServingMark::new(&self.phases.workers);
         if turn.expired {
             self.refuse(st);
+            return;
+        }
+        if self.left_before_work(&st) {
+            self.close_conn(st);
             return;
         }
         let guard = OpenGuard {

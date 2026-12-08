@@ -33,7 +33,7 @@ pub mod security;
 pub mod transactions;
 mod update;
 
-pub use admission::{admission_permits, admission_route};
+pub use admission::{admission_permits, admission_route, stops_when_abandoned};
 pub use backup::backup_controller;
 pub use core_entity::{
     references_core_entity, reject_core_entity, reject_core_entity_references,
@@ -44,7 +44,7 @@ pub use create::create_controller;
 pub use create_type::create_type_controller;
 pub use delete_by_id::delete_by_id_controller;
 pub use destroy::destroy_controller;
-pub use disconnect::disconnect_probe;
+pub use disconnect::{disconnect_probe, left_before_work};
 pub use entity_types::get_entity_types_controller;
 pub use entity_types_names::get_entity_types_names_controller;
 pub use exists::exists_controller;

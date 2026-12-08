@@ -23,6 +23,23 @@ pub fn admission_route(raw: &[u8]) -> bool {
     }
 }
 
+pub fn stops_when_abandoned(raw: &[u8]) -> bool {
+    let Some((method, target)) = request_line(raw) else {
+        return false;
+    };
+
+    let path = target_path(target);
+    match method {
+        b"POST" => path == QUERY_PATH,
+        b"GET" | b"HEAD" => path.strip_prefix(API_PREFIX).is_some_and(|rest| {
+            let mut parts = rest.split(|&c| c == b'/');
+            let entity = parts.next().unwrap_or_default();
+            parts.nth(1).is_none() && entity != b"export" && entity != b"backup"
+        }),
+        _ => false,
+    }
+}
+
 fn may_take_a_slot(rest: &[u8]) -> bool {
     let mut parts = rest.split(|&c| c == b'/');
     let entity = parts.next().unwrap_or_default();

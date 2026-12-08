@@ -24,6 +24,7 @@ mod http_hook;
 mod ids;
 mod journal;
 mod limits;
+mod overload;
 mod page_sync;
 mod pages;
 mod ready;

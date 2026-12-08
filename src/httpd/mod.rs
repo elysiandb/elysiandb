@@ -55,7 +55,7 @@ pub use request::{
 };
 pub use response::{Response, StreamWriter, StreamWriterFn};
 pub use server::{
-    Admission, DEFAULT_CONCURRENCY, Handler, HeaderReceived, MSG_SERVER_BUSY,
+    Abandoned, Admission, DEFAULT_CONCURRENCY, Handler, HeaderReceived, MSG_SERVER_BUSY,
     MSG_TOO_MANY_CONNECTIONS, PathObserver, PathView, RequestConfig, Reserved, Server,
     ServerConfig, ShutdownError, handler,
 };
