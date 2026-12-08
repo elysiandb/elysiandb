@@ -491,6 +491,69 @@ impl Tree {
         self.split_if_full(c, replaced, edge)
     }
 
+    pub fn insert_new(&self, key: &[u8], val: &[u8]) -> (Tree, Option<Slice>) {
+        let Some(root) = &self.root else {
+            return (self.put(key, val).0, None);
+        };
+
+        let (r, split, found) = self.insert_new_at(root, key, val, true);
+        if found.is_some() {
+            return (self.clone(), found);
+        }
+
+        let mut t = self.clone();
+        t.root = Some(self.grow(r, split));
+
+        (t, None)
+    }
+
+    fn insert_new_at(
+        &self,
+        r: &Arc<Ref>,
+        key: &[u8],
+        val: &[u8],
+        edge: bool,
+    ) -> (Arc<Ref>, Option<Arc<Ref>>, Option<Slice>) {
+        let p = self.fetch(r);
+        if p.leaf {
+            let (i, found) = p.search(key);
+            if found {
+                return (r.clone(), None, Some(Slice::val(&p.into_arc(), i)));
+            }
+
+            let mut c = self.own(r, p);
+            let cp = c.page();
+            cp.insert_key(i, key);
+            cp.insert_val(i, val);
+            cp.total += 1;
+
+            let (r, split, _) = self.split_if_full(c, false, edge);
+            return (r, split, None);
+        }
+
+        let i = p.child_index(key);
+        let child = p.kids[i].clone();
+        let last = edge && i + 1 == p.kids.len();
+        let (kid, split, found) = self.insert_new_at(&child, key, val, last);
+        if found.is_some() {
+            return (r.clone(), None, found);
+        }
+
+        let mut c = self.own(r, p);
+        let cp = c.page();
+        {
+            let kp = self.fetch(&kid);
+            cp.sizes[i] = kp.total;
+            cp.set_key(i, kp.min_key());
+        }
+        cp.kids[i] = kid.clone();
+        cp.total += 1;
+        self.link(cp, i, split.as_ref());
+
+        let (r, split, _) = self.split_if_full(c, false, edge);
+        (r, split, None)
+    }
+
     pub fn upsert<F>(&self, key: &[u8], f: F) -> Tree
     where
         F: FnOnce(Option<&mut [u8]>) -> UpsertOut,

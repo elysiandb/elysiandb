@@ -384,7 +384,11 @@ impl<'a> Draft<'a> {
             return;
         }
 
-        let old = self.r.slot_by_id(&rec.key);
+        let (old, added) = if rec.kind == journal::KIND_DOC_MOVE {
+            (self.r.slot_by_id(&rec.key), None)
+        } else {
+            self.claim_id(&rec.key)
+        };
         if let Some(o) = &old
             && replay
             && rec.lsn <= o.lsn
@@ -421,7 +425,10 @@ impl<'a> Draft<'a> {
             None => {
                 s.seq = self.r.next_seq;
                 self.r.next_seq = self.r.next_seq.wrapping_add(1);
-                self.r.ids = self.r.ids.put(&s.id, &seq_key(s.seq)).0;
+                self.r.ids = match added {
+                    Some(ids) => ids,
+                    None => self.r.ids.put(&s.id, &seq_key(s.seq)).0,
+                };
             }
         }
 
@@ -466,6 +473,14 @@ impl<'a> Draft<'a> {
         let old_known = old.is_none() || old_doc.is_some();
         self.stamp_change(old_doc.as_deref(), doc.as_deref(), old_known);
         self.update_indexes(s.seq, old_doc, doc);
+    }
+
+    fn claim_id(&self, id: &[u8]) -> (Option<Slot>, Option<Tree>) {
+        let (ids, found) = self.r.ids.insert_new(id, &seq_key(self.r.next_seq));
+        match found {
+            None => (None, Some(ids)),
+            Some(b) => (self.r.slot_by_seq(seq_of(&b)), None),
+        }
     }
 
     pub(crate) fn del(&mut self, rec: &Record, warm: Option<Warm>, replay: bool) {

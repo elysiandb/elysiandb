@@ -319,6 +319,11 @@ impl Page {
         &self.kids
     }
 
+    #[doc(hidden)]
+    pub fn key_at(&self, i: usize) -> &[u8] {
+        self.key(i)
+    }
+
     pub fn bytes(&self) -> i64 {
         (self.keys.capacity()
             + self.vals.capacity()
