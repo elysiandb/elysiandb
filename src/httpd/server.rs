@@ -1754,3 +1754,80 @@ fn watch_admissions(gate: &Gate, server: &Weak<ServerInner>) {
         };
     }
 }
+
+#[cfg(test)]
+mod interim_tests {
+    use super::*;
+
+    const HEAD: &[u8] =
+        b"POST /upload HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n";
+
+    fn server() -> Arc<ServerInner> {
+        let mut cfg = ServerConfig::new(handler(|_| {}));
+        cfg.workers = 1;
+        cfg.read_timeout = Duration::from_secs(60);
+        Server::new(cfg).inner
+    }
+
+    fn pair() -> (ConnState, TcpStream) {
+        let ln = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let peer = TcpStream::connect(ln.local_addr().expect("local addr")).expect("connect");
+        peer.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        let (stream, remote) = ln.accept().expect("accept");
+        let local = stream.local_addr().expect("local addr");
+        let now = Instant::now();
+        let st = ConnState {
+            inner: Arc::new(ConnInner::new(stream, remote, local)),
+            leftover: Vec::new(),
+            request_num: 0,
+            conn_id: next_conn_id(),
+            conn_time: now,
+            previous_write_timeout: Duration::ZERO,
+            stage: Stage::Idle,
+            end: None,
+            reserved: false,
+            hooked: false,
+            parked: (None, None),
+            out: None,
+            read_at: None,
+            queued_at: None,
+            whole: false,
+            pass: None,
+            refused: false,
+            admission_wait: Duration::ZERO,
+            interim: None,
+        };
+        (st, peer)
+    }
+
+    #[test]
+    fn test_a_whole_request_still_owing_its_interim_answer_goes_back_to_the_poller() {
+        let server = server();
+        let (mut st, _peer) = pair();
+        st.leftover = [HEAD, b"hello"].concat();
+
+        let next = server.next_request(&mut st, None);
+
+        assert!(matches!(next, Next::Partial));
+        assert_eq!(st.interim, Some(0));
+    }
+
+    #[test]
+    fn test_an_expired_connection_still_owing_its_interim_answer_is_closed_without_work() {
+        let server = server();
+        let (mut st, _peer) = pair();
+        st.leftover = HEAD.to_vec();
+        st.interim = Some(3);
+        let inner = st.inner.clone();
+        let dispatched = server.phases.poller.dispatched.load(Ordering::Relaxed);
+
+        server.expired(st);
+
+        assert!(inner.is_closed());
+        assert_eq!(
+            server.phases.poller.dispatched.load(Ordering::Relaxed),
+            dispatched
+        );
+    }
+}
