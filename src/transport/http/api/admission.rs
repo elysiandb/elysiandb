@@ -46,14 +46,7 @@ pub fn stops_when_abandoned(raw: &[u8]) -> bool {
 }
 
 fn reads_documents(rest: &[u8]) -> bool {
-    let mut parts = rest.split(|&c| c == b'/');
-    let entity = parts.next().unwrap_or_default();
-    let id = parts.next();
-    if parts.next().is_some() || entity.is_empty() || NOT_DOCUMENTS.contains(&entity) {
-        return false;
-    }
-
-    !matches!(id, Some(b"count" | b"schema"))
+    !rest.is_empty() && !rest.contains(&b'/') && !NOT_DOCUMENTS.contains(&rest)
 }
 
 fn may_take_a_slot(rest: &[u8]) -> bool {

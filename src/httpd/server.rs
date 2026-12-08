@@ -712,6 +712,7 @@ impl ServerInner {
         st.reserved = false;
         st.hooked = false;
         st.whole = false;
+        st.extent = None;
     }
 
     fn fill(&self, st: &mut ConnState, now: Instant) -> Filled {
@@ -814,7 +815,6 @@ impl ServerInner {
                 Err(ParseError::NeedMore) if seen < size => return Some(Verdict::More),
                 Err(_) => return Some(Verdict::Go),
             };
-            st.extent = None;
             let declared = h.content_length();
             let mut max = self.max_body();
             if let Some(hook) = self.cfg.header_received {
