@@ -397,6 +397,16 @@ struct Pending {
     _hold: PendingHold,
 }
 
+impl Pending {
+    fn deadline(&self, progressed: bool, parked: Option<Instant>, now: Instant) -> Option<Instant> {
+        if progressed && self.rolling {
+            Some(now + self.timeout)
+        } else {
+            parked
+        }
+    }
+}
+
 struct PendingTiming {
     times: PathTimes,
     write_from: Instant,
@@ -1305,9 +1315,23 @@ impl ServerInner {
             self.close_conn(st);
             return;
         }
-        let Some(hold) = self.reserve(out.len() - sent) else {
+        if self.hold_refusal(&mut st, out, sent, times, picked) {
+            self.park_writing(st);
+        } else {
             self.close_conn(st);
-            return;
+        }
+    }
+
+    fn hold_refusal(
+        &self,
+        st: &mut ConnState,
+        out: Vec<u8>,
+        sent: usize,
+        times: PathTimes,
+        picked: Instant,
+    ) -> bool {
+        let Some(hold) = self.reserve(out.len().saturating_sub(sent)) else {
+            return false;
         };
         st.out = Some(Pending {
             bytes: out,
@@ -1322,7 +1346,7 @@ impl ServerInner {
             _hold: hold,
         });
         st.leftover = Vec::new();
-        self.park_writing(st);
+        true
     }
 
     fn left_before_work(&self, st: &ConnState) -> bool {
@@ -1452,11 +1476,7 @@ impl ServerInner {
                     progressed = true;
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    let deadline = if progressed && out.rolling {
-                        Some(Instant::now() + out.timeout)
-                    } else {
-                        st.parked.0
-                    };
+                    let deadline = out.deadline(progressed, st.parked.0, Instant::now());
                     st.out = Some(out);
                     self.register(st, deadline, None);
                     return;
@@ -2047,6 +2067,50 @@ mod shed_tests {
             }
         }
         panic!("the refusal never had to wait for the socket");
+    }
+
+    #[test]
+    fn test_a_refusal_keeps_its_deadline_while_an_answer_renews_it() {
+        let server = Server::new(ServerConfig::new(handler(|_| {})));
+        let (mut st, _peer) = pair();
+        let picked = Instant::now();
+        assert!(server.inner.hold_refusal(
+            &mut st,
+            vec![b'x'; 10],
+            0,
+            PathTimes::default(),
+            picked
+        ));
+        let parked = Some(picked + REFUSAL_WRITE_WINDOW);
+        let later = picked + Duration::from_millis(700);
+        let mut out = st.out.expect("a pending refusal");
+
+        assert_eq!(out.deadline(true, parked, later), parked);
+        assert_eq!(out.deadline(false, parked, later), parked);
+        out.rolling = true;
+        assert_eq!(
+            out.deadline(true, parked, later),
+            Some(later + REFUSAL_WRITE_WINDOW)
+        );
+        assert_eq!(out.deadline(false, parked, later), parked);
+    }
+
+    #[test]
+    fn test_a_held_refusal_keeps_no_request_bytes() {
+        let server = Server::new(ServerConfig::new(handler(|_| {})));
+        let (mut st, _peer) = pair();
+        st.leftover = b"GET /next HTTP/1.1\r\nHost: h\r\n\r\n".to_vec();
+        assert!(server.inner.hold_refusal(
+            &mut st,
+            vec![b'x'; 10],
+            4,
+            PathTimes::default(),
+            Instant::now()
+        ));
+
+        assert!(st.leftover.is_empty());
+        assert_eq!(st.leftover.capacity(), 0);
+        assert!(st.out.as_ref().is_some_and(|o| !o.rolling && o.close_after));
     }
 
     #[test]
