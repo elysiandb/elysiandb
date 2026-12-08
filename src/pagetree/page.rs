@@ -49,9 +49,21 @@ struct TokenInner {
     private: Mutex<Private>,
 }
 
+pub(super) const WASTE_PERCENT: usize = 25;
+
 fn publish(pages: Private) {
     for (_, (r, p)) in pages {
         r.set(p);
+    }
+}
+
+fn publish_compact(pages: Private) {
+    for (_, (r, p)) in pages {
+        if p.wasteful() {
+            r.set(Arc::new(p.compact()));
+        } else {
+            r.set(p);
+        }
     }
 }
 
@@ -75,7 +87,8 @@ impl Token {
 
     pub fn freeze(&self) {
         self.0.frozen.store(true, Ordering::SeqCst);
-        self.publish();
+        let pages = std::mem::take(&mut *self.0.private.lock());
+        publish_compact(pages);
     }
 
     pub(super) fn publish(&self) {
@@ -332,6 +345,21 @@ impl Page {
             + 8 * self.sizes.capacity()
             + 72 * self.kids.len()
             + 160) as i64
+    }
+
+    #[doc(hidden)]
+    pub fn wasteful(&self) -> bool {
+        let used = self.keys.len()
+            + self.vals.len()
+            + 4 * (self.koff.len() + self.voff.len())
+            + 16 * self.kids.len()
+            + 8 * self.sizes.len();
+        let held = self.keys.capacity()
+            + self.vals.capacity()
+            + 4 * (self.koff.capacity() + self.voff.capacity())
+            + 16 * self.kids.capacity()
+            + 8 * self.sizes.capacity();
+        (held - used) * 100 > held * WASTE_PERCENT
     }
 
     pub fn compact(&self) -> Page {

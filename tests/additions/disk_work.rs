@@ -639,3 +639,91 @@ fn crash_points_around_settled_checkpoints_keep_documents_and_indexes() {
         );
     }
 }
+
+fn count_wasteful(tr: &Tree, r: &Arc<Ref>, n: &mut (usize, usize)) {
+    let p = tr.page(r);
+    n.0 += 1;
+    if p.wasteful() {
+        n.1 += 1;
+    }
+    if !p.leaf() {
+        for k in p.kids() {
+            count_wasteful(tr, k, n);
+        }
+    }
+}
+
+fn wasteful(tr: &Tree) -> (usize, usize) {
+    let mut n = (0, 0);
+    if let Some(r) = tr.root() {
+        count_wasteful(tr, r, &mut n);
+    }
+    n
+}
+
+#[test]
+fn pages_left_by_a_batch_are_trimmed_when_it_is_frozen() {
+    let _serial = crate::serial();
+    let ops = workload(false, 21);
+    let mut plain = Tree::new(None);
+    for (i, k) in ops.iter().enumerate() {
+        plain = plain.put(k, &(i as u32).to_be_bytes()).0;
+    }
+
+    let tok = Token::new();
+    let mut batch = Tree::new(None).with_token(Some(&tok));
+    for (i, k) in ops.iter().enumerate() {
+        batch = batch.put(k, &(i as u32).to_be_bytes()).0;
+    }
+    let (pages, before) = wasteful(&batch);
+    assert!(
+        before * 4 > pages,
+        "a batch grows its pages: {before} of {pages} hold spare room"
+    );
+    tok.freeze();
+    let batch = batch.with_token(None);
+    let (pages, after) = wasteful(&batch);
+    assert_eq!(
+        after, 0,
+        "{after} of {pages} pages keep spare room after the freeze"
+    );
+
+    let mut keys: Vec<Vec<u8>> = ops.clone();
+    keys.sort();
+    keys.dedup();
+    same_contents("trimmed", &plain, &batch, &keys);
+}
+
+#[test]
+fn a_frozen_batch_keeps_pages_with_little_spare_room() {
+    let _serial = crate::serial();
+    let tok = Token::new();
+    let mut tr = Tree::new(None).with_token(Some(&tok));
+    for i in 0..33u64 {
+        tr = tr.put(&key(i), b"v").0;
+    }
+    let root = tr.root().cloned().unwrap_or_else(|| panic!("empty tree"));
+    let before = tr.page(&root).into_arc();
+    let spare = before.wasteful();
+    tok.freeze();
+    let tr = tr.with_token(None);
+    let after = tr.page(&root).into_arc();
+    assert!(spare, "33 puts in one batch leave spare room");
+    assert!(
+        !Arc::ptr_eq(&before, &after),
+        "a page with spare room is trimmed"
+    );
+
+    let tok = Token::new();
+    let tr = tr.with_token(None).with_token(Some(&tok));
+    let tr = tr.put(&key(1000), b"v").0;
+    let root = tr.root().cloned().unwrap_or_else(|| panic!("empty tree"));
+    let before = tr.page(&root).into_arc();
+    assert!(!before.wasteful(), "one put leaves little spare room");
+    tok.freeze();
+    let after = tr.with_token(None).page(&root).into_arc();
+    assert!(
+        Arc::ptr_eq(&before, &after),
+        "a page with little spare room is kept"
+    );
+}
