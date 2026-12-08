@@ -1319,6 +1319,7 @@ impl ServerInner {
             }),
             _hold: hold,
         });
+        st.leftover = Vec::new();
         self.park_writing(st);
     }
 
