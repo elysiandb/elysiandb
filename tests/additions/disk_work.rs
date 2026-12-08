@@ -435,7 +435,7 @@ fn a_maintenance_checkpoint_writes_indexes_settled_and_ready() {
         e.index_backlog_bytes() > 0,
         "bulk writes queue their index work"
     );
-    e.settled_checkpoint(true)
+    e.settled_checkpoint(false)
         .unwrap_or_else(|err| panic!("{err}"));
     let want: Vec<Vec<(Vec<u8>, u32)>> = entities
         .iter()
@@ -525,7 +525,7 @@ fn crash_workload(e: &Engine, l: &mut Acked) {
             e.ensure_index(ENTITY, &spec);
             let _ = e.indexed_snapshot(ENTITY);
         }
-        if round % 2 == 1 && e.settled_checkpoint(true).is_err() {
+        if round % 2 == 1 && e.settled_checkpoint(false).is_err() {
             return;
         }
     }
@@ -1018,7 +1018,7 @@ fn files_written_by_every_change_read_back_the_same_keys_and_values() {
             }
         }
         if round % 4 == 3 {
-            e.settled_checkpoint(true)
+            e.settled_checkpoint(false)
                 .unwrap_or_else(|err| panic!("{err}"));
         }
     }
@@ -1039,5 +1039,132 @@ fn files_written_by_every_change_read_back_the_same_keys_and_values() {
         );
         assert_eq!(dump(&e, ent, &spec), want[i], "contents read back");
     }
+    e.abandon();
+}
+
+fn doc_bytes(v: &str) -> Vec<u8> {
+    format!("{{\"n\":\"{v}\"}}").into_bytes()
+}
+
+#[test]
+fn a_move_in_a_batch_that_already_wrote_leaves_the_ids_unchanged() {
+    let _serial = crate::serial();
+    let tmp = TempDir::new();
+    let opts = options(tmp.path());
+    let e = ariane::open(opts.clone()).unwrap_or_else(|err| panic!("{err}"));
+    e.update(|tx| {
+        tx.ensure_type(ENTITY);
+        for i in 0..40u64 {
+            let mut d = Map::new();
+            d.insert("n".to_string(), Value::String(format!("old{i}")));
+            tx.put(ENTITY, &key(i * 2), &d)?;
+        }
+        Ok(())
+    })
+    .unwrap_or_else(|err| panic!("{err}"));
+    e.close().unwrap_or_else(|err| panic!("{err}"));
+
+    let j = journal::open(
+        &tmp.path().join(ariane::LOG_FOLDER),
+        journal::Options {
+            mode: journal::Mode::Sync,
+            ..journal::Options::default()
+        },
+    )
+    .unwrap_or_else(|err| panic!("{err}"));
+    j.replay(journal::Position::default(), |_| Ok(()))
+        .unwrap_or_else(|err| panic!("{err}"));
+    let fresh = key(41);
+    let ghost = key(43);
+    let mut batch = vec![
+        journal::Record {
+            kind: journal::KIND_DOC_PUT,
+            entity: ENTITY.to_vec(),
+            key: fresh.clone(),
+            value: doc_bytes("fresh"),
+            ..journal::Record::default()
+        },
+        journal::Record {
+            kind: journal::KIND_DOC_MOVE,
+            entity: ENTITY.to_vec(),
+            key: ghost.clone(),
+            value: doc_bytes("ghost"),
+            ..journal::Record::default()
+        },
+    ];
+    j.start();
+    j.append(&mut batch)
+        .unwrap_or_else(|err| panic!("{err}"))
+        .wait()
+        .unwrap_or_else(|err| panic!("{err}"));
+    j.close().unwrap_or_else(|err| panic!("{err}"));
+
+    let e = ariane::open(opts).unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(e.replayed_records(), 2, "the batch is replayed");
+    let snap = e.snapshot(ENTITY);
+    assert_eq!(snap.len(), 41);
+    assert_eq!(snap.next_seq(), 41);
+    assert!(
+        snap.get(&fresh).is_some(),
+        "the put of the batch is applied"
+    );
+    assert!(
+        snap.get(&ghost).is_none(),
+        "a move of an unknown id adds nothing"
+    );
+
+    e.update(|tx| {
+        let mut d = Map::new();
+        d.insert("n".to_string(), Value::String("later".to_string()));
+        tx.put(ENTITY, &key(45), &d)
+    })
+    .unwrap_or_else(|err| panic!("{err}"));
+    let snap = e.snapshot(ENTITY);
+    assert!(
+        snap.get(&ghost).is_none(),
+        "no id points to a later document"
+    );
+    assert_eq!(snap.len(), 42);
+    let mut ids = 0;
+    snap.ascend(0, |d| {
+        assert!(snap.get(&d.id()).is_some_and(|g| g.seq() == d.seq()));
+        ids += 1;
+        true
+    });
+    assert_eq!(ids, 42);
+    e.close().unwrap_or_else(|err| panic!("{err}"));
+}
+
+#[test]
+fn a_checkpoint_for_dirty_memory_does_not_wait_for_the_index_queues() {
+    let _serial = crate::serial();
+    let tmp = TempDir::new();
+    let spec = IndexSpec::new(INDEX_SORT, "n");
+    let opts = Options {
+        background: true,
+        dirty_flush_bytes: 1 << 30,
+        ..options(tmp.path())
+    };
+    let e = ariane::open(opts).unwrap_or_else(|err| panic!("{err}"));
+    bulk(&e, b"q", 0, 100);
+    e.ensure_index(b"q", &spec);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while e.indexed_snapshot(b"q").index(&spec).is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the index never became ready"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    bulk(&e, b"q", 100, 400);
+    let queued = e.index_backlog_bytes();
+    assert!(queued > 0, "bulk writes queue their index work");
+    e.settled_checkpoint(true)
+        .unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(
+        e.index_backlog_bytes(),
+        queued,
+        "a checkpoint for dirty memory leaves the index queues as they are"
+    );
     e.abandon();
 }

@@ -384,8 +384,8 @@ impl<'a> Draft<'a> {
             return;
         }
 
-        let (old, added) = if rec.kind == journal::KIND_DOC_MOVE {
-            (self.r.slot_by_id(&rec.key), None)
+        let (old, claimed) = if rec.kind == journal::KIND_DOC_MOVE {
+            (self.r.slot_by_id(&rec.key), false)
         } else {
             self.claim_id(&rec.key)
         };
@@ -425,10 +425,9 @@ impl<'a> Draft<'a> {
             None => {
                 s.seq = self.r.next_seq;
                 self.r.next_seq = self.r.next_seq.wrapping_add(1);
-                self.r.ids = match added {
-                    Some(ids) => ids,
-                    None => self.r.ids.put(&s.id, &seq_key(s.seq)).0,
-                };
+                if !claimed {
+                    self.r.ids = self.r.ids.put(&s.id, &seq_key(s.seq)).0;
+                }
             }
         }
 
@@ -475,11 +474,12 @@ impl<'a> Draft<'a> {
         self.update_indexes(s.seq, old_doc, doc);
     }
 
-    fn claim_id(&self, id: &[u8]) -> (Option<Slot>, Option<Tree>) {
+    fn claim_id(&mut self, id: &[u8]) -> (Option<Slot>, bool) {
         let (ids, found) = self.r.ids.insert_new(id, &seq_key(self.r.next_seq));
+        self.r.ids = ids;
         match found {
-            None => (None, Some(ids)),
-            Some(b) => (self.r.slot_by_seq(seq_of(&b)), None),
+            None => (None, true),
+            Some(b) => (self.r.slot_by_seq(seq_of(&b)), false),
         }
     }
 

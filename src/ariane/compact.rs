@@ -195,7 +195,9 @@ impl Engine {
 
     #[doc(hidden)]
     pub fn settled_checkpoint(&self, volume: bool) -> Result<(), BoxError> {
-        self.settle_backlogs();
+        if !volume {
+            self.guarded("index upkeep", || self.settle_backlogs());
+        }
         self.checkpoint_with(volume)
     }
 
