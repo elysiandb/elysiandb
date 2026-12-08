@@ -982,3 +982,62 @@ fn shared_leaves_with_large_values_stay_within_the_page_size() {
     }
     assert_eq!(tr.len(), n);
 }
+
+type Dump = Vec<(Vec<u8>, u32, String)>;
+
+fn dump(e: &Engine, ent: &[u8], spec: &IndexSpec) -> (Dump, Vec<(Vec<u8>, u32)>) {
+    let snap = e.indexed_snapshot(ent);
+    let mut docs = Vec::new();
+    snap.ascend(0, |d| {
+        let m = d.decode().unwrap_or_else(|err| panic!("{err}"));
+        let n = m.get("n").and_then(Value::as_str).unwrap_or_default();
+        docs.push((d.id().into_owned(), d.seq(), n.to_string()));
+        true
+    });
+    (docs, index_entries(&snap, spec))
+}
+
+#[test]
+fn files_written_by_every_change_read_back_the_same_keys_and_values() {
+    let _serial = crate::serial();
+    let tmp = TempDir::new();
+    let spec = IndexSpec::new(INDEX_SORT, "n");
+    let opts = Options {
+        background: true,
+        dirty_flush_bytes: 1 << 30,
+        ..options(tmp.path())
+    };
+    let entities: [&[u8]; 2] = [b"r", b"s"];
+    let e = ariane::open(opts.clone()).unwrap_or_else(|err| panic!("{err}"));
+    for round in 0..12 {
+        for ent in entities {
+            bulk(&e, ent, round * 300, 300);
+            if round == 0 {
+                e.ensure_index(ent, &spec);
+                let _ = e.indexed_snapshot(ent);
+            }
+        }
+        if round % 4 == 3 {
+            e.settled_checkpoint(true)
+                .unwrap_or_else(|err| panic!("{err}"));
+        }
+    }
+    let want: Vec<_> = entities.iter().map(|ent| dump(&e, ent, &spec)).collect();
+    assert_eq!(want[0].0.len(), 3600);
+    assert_eq!(want[0].1.len(), 3600);
+    e.close().unwrap_or_else(|err| panic!("{err}"));
+
+    let read = Options {
+        background: false,
+        ..opts
+    };
+    let e = ariane::open(read).unwrap_or_else(|err| panic!("{err}"));
+    for (i, ent) in entities.iter().enumerate() {
+        assert!(
+            !e.snapshot(ent).index_dormant(&spec),
+            "index ready after a clean close"
+        );
+        assert_eq!(dump(&e, ent, &spec), want[i], "contents read back");
+    }
+    e.abandon();
+}
