@@ -1145,7 +1145,7 @@ fn a_checkpoint_for_dirty_memory_does_not_wait_for_the_index_queues() {
         dirty_flush_bytes: 1 << 30,
         ..options(tmp.path())
     };
-    let e = ariane::open(opts).unwrap_or_else(|err| panic!("{err}"));
+    let e = ariane::open(opts.clone()).unwrap_or_else(|err| panic!("{err}"));
     bulk(&e, b"q", 0, 100);
     e.ensure_index(b"q", &spec);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
@@ -1157,14 +1157,23 @@ fn a_checkpoint_for_dirty_memory_does_not_wait_for_the_index_queues() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     bulk(&e, b"q", 100, 400);
-    let queued = e.index_backlog_bytes();
-    assert!(queued > 0, "bulk writes queue their index work");
+    assert!(
+        e.index_backlog_bytes() > 0,
+        "bulk writes queue their index work"
+    );
     e.settled_checkpoint(true)
         .unwrap_or_else(|err| panic!("{err}"));
-    assert_eq!(
-        e.index_backlog_bytes(),
-        queued,
-        "a checkpoint for dirty memory leaves the index queues as they are"
+    e.abandon();
+
+    let read = Options {
+        background: false,
+        ..opts
+    };
+    let e = ariane::open(read).unwrap_or_else(|err| panic!("{err}"));
+    assert!(
+        e.snapshot(b"q").index_dormant(&spec),
+        "the checkpoint for dirty memory wrote the index as lagging, without settling it"
     );
+    assert_eq!(e.snapshot(b"q").len(), 500);
     e.abandon();
 }
