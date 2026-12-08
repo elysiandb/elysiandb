@@ -47,6 +47,13 @@ pub fn check_separators(label: &str, tr: &Tree) {
     fn walk(label: &str, tr: &Tree, r: &Arc<Ref>) {
         let p = tr.page(r);
         if p.leaf() {
+            let n = p.len();
+            let bytes = encode(Vec::new(), &p).map_or(0, |b| b.len());
+            assert!(n <= 64, "{label}: a leaf holds {n} entries");
+            assert!(
+                n <= 2 || bytes <= 8192 + 4 + 4 * n,
+                "{label}: a leaf of {n} entries takes {bytes} bytes"
+            );
             return;
         }
         let mut sum = 0;
@@ -726,4 +733,252 @@ fn a_frozen_batch_keeps_pages_with_little_spare_room() {
         Arc::ptr_eq(&before, &after),
         "a page with little spare room is kept"
     );
+}
+
+#[derive(Default)]
+struct Store {
+    pages: elysiandb::sync::Mutex<(std::collections::HashMap<u64, Vec<u8>>, u64, usize)>,
+    refs: elysiandb::sync::Mutex<Vec<Arc<Ref>>>,
+}
+
+impl Store {
+    fn flush(&self, t: &Tree) {
+        t.for_each_dirty(|r, p| {
+            let b = encode(Vec::new(), p)?;
+            let mut g = self.pages.lock();
+            g.1 += 1;
+            let id = g.1;
+            let size = b.len() as u32;
+            g.0.insert(id, b);
+            drop(g);
+            self.refs.lock().push(r.clone());
+            r.persisted(id, size);
+            Ok(())
+        })
+        .unwrap_or_else(|err| panic!("{err}"));
+    }
+
+    fn evict_leaves(&self) {
+        for r in self.refs.lock().iter() {
+            if r.resident().is_some_and(|p| p.leaf()) {
+                r.evict();
+            }
+        }
+    }
+
+    fn loads(&self) -> usize {
+        self.pages.lock().2
+    }
+}
+
+impl elysiandb::pagetree::Loader for Store {
+    fn load(
+        &self,
+        r: &Arc<Ref>,
+    ) -> Result<Arc<elysiandb::pagetree::Page>, elysiandb::gocompat::errors::BoxError> {
+        let b = {
+            let mut g = self.pages.lock();
+            g.2 += 1;
+            g.0.get(&r.id()).cloned()
+        };
+        let b = b.unwrap_or_else(|| panic!("page {} is not stored", r.id()));
+        let p = elysiandb::pagetree::decode(&b)
+            .map_err(|e| Box::new(e) as elysiandb::gocompat::errors::BoxError)?;
+        Ok(r.attach(Arc::new(p)))
+    }
+}
+
+fn leaf_resident(tr: &Tree, k: &[u8]) -> bool {
+    let Some(mut r) = tr.root().cloned() else {
+        return true;
+    };
+    loop {
+        let Some(p) = r.resident() else {
+            return false;
+        };
+        if p.leaf() {
+            return true;
+        }
+        let mut i = 0;
+        while i + 1 < p.len() && p.key_at(i + 1) <= k {
+            i += 1;
+        }
+        r = p.kids()[i].clone();
+    }
+}
+
+#[test]
+fn a_cold_neighbour_is_never_read_to_share_a_full_leaf() {
+    let _serial = crate::serial();
+    let store = Arc::new(Store::default());
+    let ld: Arc<dyn elysiandb::pagetree::Loader> = store.clone();
+    let mut r = Rand::new(rand::new_source(31));
+    let mut tr = Tree::new(Some(ld));
+    for _ in 0..4000 {
+        tr = tr.put(&key(r.uint64()), b"v").0;
+    }
+    store.flush(&tr);
+
+    let mut splits = 0;
+    for round in 0..20 {
+        store.evict_leaves();
+        let tok = Token::new();
+        let mut t = tr.with_token(Some(&tok));
+        for _ in 0..50 {
+            let k = key(r.uint64());
+            let cold = !leaf_resident(&t, &k);
+            let before = store.loads();
+            let pages = shape_pages(&t);
+            t = t.put(&k, b"v").0;
+            let read = store.loads() - before;
+            assert!(
+                read <= usize::from(cold),
+                "round {round}: {read} pages read for one put, the target leaf was cold: {cold}"
+            );
+            if shape_pages(&t) != pages {
+                splits += 1;
+            }
+            check_separators(&format!("round {round}"), &t);
+        }
+        tok.freeze();
+        tr = t.with_token(None);
+        store.flush(&tr);
+    }
+    assert!(splits > 0, "the puts split or shared some leaves");
+}
+
+fn shape_pages(tr: &Tree) -> usize {
+    fn walk(r: &Arc<Ref>) -> usize {
+        let Some(p) = r.resident() else {
+            return 1;
+        };
+        if p.leaf() {
+            return 1;
+        }
+        1 + p.kids().iter().map(walk).sum::<usize>()
+    }
+    match tr.root() {
+        None => 0,
+        Some(r) => walk(r),
+    }
+}
+
+#[test]
+fn shared_leaves_keep_the_key_rule_and_the_contents() {
+    let _serial = crate::serial();
+    let mut r = Rand::new(rand::new_source(41));
+    let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    let mut tr = Tree::new(None);
+    let mut live: Vec<Vec<u8>> = Vec::new();
+    for batch in 0..120 {
+        let tok = Token::new();
+        let mut t = tr.with_token(Some(&tok));
+        for i in 0..50 {
+            let label = format!("batch {batch}, op {i}");
+            match r.intn(10) {
+                0 if !live.is_empty() => {
+                    let k = live.swap_remove(r.intn(live.len() as i64) as usize);
+                    t = t.delete(&k).0;
+                    model.remove(&k);
+                }
+                1 if !live.is_empty() => {
+                    let k = live[r.intn(live.len() as i64) as usize].clone();
+                    let v = vec![b'u'; 1 + r.intn(300) as usize];
+                    t = t
+                        .update(&k, |_| elysiandb::pagetree::UpsertOut::Replace(v.clone()))
+                        .0;
+                    model.insert(k, v);
+                }
+                2 => {
+                    let k = key(r.uint64());
+                    let v = vec![b'w'; 1 + r.intn(40) as usize];
+                    t = t.upsert(&k, |_| elysiandb::pagetree::UpsertOut::Replace(v.clone()));
+                    model.insert(k.clone(), v);
+                    live.push(k);
+                }
+                3 => {
+                    let k = key(r.uint64());
+                    t = t.insert_new(&k, b"n").0;
+                    model.insert(k.clone(), b"n".to_vec());
+                    live.push(k);
+                }
+                _ => {
+                    let k = key(r.uint64());
+                    let v = vec![b'p'; 1 + r.intn(60) as usize];
+                    t = t.put(&k, &v).0;
+                    model.insert(k.clone(), v);
+                    live.push(k);
+                }
+            }
+            check_separators(&label, &t);
+        }
+        tok.freeze();
+        tr = t.with_token(None);
+        assert_eq!(tr.len(), model.len(), "batch {batch}: len");
+        let mut i = 0;
+        let keys: Vec<&Vec<u8>> = model.keys().collect();
+        tr.scan(|k, v| {
+            assert_eq!(k, keys[i].as_slice(), "batch {batch}: key {i}");
+            assert_eq!(v, model[keys[i]].as_slice(), "batch {batch}: value {i}");
+            i += 1;
+            true
+        });
+        assert_eq!(i, model.len(), "batch {batch}: scanned");
+        for (j, k) in keys.iter().enumerate().step_by(53) {
+            assert_eq!(tr.rank(k), j, "batch {batch}: rank {j}");
+        }
+    }
+}
+
+#[test]
+fn ascending_inserts_never_rewrite_a_written_leaf() {
+    let _serial = crate::serial();
+    let store = Arc::new(Store::default());
+    let ld: Arc<dyn elysiandb::pagetree::Loader> = store.clone();
+    let mut tr = Tree::new(Some(ld));
+    let mut next = 0u64;
+    for round in 0..400 {
+        let tok = Token::new();
+        let mut t = tr.with_token(Some(&tok));
+        for _ in 0..10 {
+            t = t.put(&key(next), &[b'a'; 20]).0;
+            next += 1;
+        }
+        tok.freeze();
+        tr = t.with_token(None);
+        let mut leaves = 0;
+        tr.for_each_dirty(|_, p| {
+            if p.leaf() {
+                leaves += 1;
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|err| panic!("{err}"));
+        assert!(
+            leaves <= 2,
+            "round {round}: {leaves} leaves rewritten by ascending puts"
+        );
+        store.flush(&tr);
+    }
+}
+
+#[test]
+fn shared_leaves_with_large_values_stay_within_the_page_size() {
+    let _serial = crate::serial();
+    let mut r = Rand::new(rand::new_source(43));
+    let mut tr = Tree::new(None);
+    let mut n = 0;
+    for batch in 0..40 {
+        let tok = Token::new();
+        let mut t = tr.with_token(Some(&tok));
+        for _ in 0..25 {
+            let v = vec![b'l'; 150 + r.intn(150) as usize];
+            t = t.put(&key(r.uint64()), &v).0;
+            n += 1;
+            check_separators(&format!("batch {batch}"), &t);
+        }
+        tok.freeze();
+        tr = t.with_token(None);
+    }
+    assert_eq!(tr.len(), n);
 }

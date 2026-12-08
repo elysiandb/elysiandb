@@ -384,7 +384,7 @@ fn relocation_over_several_batches_loads_no_page_under_the_entity_lock() {
     let _g = crate::serial();
     let tmp = TempDir::new();
     let fs = LoadFs::default();
-    let (opts, want) = cold_entity(&tmp, &fs, 12_000, 1 << 20, 0);
+    let (opts, want) = cold_entity(&tmp, &fs, 16_000, 1 << 20, 0);
 
     let e = open(&opts, &fs);
     let before = page_segments(tmp.path());

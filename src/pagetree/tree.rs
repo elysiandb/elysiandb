@@ -413,6 +413,65 @@ impl Tree {
         }
     }
 
+    fn place(&self, c: &mut Page, i: usize, split: Option<&Arc<Ref>>, edge: bool) {
+        if let Some(split) = split
+            && !edge
+            && ((i + 2 < c.kids.len() && self.share(c, i, split, false))
+                || (i > 0 && self.share(c, i, split, true)))
+        {
+            return;
+        }
+
+        self.link(c, i, split);
+    }
+
+    fn share(&self, c: &mut Page, i: usize, split: &Arc<Ref>, before: bool) -> bool {
+        let at = if before { i - 1 } else { i };
+        let Some(other) = self.in_memory(&c.kids[if before { i - 1 } else { i + 1 }]) else {
+            return false;
+        };
+        let (left, mid, right) = if before {
+            (other, self.fetch(&c.kids[i]), self.fetch(split))
+        } else {
+            (self.fetch(&c.kids[i]), self.fetch(split), other)
+        };
+        if !left.leaf || !mid.leaf || !right.leaf {
+            return false;
+        }
+
+        let n = left.len() + mid.len() + right.len();
+        if n > 2 * MAX_ENTRIES {
+            return false;
+        }
+
+        let mut all = Page::empty_leaf(self.owner());
+        for p in [&*left, &*mid, &*right] {
+            let (kbase, vbase) = (all.keys.len() as u32, all.vals.len() as u32);
+            all.keys.extend_from_slice(&p.keys);
+            all.vals.extend_from_slice(&p.vals);
+            all.koff.extend(p.koff[1..].iter().map(|&o| o + kbase));
+            all.voff.extend(p.voff[1..].iter().map(|&o| o + vbase));
+        }
+        all.total = n as u64;
+        drop(left);
+        drop(mid);
+        drop(right);
+
+        let second = all.split(self.owner(), false);
+        if all.full() || second.full() {
+            return false;
+        }
+
+        c.sizes[at] = all.total;
+        c.set_key(at, all.min_key());
+        c.kids[at] = self.fresh(all);
+        c.sizes[at + 1] = second.total;
+        c.set_key(at + 1, second.min_key());
+        c.kids[at + 1] = self.fresh(second);
+
+        true
+    }
+
     fn split_if_full(
         &self,
         mut c: Owned,
@@ -486,7 +545,7 @@ impl Tree {
         if !replaced {
             cp.total += 1;
         }
-        self.link(cp, i, split.as_ref());
+        self.place(cp, i, split.as_ref(), last);
 
         self.split_if_full(c, replaced, edge)
     }
@@ -548,7 +607,7 @@ impl Tree {
         }
         cp.kids[i] = kid.clone();
         cp.total += 1;
-        self.link(cp, i, split.as_ref());
+        self.place(cp, i, split.as_ref(), last);
 
         let (r, split, _) = self.split_if_full(c, false, edge);
         (r, split, None)
@@ -630,7 +689,7 @@ impl Tree {
         if !found {
             cp.total += 1;
         }
-        self.link(cp, i, split.as_ref());
+        self.place(cp, i, split.as_ref(), last);
 
         self.split_if_full(c, found, edge)
     }
@@ -696,7 +755,7 @@ impl Tree {
         let cp = c.page();
         cp.sizes[i] = self.fetch(&kid).total;
         cp.kids[i] = kid.clone();
-        self.link(cp, i, split.as_ref());
+        self.place(cp, i, split.as_ref(), last);
 
         self.split_if_full(c, true, edge)
     }

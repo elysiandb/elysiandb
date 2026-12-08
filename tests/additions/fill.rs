@@ -148,14 +148,15 @@ fn ascending_keys_fill_three_quarters_of_each_leaf() {
 }
 
 #[test]
-fn random_keys_keep_the_same_shape() {
+fn random_keys_share_full_leaves_with_a_neighbour() {
     let _serial = crate::serial();
     let s = measured("random", &random(KEYS, 7), b"");
     assert!(
-        (426..=470).contains(&s.leaves),
-        "random leaves {}, main has 448",
+        (340..=380).contains(&s.leaves),
+        "random leaves {}, 361 with neighbours sharing, 448 without",
         s.leaves
     );
+    assert!(s.fill() >= 0.8, "random fill {:.3}", s.fill());
 }
 
 #[test]
