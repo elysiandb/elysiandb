@@ -283,6 +283,7 @@ pub(crate) struct ConnState {
     refused: bool,
     admission_wait: Duration,
     interim: Option<usize>,
+    extent: Option<usize>,
 }
 
 impl ConnState {
@@ -813,6 +814,7 @@ impl ServerInner {
                 Err(ParseError::NeedMore) if seen < size => return Some(Verdict::More),
                 Err(_) => return Some(Verdict::Go),
             };
+            st.extent = None;
             let declared = h.content_length();
             let mut max = self.max_body();
             if let Some(hook) = self.cfg.header_received {
@@ -835,6 +837,7 @@ impl ServerInner {
             }
             if length == -2 {
                 st.whole = h.ignore_body();
+                st.extent = st.whole.then_some(head);
                 return Some(Verdict::Go);
             }
             if length >= 0 {
@@ -847,6 +850,7 @@ impl ServerInner {
                 st.stage = Stage::Fixed {
                     total: head + length,
                 };
+                st.extent = Some(head + length);
                 return None;
             }
             st.stage = Stage::Chunked(Chunks {
@@ -1016,6 +1020,7 @@ impl ServerInner {
             refused: false,
             admission_wait: Duration::ZERO,
             interim: None,
+            extent: None,
         };
         self.register(st, None, Some(now + NEW_CONN_CLOSABLE_AFTER));
     }
@@ -1295,6 +1300,7 @@ impl ServerInner {
             .queued_at
             .is_some_and(|q| q.elapsed() >= ABANDON_PROBE_AFTER);
         waited
+            && st.extent == Some(st.leftover.len())
             && abandoned(
                 &ConnHandle {
                     inner: st.inner.clone(),
@@ -1877,6 +1883,7 @@ mod interim_tests {
             refused: false,
             admission_wait: Duration::ZERO,
             interim: None,
+            extent: None,
         };
         (st, peer)
     }

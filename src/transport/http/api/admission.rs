@@ -5,6 +5,15 @@ use super::list::hooks_enabled;
 
 const API_PREFIX: &[u8] = b"/api/";
 const QUERY_PATH: &[u8] = b"/api/query";
+const NOT_DOCUMENTS: [&[u8]; 7] = [
+    b"export",
+    b"backup",
+    b"entity",
+    b"security",
+    b"acl",
+    b"hook",
+    b"tx",
+];
 
 pub fn admission_permits() -> usize {
     api::lane_slots().saturating_add(1)
@@ -31,13 +40,20 @@ pub fn stops_when_abandoned(raw: &[u8]) -> bool {
     let path = target_path(target);
     match method {
         b"POST" => path == QUERY_PATH,
-        b"GET" | b"HEAD" => path.strip_prefix(API_PREFIX).is_some_and(|rest| {
-            let mut parts = rest.split(|&c| c == b'/');
-            let entity = parts.next().unwrap_or_default();
-            parts.nth(1).is_none() && entity != b"export" && entity != b"backup"
-        }),
+        b"GET" | b"HEAD" => path.strip_prefix(API_PREFIX).is_some_and(reads_documents),
         _ => false,
     }
+}
+
+fn reads_documents(rest: &[u8]) -> bool {
+    let mut parts = rest.split(|&c| c == b'/');
+    let entity = parts.next().unwrap_or_default();
+    let id = parts.next();
+    if parts.next().is_some() || entity.is_empty() || NOT_DOCUMENTS.contains(&entity) {
+        return false;
+    }
+
+    !matches!(id, Some(b"count" | b"schema"))
 }
 
 fn may_take_a_slot(rest: &[u8]) -> bool {

@@ -592,3 +592,61 @@ fn test_a_read_whose_client_left_is_served_when_cancel_on_disconnect_is_off() {
     assert_eq!(reply.status(), "HTTP/1.1 200 OK");
     assert!(s.gates.served("/api/books"));
 }
+
+#[test]
+fn test_a_write_sent_behind_a_read_whose_client_left_is_applied() {
+    let _setup = crate::hook::setup_with(|cfg| {
+        cfg.security.authentication.enabled = false;
+    });
+    let s = api_server();
+    let _block = s.block("/block");
+    let body = r#"{"id":"w2","title":"behind"}"#;
+    let mut conn = half_closed(
+        &s,
+        &format!(
+            "GET /api/books HTTP/1.1\r\nHost: h\r\n\r\nPOST /api/books HTTP/1.1\r\nHost: h\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    );
+
+    s.gates.release("/block");
+    let mut rest = Vec::new();
+    let _ = conn.read_to_end(&mut rest);
+    wait_for("the write is applied", || {
+        api::read_entity_by_id(b"books", b"w2").is_some()
+    });
+}
+
+#[test]
+fn test_only_document_reads_are_dropped_when_their_client_left() {
+    for (request, dropped) in [
+        ("GET /api/books HTTP/1.1", true),
+        ("HEAD /api/books HTTP/1.1", true),
+        ("GET /api/books?limit=5 HTTP/1.1", true),
+        ("GET /api/books/b1 HTTP/1.1", true),
+        ("POST /api/query HTTP/1.1", true),
+        ("POST /api/books HTTP/1.1", false),
+        ("PUT /api/books/b1 HTTP/1.1", false),
+        ("DELETE /api/books/b1 HTTP/1.1", false),
+        ("GET /api/books/count HTTP/1.1", false),
+        ("GET /api/books/schema HTTP/1.1", false),
+        ("GET /api/books/b1/exists HTTP/1.1", false),
+        ("GET /api/export HTTP/1.1", false),
+        ("GET /api/backup HTTP/1.1", false),
+        ("GET /api/entity/types HTTP/1.1", false),
+        ("GET /api/security/user HTTP/1.1", false),
+        ("GET /api/acl/alice HTTP/1.1", false),
+        ("GET /api/hook/books HTTP/1.1", false),
+        ("GET /kv/key HTTP/1.1", false),
+        ("GET /health HTTP/1.1", false),
+        ("GET /api/ HTTP/1.1", false),
+        ("", false),
+    ] {
+        let raw = format!("{request}\r\nHost: h\r\n\r\n");
+        assert_eq!(
+            elysiandb::transport::http::api::stops_when_abandoned(raw.as_bytes()),
+            dropped,
+            "{request}"
+        );
+    }
+}
