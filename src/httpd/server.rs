@@ -1278,18 +1278,48 @@ impl ServerInner {
         self.count_refusal();
         let picked = Instant::now();
         let (read, worker_wait) = st.queue_times(picked);
+        let times = PathTimes {
+            read,
+            worker_wait,
+            ..PathTimes::default()
+        };
         let mut out = Vec::new();
-        let wrote = self.busy_reply().response.write(&mut out);
-        let sent = wrote.is_ok() && st.inner.send_available(&out).is_ok_and(|n| n == out.len());
-        if sent {
-            self.observe_path(&PathTimes {
-                read,
-                worker_wait,
-                write: picked.elapsed(),
-                ..PathTimes::default()
-            });
+        if self.busy_reply().response.write(&mut out).is_err() {
+            self.close_conn(st);
+            return;
         }
-        self.close_conn(st);
+        let sent = match st.inner.send_available(&out) {
+            Ok(n) if n > 0 => n,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => 0,
+            _ => {
+                self.close_conn(st);
+                return;
+            }
+        };
+        if sent == out.len() {
+            self.observe_path(&PathTimes {
+                write: picked.elapsed(),
+                ..times
+            });
+            self.close_conn(st);
+            return;
+        }
+        let Some(hold) = self.reserve(out.len() - sent) else {
+            self.close_conn(st);
+            return;
+        };
+        st.out = Some(Pending {
+            bytes: out,
+            sent,
+            close_after: true,
+            timeout: REFUSAL_WRITE_WINDOW,
+            timing: Box::new(PendingTiming {
+                times,
+                write_from: picked,
+            }),
+            _hold: hold,
+        });
+        self.park_writing(st);
     }
 
     fn left_before_work(&self, st: &ConnState) -> bool {
@@ -1916,5 +1946,95 @@ mod interim_tests {
             server.phases.poller.dispatched.load(Ordering::Relaxed),
             dispatched
         );
+    }
+}
+
+#[cfg(test)]
+mod shed_tests {
+    use super::*;
+    use std::io::Read;
+
+    fn pair() -> (ConnState, TcpStream) {
+        let ln = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let peer = TcpStream::connect(ln.local_addr().expect("local addr")).expect("connect");
+        peer.set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("read timeout");
+        let (stream, remote) = ln.accept().expect("accept");
+        let local = stream.local_addr().expect("local addr");
+        let now = Instant::now();
+        let st = ConnState {
+            inner: Arc::new(ConnInner::new(stream, remote, local)),
+            leftover: Vec::new(),
+            request_num: 0,
+            conn_id: next_conn_id(),
+            conn_time: now,
+            previous_write_timeout: Duration::ZERO,
+            stage: Stage::Idle,
+            end: None,
+            reserved: false,
+            hooked: false,
+            parked: (None, None),
+            out: None,
+            read_at: None,
+            queued_at: Some(now),
+            whole: false,
+            pass: None,
+            refused: false,
+            admission_wait: Duration::ZERO,
+            interim: None,
+            extent: None,
+        };
+        (st, peer)
+    }
+
+    #[test]
+    fn test_a_refusal_that_cannot_be_sent_at_once_is_sent_whole_before_the_close() {
+        let mut cfg = ServerConfig::new(handler(|_| {}));
+        cfg.workers = 1;
+        let server = Server::new(cfg);
+        let ln = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let serving = server.clone();
+        let thread = std::thread::spawn(move || serving.serve(ln));
+        let inner = server.inner.clone();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while inner.poller.lock().is_none() {
+            assert!(Instant::now() < deadline, "the poller starts");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let (st, mut peer) = pair();
+        let chunk = [b'x'; 64 << 10];
+        let mut filler = 0;
+        loop {
+            let before = filler;
+            loop {
+                match st.inner.send_available(&chunk) {
+                    Ok(n) => filler += n,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            if filler == before {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        inner.open.fetch_add(1, Ordering::SeqCst);
+        inner.shed(st, None);
+
+        let mut all = Vec::new();
+        peer.read_to_end(&mut all)
+            .expect("the whole answer, then the close");
+        assert!(all.len() > filler);
+        assert!(all[..filler].iter().all(|&b| b == b'x'));
+        let answer = String::from_utf8_lossy(&all[filler..]);
+        assert!(
+            answer.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+            "{answer}"
+        );
+        assert!(answer.ends_with(MSG_SERVER_BUSY), "{answer}");
+
+        let _ = server.shutdown_with_timeout(Duration::from_secs(5));
+        let _ = thread.join();
     }
 }
