@@ -391,6 +391,7 @@ struct Pending {
     bytes: Vec<u8>,
     sent: usize,
     close_after: bool,
+    rolling: bool,
     timeout: Duration,
     timing: Box<PendingTiming>,
     _hold: PendingHold,
@@ -1312,6 +1313,7 @@ impl ServerInner {
             bytes: out,
             sent,
             close_after: true,
+            rolling: false,
             timeout: REFUSAL_WRITE_WINDOW,
             timing: Box::new(PendingTiming {
                 times,
@@ -1450,7 +1452,7 @@ impl ServerInner {
                     progressed = true;
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    let deadline = if progressed {
+                    let deadline = if progressed && out.rolling {
                         Some(Instant::now() + out.timeout)
                     } else {
                         st.parked.0
@@ -1721,6 +1723,7 @@ impl ServerInner {
                                 bytes: rest,
                                 sent: 0,
                                 close_after: connection_close,
+                                rolling: true,
                                 timeout: write_timeout,
                                 timing: Box::new(PendingTiming {
                                     times,
