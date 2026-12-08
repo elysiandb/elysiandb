@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use elysiandb::httpd::worker_limit_for;
+
 use crate::process::{Server, binary, free_port, spawn_with, write_private};
 use crate::tempdir::TempDir;
 
@@ -44,8 +46,6 @@ fn metric_value(s: &Server, name: &str) -> f64 {
         .unwrap_or_else(|| panic!("{name} is missing:\n{body}"))
 }
 
-const ORDINARY_WORKERS_ON_ONE_PROC: usize = 16;
-
 fn connect(port: u16) -> TcpStream {
     let conn = TcpStream::connect(("127.0.0.1", port)).unwrap_or_else(|e| panic!("{e}"));
     conn.set_read_timeout(Some(Duration::from_secs(20)))
@@ -68,6 +68,7 @@ fn read_all(conn: &mut TcpStream) -> String {
 
 #[test]
 fn test_an_overloaded_server_counts_its_refusals_and_drops_abandoned_reads() {
+    let _serial = crate::serial();
     let dir = TempDir::new();
     let folder = dir.path().join("data");
     let port = free_port();
@@ -103,11 +104,10 @@ log: {{ level: info, format: text }}
     let _stop = Terminate(s.clone());
 
     let restore = "POST /api/restore HTTP/1.1\r\nHost: h\r\nContent-Type: application/gzip\r\nContent-Length: 10\r\n\r\n";
-    let mut holding: Vec<TcpStream> = (0..ORDINARY_WORKERS_ON_ONE_PROC)
-        .map(|_| send_raw(port, restore))
-        .collect();
+    let workers = worker_limit_for(1);
+    let mut holding: Vec<TcpStream> = (0..workers).map(|_| send_raw(port, restore)).collect();
     let deadline = Instant::now() + Duration::from_secs(20);
-    while uploads_left(&folder) < ORDINARY_WORKERS_ON_ONE_PROC {
+    while uploads_left(&folder) < workers {
         if Instant::now() > deadline {
             panic!("every worker holds an upload:\n{}", s.log.string());
         }
@@ -118,9 +118,9 @@ log: {{ level: info, format: text }}
     let mut gone = send_raw(port, read);
     gone.shutdown(Shutdown::Write)
         .unwrap_or_else(|e| panic!("{e}"));
-    std::thread::sleep(Duration::from_millis(300));
+    std::thread::sleep(Duration::from_millis(500));
     let mut waiting = send_raw(port, read);
-    std::thread::sleep(Duration::from_millis(1100));
+    std::thread::sleep(Duration::from_secs(2));
     let mut late = send_raw(port, read);
     let refused = read_all(&mut late);
     assert!(refused.starts_with("HTTP/1.1 503 "), "{refused}");

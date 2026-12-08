@@ -33,7 +33,13 @@ const SHED_AFTER: Duration = Duration::from_secs(1);
 const SHED_EPISODE_GAP: Duration = Duration::from_secs(5);
 
 pub fn worker_limit() -> usize {
-    (procs() * WORKERS_PER_PROC).clamp(MIN_WORKERS, MAX_WORKERS)
+    worker_limit_for(procs())
+}
+
+pub fn worker_limit_for(procs: usize) -> usize {
+    procs
+        .saturating_mul(WORKERS_PER_PROC)
+        .clamp(MIN_WORKERS, MAX_WORKERS)
 }
 
 struct Waiting {
