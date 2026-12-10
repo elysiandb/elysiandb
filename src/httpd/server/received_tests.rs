@@ -733,14 +733,17 @@ fn test_other_requests_are_served_while_a_large_body_is_still_on_its_way() {
 #[test]
 fn test_little_is_kept_behind_an_answer_sent_in_part() {
     let long = format!("X-Pad: {}\r\n", "p".repeat(10_000));
-    let longer = format!("X-Pad: {}\r\n", "p".repeat(34_000));
+    let longer = format!("X-Pad: {}\r\n", "p".repeat(40_000));
     let sized = format!("Content-Length: {BODY}\r\n");
     let chunked = "Transfer-Encoding: chunked\r\nConnection: close\r\n";
     for (extra, body) in [
         (long.as_str(), Vec::new()),
         (longer.as_str(), Vec::new()),
         (sized.as_str(), vec![b'x'; BODY]),
-        (chunked, b"5\r\nhello\r\n0\r\n\r\n".to_vec()),
+        (
+            chunked,
+            [b"1400\r\n", &[b'x'; 5120][..], b"\r\n0\r\n\r\n"].concat(),
+        ),
     ] {
         let s = Running::with(|cfg| cfg.write_timeout = Duration::from_secs(60));
         let mut raw = head("POST", "/big", extra);
@@ -937,4 +940,27 @@ fn test_nothing_is_counted_while_a_refusal_is_written() {
         );
     }
     assert_eq!(*seen.lock(), [(0, false), (0, false)]);
+}
+
+#[test]
+fn test_a_short_chunked_body_above_the_limit_never_outgrows_the_first_bytes() {
+    let server = still(0);
+    let (mut st, mut peer) = pair();
+    let mut raw = head("POST", "/", "Transfer-Encoding: chunked\r\n");
+    raw.extend_from_slice(b"4000\r\n");
+    peer.write_all(&raw).expect("send");
+    while st.leftover.len() < raw.len() {
+        server.inner.fill(&mut st, Instant::now());
+    }
+    peer.write_all(&[b'x'; 12_000]).expect("send more");
+    while st.leftover.len() < RECEIVE_FIRST {
+        server.inner.fill(&mut st, Instant::now());
+    }
+
+    assert_eq!(st.leftover.len(), RECEIVE_FIRST);
+    assert_eq!(st.leftover.capacity(), RECEIVE_FIRST);
+    assert!(matches!(
+        server.inner.fill(&mut st, Instant::now()),
+        Filled::Held
+    ));
 }
