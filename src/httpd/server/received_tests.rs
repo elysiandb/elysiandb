@@ -6,6 +6,7 @@ use super::*;
 
 const LIMIT: usize = 64 << 10;
 const BODY: usize = 20 << 10;
+const BIG: usize = 16 << 20;
 
 struct Running {
     server: Server,
@@ -55,6 +56,10 @@ impl Running {
                 }
             }
             let n = ctx.post_body().len();
+            if uri == "/big" {
+                ctx.set_body(vec![b'b'; BIG]);
+                return;
+            }
             ctx.set_body_string(format!("{uri}|{n}"));
         }));
         cfg.workers = 1;
@@ -78,12 +83,17 @@ impl Running {
         }
     }
 
-    fn fill(&self) -> ReceivedHold {
+    fn crowd(&self) -> ReceivedHold {
         let mut hold = ReceivedHold::new(self.server.inner.received.clone());
         hold.resize(LIMIT);
-        hold.lead();
-        assert!(hold.leads());
         hold
+    }
+
+    fn fill(&self) -> [ReceivedHold; 2] {
+        let mut first = ReceivedHold::new(self.server.inner.received.clone());
+        first.lead();
+        assert!(first.leads());
+        [self.crowd(), first]
     }
 
     fn connect(&self) -> TcpStream {
@@ -219,11 +229,12 @@ fn test_room_ends_at_the_limit_and_one_request_may_pass_it() {
     let server = still(LIMIT);
     let inner = &server.inner;
     let mut hold = ReceivedHold::new(inner.received.clone());
+    let mut first = ReceivedHold::new(inner.received.clone());
     hold.resize(LIMIT - 1);
     assert!(inner.has_room() && inner.may_resume());
     hold.resize(LIMIT);
     assert!(!inner.has_room() && inner.may_resume());
-    hold.lead();
+    first.lead();
     assert!(!inner.may_resume());
     hold.resize(LIMIT - 1);
     assert!(inner.may_resume());
@@ -291,14 +302,15 @@ fn test_longer_requests_wait_for_room_whatever_their_method() {
     let sized = format!("Content-Length: {BODY}\r\n");
     let long = format!("X-Pad: {}\r\n", "p".repeat(6000));
     let mut chunked = head("POST", "/chunked", "Transfer-Encoding: chunked\r\n");
-    chunked.extend_from_slice(b"5\r\n");
+    chunked.extend_from_slice(b"1400\r\n");
+    chunked.resize(chunked.len() + 5000, b'x');
     let mut read = head("GET", "/read", &sized);
     read.resize(read.len() + BODY, b'x');
     let mut conns = [
         (s.send(&post("/post", BODY, BODY)), "/post|20480"),
         (s.send(&read), "/read|20480"),
         (s.send(&head("GET", "/long", &long)), "/long|0"),
-        (s.send(&chunked), "/chunked|5"),
+        (s.send(&chunked), "/chunked|5120"),
     ];
 
     s.wait_held(4);
@@ -310,7 +322,7 @@ fn test_longer_requests_wait_for_room_whatever_their_method() {
     drop(full);
     conns[3]
         .0
-        .write_all(b"hello\r\n0\r\n\r\n")
+        .write_all(&[&[b'x'; 120][..], b"\r\n0\r\n\r\n"].concat())
         .expect("send the end");
     for (conn, want) in &mut conns {
         assert_eq!(read_reply(conn), (200, (*want).to_string()));
@@ -371,6 +383,7 @@ fn test_bodies_waiting_for_a_worker_stay_within_the_limit_and_one_more() {
         })
         .collect();
     wait_for("one body waits for the worker", || s.queued() == 1);
+    s.wait_held(CLIENTS - 1);
     let mut most = 0;
     for _ in 0..200 {
         most = most.max(s.bytes());
@@ -379,8 +392,8 @@ fn test_bodies_waiting_for_a_worker_stay_within_the_limit_and_one_more() {
     assert_eq!(s.queued(), 1);
     assert_eq!(s.held(), CLIENTS - 1);
     assert!(s.server.inner.received.led());
-    assert!(most >= SIZE, "{most}");
-    assert!(most <= 3 * LIMIT + 2 * SIZE, "{most}");
+    assert!(most >= LIMIT, "{most}");
+    assert!(most < LIMIT + SIZE, "{most}");
 
     s.open.store(true, Ordering::SeqCst);
     assert_eq!(read_reply(&mut busy).0, 200);
@@ -694,4 +707,234 @@ fn test_a_long_body_in_pieces_seldom_moves_its_buffer() {
         capacity = st.leftover.capacity();
     }
     assert!(moves <= 6, "{moves}");
+}
+
+#[test]
+fn test_other_requests_are_served_while_a_large_body_is_still_on_its_way() {
+    let s = Running::start();
+    let size = 4 * LIMIT;
+    let mut large = s.send(&post("/large", size, 3 * LIMIT));
+    wait_for("the large body is read past the limit", || {
+        s.server.inner.received.led() && s.held() == 0 && s.bytes() == 0
+    });
+
+    for _ in 0..3 {
+        let mut conn = s.send(&post("/other", BODY, BODY));
+        assert_eq!(read_reply(&mut conn), (200, format!("/other|{BODY}")));
+    }
+    assert!(s.server.inner.received.led());
+    assert_eq!(s.served(), ["/other", "/other", "/other"]);
+
+    large.write_all(&vec![b'x'; LIMIT]).expect("send the rest");
+    assert_eq!(read_reply(&mut large), (200, format!("/large|{size}")));
+    s.wait_empty();
+}
+
+#[test]
+fn test_little_is_kept_behind_an_answer_sent_in_part() {
+    let long = format!("X-Pad: {}\r\n", "p".repeat(10_000));
+    let longer = format!("X-Pad: {}\r\n", "p".repeat(34_000));
+    let sized = format!("Content-Length: {BODY}\r\n");
+    let chunked = "Transfer-Encoding: chunked\r\nConnection: close\r\n";
+    for (extra, body) in [
+        (long.as_str(), Vec::new()),
+        (longer.as_str(), Vec::new()),
+        (sized.as_str(), vec![b'x'; BODY]),
+        (chunked, b"5\r\nhello\r\n0\r\n\r\n".to_vec()),
+    ] {
+        let s = Running::with(|cfg| cfg.write_timeout = Duration::from_secs(60));
+        let mut raw = head("POST", "/big", extra);
+        raw.extend_from_slice(&body);
+        raw.resize(raw.len() + 40_000, b'n');
+        let conn = s.send(&raw);
+        wait_for("the answer waits for its reader", || {
+            s.server.path_view().writing == 1
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(s.bytes(), 0, "{}", &extra[..20]);
+        drop(conn);
+        s.wait_empty();
+    }
+}
+
+#[test]
+fn test_what_follows_a_request_is_kept_in_a_buffer_of_its_size() {
+    let (mut st, _peer) = pair();
+    let mut br = BufReader::with_capacity(
+        2600,
+        PrefixReader::new(vec![b'x'; 3100], None, st.inner.clone()),
+    );
+    let mut one = [0u8; 1];
+    assert_eq!(br.read(&mut one).expect("read"), 1);
+
+    st.keep_rest(&mut br);
+    assert_eq!(st.leftover.len(), 3099);
+    assert_eq!(st.leftover.capacity(), 3099);
+}
+
+#[test]
+fn test_a_resumed_request_leads_only_without_room() {
+    let server = still(LIMIT);
+    let inner = &server.inner;
+    for crowded in [false, true] {
+        *inner.poller.lock() = Some(Arc::new(Poller::new().expect("poller")));
+        let mut hold = ReceivedHold::new(inner.received.clone());
+        hold.resize(if crowded { LIMIT } else { 0 });
+        let (mut st, _peer) = pair();
+        st.leftover = post("/body", BODY, 100);
+        st.stage = Stage::Head;
+        inner.resumed(st);
+        assert_eq!(inner.received.led(), crowded);
+        *inner.poller.lock() = None;
+        assert!(!inner.received.led());
+    }
+}
+
+#[test]
+fn test_a_released_buffer_is_no_longer_counted() {
+    let server = still(LIMIT);
+    let (mut st, _peer) = pair();
+    st.leftover = vec![b'x'; BODY];
+    server.inner.count_received(&mut st);
+    assert_eq!(server.inner.received.bytes(), BODY - RECEIVE_FIRST);
+    st.leftover = Vec::new();
+    server.inner.count_received(&mut st);
+    assert_eq!(server.inner.received.bytes(), 0);
+}
+
+#[test]
+fn test_a_request_of_exactly_the_first_bytes_is_served_above_the_limit() {
+    let s = Running::start();
+    let _full = s.fill();
+    let length = RECEIVE_FIRST - post("/exact", 1000, 0).len();
+    let raw = post("/exact", length, length);
+    assert_eq!(raw.len(), RECEIVE_FIRST);
+
+    let mut conn = s.send(&raw[..2000]);
+    std::thread::sleep(Duration::from_millis(50));
+    conn.write_all(&raw[2000..]).expect("send the rest");
+    assert_eq!(read_reply(&mut conn), (200, format!("/exact|{length}")));
+}
+
+#[test]
+fn test_a_short_chunked_body_in_pieces_is_served_above_the_limit() {
+    let s = Running::start();
+    let _full = s.fill();
+    let mut conn = s.send(&head("POST", "/chunks", "Transfer-Encoding: chunked\r\n"));
+    for piece in ["5\r\nhel", "lo\r\n", "0\r\n\r\n"] {
+        std::thread::sleep(Duration::from_millis(30));
+        conn.write_all(piece.as_bytes()).expect("send a piece");
+    }
+    assert_eq!(read_reply(&mut conn), (200, "/chunks|5".to_string()));
+}
+
+#[test]
+fn test_a_waiting_chunked_request_gets_its_interim_answer_only_once_there_is_room() {
+    let s = Running::start();
+    let full = s.fill();
+    let extra = "Expect: 100-continue\r\nTransfer-Encoding: chunked\r\n";
+    let mut conn = s.send(&head("POST", "/expect", extra));
+
+    s.wait_held(1);
+    assert!(silent(&conn, Duration::from_millis(300)));
+
+    drop(full);
+    let mut got = [0u8; CONTINUE.len()];
+    conn.read_exact(&mut got).expect("the interim answer");
+    assert_eq!(got, CONTINUE);
+    conn.write_all(b"5\r\nhello\r\n0\r\n\r\n")
+        .expect("send the body");
+    assert_eq!(read_reply(&mut conn), (200, "/expect|5".to_string()));
+}
+
+#[test]
+fn test_a_worker_wakes_the_poller_only_for_the_request_that_led() {
+    let server = still(LIMIT);
+    let inner = &server.inner;
+    let poller = Arc::new(Poller::new().expect("poller"));
+    *inner.poller.lock() = Some(poller.clone());
+    for led in [false, true] {
+        let (mut st, _peer) = pair();
+        st.leftover = post("/body", BODY, BODY);
+        inner.count_received(&mut st);
+        if led {
+            inner.hold_of(&mut st).lead();
+        }
+        inner.run_conn(
+            st,
+            &Turn {
+                expired: true,
+                reserve: false,
+            },
+        );
+        assert_eq!(poller.woken(), led);
+        assert_eq!(inner.received.bytes(), 0);
+        assert!(!inner.received.led());
+    }
+}
+
+#[test]
+fn test_requests_that_lead_in_turn_follow_each_other_without_pauses() {
+    const CLIENTS: usize = 30;
+    let s = Running::start();
+    let full = s.fill();
+    let mut conns: Vec<_> = (0..CLIENTS)
+        .map(|_| s.send(&post("/turn", BODY, BODY)))
+        .collect();
+    s.wait_held(CLIENTS);
+
+    let [_crowd, first] = full;
+    let from = Instant::now();
+    drop(first);
+    for conn in &mut conns {
+        assert_eq!(read_reply(conn), (200, format!("/turn|{BODY}")));
+    }
+    let took = from.elapsed();
+    assert!(took < Duration::from_millis(1500), "{took:?}");
+}
+
+#[test]
+fn test_a_long_head_in_pieces_fills_its_buffer_before_a_larger_one() {
+    let server = still(1 << 20);
+    let (mut st, mut peer) = pair();
+    peer.set_nodelay(true).expect("no delay");
+    let raw = head("GET", "/", &format!("X-Pad: {}\r\n", "p".repeat(12_000)));
+    receive(&server, &mut st, &mut peer, &raw[..4500]);
+    for part in raw[4500..8000].chunks(500) {
+        receive(&server, &mut st, &mut peer, part);
+        assert_eq!(st.leftover.capacity(), 2 * RECEIVE_FIRST);
+    }
+    receive(&server, &mut st, &mut peer, &raw[8000..8500]);
+    assert_eq!(st.leftover.capacity(), 3 * RECEIVE_FIRST);
+}
+
+#[test]
+fn test_nothing_is_counted_while_a_refusal_is_written() {
+    let total: Arc<OnceLock<Arc<Received>>> = Arc::new(OnceLock::new());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (t, counts) = (total.clone(), seen.clone());
+    let mut cfg = ServerConfig::new(handler(|_| {}));
+    cfg.workers = 1;
+    cfg.observe_path = Some(Arc::new(move |_| {
+        counts.lock().extend(t.get().map(|r| (r.bytes(), r.led())));
+    }));
+    let server = limited(cfg, LIMIT);
+    let inner = &server.inner;
+    assert!(total.set(inner.received.clone()).is_ok());
+    for led in [false, true] {
+        let (mut st, _peer) = pair();
+        st.leftover = post("/body", BODY, BODY);
+        inner.count_received(&mut st);
+        if led {
+            inner.hold_of(&mut st).lead();
+        }
+        inner.run_conn(
+            st,
+            &Turn {
+                expired: true,
+                reserve: false,
+            },
+        );
+    }
+    assert_eq!(*seen.lock(), [(0, false), (0, false)]);
 }

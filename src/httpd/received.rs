@@ -17,6 +17,21 @@ impl Received {
     pub(crate) fn led(&self) -> bool {
         self.led.load(Ordering::Acquire)
     }
+
+    fn change(&self, before: usize, after: usize) {
+        if before == after {
+            return;
+        }
+        let _ = self
+            .bytes
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |bytes| {
+                Some(if after > before {
+                    bytes.saturating_add(after - before)
+                } else {
+                    bytes.saturating_sub(before - after)
+                })
+            });
+    }
 }
 
 pub(crate) struct ReceivedHold {
@@ -36,24 +51,15 @@ impl ReceivedHold {
 
     pub(crate) fn resize(&mut self, n: usize) {
         let before = std::mem::replace(&mut self.n, n);
-        if before == n {
-            return;
+        if !self.leads {
+            self.total.change(before, n);
         }
-        let _ = self
-            .total
-            .bytes
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |bytes| {
-                Some(if n > before {
-                    bytes.saturating_add(n - before)
-                } else {
-                    bytes.saturating_sub(before - n)
-                })
-            });
     }
 
     pub(crate) fn lead(&mut self) {
-        if !self.leads {
-            self.leads = !self.total.led.swap(true, Ordering::AcqRel);
+        if !self.leads && !self.total.led.swap(true, Ordering::AcqRel) {
+            self.leads = true;
+            self.total.change(self.n, 0);
         }
     }
 
@@ -64,9 +70,10 @@ impl ReceivedHold {
 
 impl Drop for ReceivedHold {
     fn drop(&mut self) {
-        self.resize(0);
         if self.leads {
             self.total.led.store(false, Ordering::Release);
+        } else {
+            self.total.change(self.n, 0);
         }
     }
 }
@@ -91,6 +98,27 @@ mod tests {
         assert_eq!(total.bytes(), 130);
         a.resize(40);
         assert_eq!(total.bytes(), 70);
+        drop(a);
+        assert_eq!(total.bytes(), 30);
+        drop(b);
+        assert_eq!(total.bytes(), 0);
+    }
+
+    #[test]
+    fn test_the_leading_hold_is_left_out_of_the_total() {
+        let total = Arc::new(Received::default());
+        let mut a = ReceivedHold::new(total.clone());
+        let mut b = ReceivedHold::new(total.clone());
+        a.resize(100);
+        b.resize(30);
+
+        a.lead();
+        assert_eq!(total.bytes(), 30);
+        a.resize(500);
+        b.lead();
+        assert_eq!(total.bytes(), 30);
+        a.resize(10);
+        assert_eq!(total.bytes(), 30);
         drop(a);
         assert_eq!(total.bytes(), 30);
         drop(b);

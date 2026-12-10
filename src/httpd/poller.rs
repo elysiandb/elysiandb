@@ -35,10 +35,6 @@ pub(crate) trait Host<T>: Send + Sync {
 
     fn woke(&self, _now: Instant) {}
 
-    fn has_room(&self) -> bool {
-        true
-    }
-
     fn may_resume(&self) -> bool {
         true
     }
@@ -205,7 +201,7 @@ impl<T: Parked> Poller<T> {
                 let next = reg.deadlines.iter().next().map(|(d, _)| *d);
                 let now = Instant::now();
                 let mut t = next.map(|d| d.saturating_duration_since(now));
-                if !reg.held.is_empty() && host.has_room() {
+                if !reg.held.is_empty() && host.may_resume() {
                     t = Some(Duration::ZERO);
                 } else if stopping || !reg.held.is_empty() {
                     t = Some(t.map_or(STOP_TICK, |t| t.min(STOP_TICK)));
@@ -279,6 +275,14 @@ impl<T> Poller<T> {
     pub(crate) fn held(&self) -> usize {
         self.registry.lock().held.len()
     }
+
+    pub(crate) fn woken(&self) -> bool {
+        let mut ready = Vec::new();
+        self.selector
+            .wait(&mut ready, Some(Duration::ZERO))
+            .expect("look at the selector");
+        ready.contains(&WAKE_TOKEN)
+    }
 }
 
 #[cfg(test)]
@@ -310,7 +314,6 @@ mod tests {
     #[derive(Default)]
     struct Seen {
         stop: AtomicBool,
-        room: AtomicBool,
         resumes: AtomicBool,
         rounds: AtomicUsize,
         resumed: Mutex<Vec<(usize, usize)>>,
@@ -343,10 +346,6 @@ mod tests {
             self.rounds.fetch_add(1, Ordering::SeqCst);
         }
 
-        fn has_room(&self) -> bool {
-            self.room.load(Ordering::SeqCst)
-        }
-
         fn may_resume(&self) -> bool {
             self.resumes.load(Ordering::SeqCst)
         }
@@ -365,10 +364,9 @@ mod tests {
     }
 
     impl Running {
-        fn start(poller: Poller<Waiting>, room: bool, resumes: bool) -> Running {
+        fn start(poller: Poller<Waiting>, resumes: bool) -> Running {
             let poller = Arc::new(poller);
             let seen = Arc::new(Seen::default());
-            seen.room.store(room, Ordering::SeqCst);
             seen.resumes.store(resumes, Ordering::SeqCst);
             let (p, s) = (poller.clone(), seen.clone());
             let thread = std::thread::spawn(move || p.run(&s));
@@ -380,7 +378,6 @@ mod tests {
         }
 
         fn finish(&mut self) {
-            self.seen.room.store(true, Ordering::SeqCst);
             self.seen.resumes.store(true, Ordering::SeqCst);
             self.seen.stop.store(true, Ordering::SeqCst);
             self.poller.wake();
@@ -421,7 +418,7 @@ mod tests {
         for (id, after) in [(0, 30), (1, 10), (2, 20), (3, 10)] {
             hold(&p, id, None, start + Duration::from_millis(after));
         }
-        let r = Running::start(p, true, true);
+        let r = Running::start(p, true);
 
         wait_for("every connection comes back", || {
             r.seen.resumed.lock().len() == 4
@@ -440,7 +437,7 @@ mod tests {
             hold(&p, id, None, start);
         }
         let from = Instant::now();
-        let r = Running::start(p, true, true);
+        let r = Running::start(p, true);
 
         wait_for("every connection comes back", || {
             r.seen.resumed.lock().len() == total
@@ -458,11 +455,18 @@ mod tests {
     fn test_the_poller_paces_itself_while_held_connections_cannot_come_back() {
         let p = poller();
         hold(&p, 0, None, Instant::now());
-        let r = Running::start(p, false, false);
+        let from = Instant::now();
+        let r = Running::start(p, false);
 
-        std::thread::sleep(STOP_TICK * 5);
+        wait_for("the poller looks again", || {
+            r.seen.rounds.load(Ordering::SeqCst) >= 3
+        });
         let rounds = r.seen.rounds.load(Ordering::SeqCst);
-        assert!((1..=6).contains(&rounds), "{rounds}");
+        let ticks = from.elapsed().as_millis() / STOP_TICK.as_millis();
+        assert!(
+            rounds as u128 <= ticks + 1,
+            "{rounds} rounds, {ticks} ticks"
+        );
         assert!(r.seen.resumed.lock().is_empty());
 
         r.seen.resumes.store(true, Ordering::SeqCst);
@@ -473,7 +477,7 @@ mod tests {
 
     #[test]
     fn test_the_poller_sleeps_when_nothing_is_held() {
-        let r = Running::start(poller(), false, true);
+        let r = Running::start(poller(), true);
 
         std::thread::sleep(STOP_TICK * 4);
         assert_eq!(r.seen.rounds.load(Ordering::SeqCst), 0);
@@ -498,7 +502,7 @@ mod tests {
         assert!(p.register(conn, None, None).is_ok());
         std::thread::sleep(Duration::from_millis(50));
         hold(&p, 2, None, Instant::now());
-        let r = Running::start(p, true, true);
+        let r = Running::start(p, true);
 
         wait_for("both are handled", || r.seen.order.lock().len() == 2);
         assert_eq!(*r.seen.order.lock(), [2, 1]);
@@ -509,7 +513,7 @@ mod tests {
         let p = poller();
         let (conn, _peer) = with_input(7);
         assert!(p.hold(conn, None, Instant::now()).is_ok());
-        let r = Running::start(p, false, false);
+        let r = Running::start(p, false);
 
         std::thread::sleep(STOP_TICK * 3);
         assert!(r.seen.ready.lock().is_empty());
@@ -521,7 +525,7 @@ mod tests {
         let p = poller();
         let now = Instant::now();
         hold(&p, 3, Some(now + Duration::from_millis(50)), now);
-        let mut r = Running::start(p, false, false);
+        let mut r = Running::start(p, false);
 
         wait_for("the connection expires", || {
             !r.seen.expired.lock().is_empty()
@@ -534,7 +538,7 @@ mod tests {
 
     #[test]
     fn test_a_poller_that_ended_gives_back_a_connection_to_hold() {
-        let mut r = Running::start(poller(), true, true);
+        let mut r = Running::start(poller(), true);
         r.finish();
 
         let back = r.poller.hold(Waiting::new(5), None, Instant::now());

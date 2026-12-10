@@ -291,9 +291,17 @@ impl ConnState {
         match self.stage {
             Stage::Idle | Stage::Head => self.leftover.len() >= RECEIVE_FIRST,
             Stage::Fixed { total } => total > RECEIVE_FIRST,
-            Stage::Chunked(_) => true,
+            Stage::Chunked(_) => self.interim.is_some() || self.leftover.len() >= RECEIVE_FIRST,
             Stage::Ready => false,
         }
+    }
+
+    fn keep_rest(&mut self, br: &mut BufReader<PrefixReader>) {
+        self.leftover = br.take_buffered();
+        let (rest, end) = br.get_mut().take_rest();
+        self.leftover.reserve_exact(rest.len());
+        self.leftover.extend_from_slice(&rest);
+        self.end = end;
     }
 
     fn owes_interim(&self) -> bool {
@@ -634,10 +642,6 @@ impl Host<ConnState> for ServerInner {
         self.close_conn(st);
     }
 
-    fn has_room(&self) -> bool {
-        self.received.bytes() < self.received_limit
-    }
-
     fn may_resume(&self) -> bool {
         self.has_room() || !self.received.led()
     }
@@ -679,6 +683,16 @@ impl ServerInner {
 
     pub(crate) fn accept_done(&self) -> bool {
         !self.accept_running.load(Ordering::SeqCst)
+    }
+
+    fn has_room(&self) -> bool {
+        self.received.bytes() < self.received_limit
+    }
+
+    fn wake_poller(&self) {
+        if let Some(poller) = self.poller.lock().clone() {
+            poller.wake();
+        }
     }
 
     fn concurrency(&self) -> usize {
@@ -786,12 +800,17 @@ impl ServerInner {
                 st.stage = Stage::Ready;
                 return Filled::Go;
             }
-            let step = if st.leftover.capacity() == 0 {
-                RECEIVE_FIRST
-            } else if short {
-                RECEIVE_FIRST.saturating_sub(st.leftover.len())
-            } else {
+            let heading = matches!(st.stage, Stage::Idle | Stage::Head);
+            let first = RECEIVE_FIRST.saturating_sub(st.leftover.len());
+            let spare = st.leftover.capacity().saturating_sub(st.leftover.len());
+            let step = if !heading && !short {
                 RECEIVE_STEP
+            } else if first > 0 {
+                first
+            } else if spare > 0 {
+                spare.min(RECEIVE_FIRST)
+            } else {
+                RECEIVE_FIRST
             };
             let want = room.min(step);
             if st.leftover.len().saturating_add(want) <= RECEIVE_EXACT {
@@ -1332,7 +1351,11 @@ impl ServerInner {
 
     fn run_conn(self: &Arc<Self>, mut st: ConnState, turn: &Turn) {
         let serving = ServingMark::new(&self.phases.workers);
+        let led = st.leads();
         drop(st.held.take());
+        if led {
+            self.wake_poller();
+        }
         if turn.expired {
             self.refuse(st);
             return;
@@ -1678,10 +1701,9 @@ impl ServerInner {
                 if !rest.is_empty() {
                     match self.reserve(rest.len()) {
                         Some(hold) => {
-                            st.leftover = br.take_buffered();
-                            let (more, end) = br.get_mut().take_rest();
-                            st.leftover.extend_from_slice(&more);
-                            st.end = end;
+                            if !connection_close {
+                                st.keep_rest(&mut br);
+                            }
                             st.out = Some(Pending {
                                 bytes: rest,
                                 sent: 0,
@@ -1716,10 +1738,7 @@ impl ServerInner {
                 }
             }
 
-            st.leftover = br.take_buffered();
-            let (rest, end) = br.get_mut().take_rest();
-            st.leftover.extend_from_slice(&rest);
-            st.end = end;
+            st.keep_rest(&mut br);
 
             if let Some(h) = hijack_handler {
                 if let Err(e) = st.inner.blocking() {
