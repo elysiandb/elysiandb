@@ -184,6 +184,9 @@ fn queue_timeout(ms: i64) -> Duration {
 }
 
 fn reserved_route(h: &RequestHeader) -> bool {
+    if !h.is_get() && !h.is_head() {
+        return false;
+    }
     let uri = h.request_uri();
     let path = match uri.iter().position(|&c| c == b'?') {
         Some(i) => &uri[..i],
@@ -316,5 +319,48 @@ pub fn http_connections() -> i64 {
     match HTTP_SERVER.lock().as_ref() {
         Some(srv) => i64::from(srv.open_connections()),
         None => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reserved(raw: &str) -> bool {
+        let mut h = RequestHeader::new();
+        h.parse(raw.as_bytes()).expect("a valid head");
+        reserved_route(&h)
+    }
+
+    #[test]
+    fn test_reading_the_health_routes_takes_the_reserved_lane() {
+        for method in ["GET", "HEAD"] {
+            for path in ["/health", "/ready", "/health?full=1"] {
+                assert!(
+                    reserved(&format!("{method} {path} HTTP/1.1\r\nHost: h\r\n\r\n")),
+                    "{method} {path}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_any_other_method_on_the_health_routes_takes_the_ordinary_lane() {
+        for method in ["POST", "PUT", "PATCH", "DELETE", "OPTIONS", "get"] {
+            for path in ["/health", "/ready"] {
+                assert!(
+                    !reserved(&format!(
+                        "{method} {path} HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello"
+                    )),
+                    "{method} {path}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_other_routes_take_the_ordinary_lane() {
+        assert!(!reserved("GET /healthy HTTP/1.1\r\nHost: h\r\n\r\n"));
+        assert!(!reserved("GET /api/health HTTP/1.1\r\nHost: h\r\n\r\n"));
     }
 }
