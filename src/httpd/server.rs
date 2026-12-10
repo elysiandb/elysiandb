@@ -18,6 +18,7 @@ use super::header::{ParseError, RequestHeader};
 use super::intake::{Chunks, Stage, Verdict, with_scratch};
 use super::listener::{Wait, WakePipe, configure_accepted, wait_readable};
 use super::poller::{Host, Interest, Parked, Poller};
+use super::received::{MAX_RECEIVED_BYTES, Received, ReceivedHold};
 use super::request::{DEFAULT_MAX_REQUEST_BODY_SIZE, HeadError, RequestError, quiet_io};
 use super::workers::{Pool, PoolView, RESERVE_WORKERS, Turn, pool, started_pool};
 use crate::kv;
@@ -39,6 +40,7 @@ const NEW_CONN_CLOSABLE_AFTER: Duration = Duration::from_secs(5);
 const WORKER_STACK_SIZE: usize = 8 << 20;
 const RECEIVE_FIRST: usize = 4 << 10;
 const RECEIVE_STEP: usize = 16 << 10;
+const RECEIVE_EXACT: usize = 32 << 10;
 const CHUNKED_SLACK: usize = 64 << 10;
 const REFUSAL_WRITE_WINDOW: Duration = Duration::from_secs(1);
 const ACCEPT_RETRY_MIN: Duration = Duration::from_millis(5);
@@ -277,9 +279,23 @@ pub(crate) struct ConnState {
     refused: bool,
     admission_wait: Duration,
     interim: Option<usize>,
+    held: Option<ReceivedHold>,
 }
 
 impl ConnState {
+    fn leads(&self) -> bool {
+        self.held.as_ref().is_some_and(ReceivedHold::leads)
+    }
+
+    fn outgrows_first(&self) -> bool {
+        match self.stage {
+            Stage::Idle | Stage::Head => self.leftover.len() >= RECEIVE_FIRST,
+            Stage::Fixed { total } => total > RECEIVE_FIRST,
+            Stage::Chunked(_) => true,
+            Stage::Ready => false,
+        }
+    }
+
     fn owes_interim(&self) -> bool {
         self.interim.is_some_and(|n| n < CONTINUE.len())
     }
@@ -438,6 +454,8 @@ pub(crate) struct ServerInner {
     last_overflow_log: Mutex<Option<Instant>>,
     own_pool: Option<Pool>,
     pending_bytes: Arc<Mutex<PendingTotal>>,
+    received: Arc<Received>,
+    received_limit: usize,
     phases: Phases,
     gate: Arc<Gate>,
 }
@@ -488,6 +506,7 @@ enum Filled {
     Go,
     More,
     Wait,
+    Held,
     Closed,
 }
 
@@ -512,6 +531,8 @@ impl Server {
                 poller: Mutex::new(None),
                 last_overflow_log: Mutex::new(None),
                 pending_bytes: Arc::new(Mutex::new(PendingTotal::default())),
+                received: Arc::new(Received::default()),
+                received_limit: MAX_RECEIVED_BYTES,
                 phases: Phases::default(),
                 gate: Arc::new(Gate::default()),
             }),
@@ -613,6 +634,21 @@ impl Host<ConnState> for ServerInner {
         self.close_conn(st);
     }
 
+    fn has_room(&self) -> bool {
+        self.received.bytes() < self.received_limit
+    }
+
+    fn may_resume(&self) -> bool {
+        self.has_room() || !self.received.led()
+    }
+
+    fn resumed(self: &Arc<Self>, mut st: ConnState) {
+        if !self.has_room() {
+            self.hold_of(&mut st).lead();
+        }
+        self.ready(st);
+    }
+
     fn ready(self: &Arc<Self>, mut st: ConnState) {
         if st.out.is_some() {
             self.flush_pending(st);
@@ -623,6 +659,7 @@ impl Host<ConnState> for ServerInner {
             Filled::Go => self.dispatch(st, now),
             Filled::Closed => self.close_conn(st),
             Filled::Wait => self.park_partial(st),
+            Filled::Held => self.hold_back(st, now),
             Filled::More => {
                 if st.leftover.is_empty() {
                     let (deadline, closable_at) = st.parked;
@@ -703,8 +740,37 @@ impl ServerInner {
         st.whole = false;
     }
 
+    fn hold_of<'a>(&self, st: &'a mut ConnState) -> &'a mut ReceivedHold {
+        st.held
+            .get_or_insert_with(|| ReceivedHold::new(self.received.clone()))
+    }
+
+    fn count_received(&self, st: &mut ConnState) {
+        let n = st.leftover.capacity().saturating_sub(RECEIVE_FIRST);
+        if n > 0 || st.held.is_some() {
+            self.hold_of(st).resize(n);
+        }
+    }
+
+    fn hold_back(&self, st: ConnState, now: Instant) {
+        let poller = self.poller.lock().clone();
+        let Some(poller) = poller else {
+            self.close_conn(st);
+            return;
+        };
+        let deadline = st.inner.read_deadline();
+        let since = st.read_at.unwrap_or(now);
+        if let Err(st) = poller.hold(st, deadline, since) {
+            self.close_conn(st);
+        }
+    }
+
     fn fill(&self, st: &mut ConnState, now: Instant) -> Filled {
         loop {
+            let short = !self.has_room() && !st.leads();
+            if short && st.outgrows_first() {
+                return Filled::Held;
+            }
             if let Some(waiting) = self.send_interim(st) {
                 return waiting;
             }
@@ -722,10 +788,22 @@ impl ServerInner {
             }
             let step = if st.leftover.capacity() == 0 {
                 RECEIVE_FIRST
+            } else if short {
+                RECEIVE_FIRST.saturating_sub(st.leftover.len())
             } else {
                 RECEIVE_STEP
             };
-            let end = match st.inner.receive_available(&mut st.leftover, room.min(step)) {
+            let want = room.min(step);
+            if st.leftover.len().saturating_add(want) <= RECEIVE_EXACT {
+                st.leftover.reserve_exact(want);
+            }
+            let received = st.inner.receive_available(&mut st.leftover, want);
+            let waits = matches!(&received, Err(e) if e.kind() == io::ErrorKind::WouldBlock);
+            if waits && st.leftover.len() <= RECEIVE_FIRST {
+                st.leftover.shrink_to(RECEIVE_FIRST);
+            }
+            self.count_received(st);
+            let end = match received {
                 Ok(0) => ReadEnd::Eof,
                 Ok(n) => {
                     if st.leftover.len() == n {
@@ -1005,6 +1083,7 @@ impl ServerInner {
             refused: false,
             admission_wait: Duration::ZERO,
             interim: None,
+            held: None,
         };
         self.register(st, None, Some(now + NEW_CONN_CLOSABLE_AFTER));
     }
@@ -1028,6 +1107,7 @@ impl ServerInner {
     }
 
     fn register(&self, mut st: ConnState, deadline: Option<Instant>, closable_at: Option<Instant>) {
+        self.count_received(&mut st);
         let poller = self.poller.lock().clone();
         let Some(poller) = poller else {
             self.close_conn(st);
@@ -1058,7 +1138,8 @@ impl ServerInner {
         self.submit_conn(st, now);
     }
 
-    fn requeue(self: &Arc<Self>, st: ConnState) {
+    fn requeue(self: &Arc<Self>, mut st: ConnState) {
+        self.count_received(&mut st);
         self.phases.workers.requeued.fetch_add(1, Ordering::Relaxed);
         self.submit_conn(st, Instant::now());
     }
@@ -1249,8 +1330,9 @@ impl ServerInner {
         self.close_conn(st);
     }
 
-    fn run_conn(self: &Arc<Self>, st: ConnState, turn: &Turn) {
+    fn run_conn(self: &Arc<Self>, mut st: ConnState, turn: &Turn) {
         let serving = ServingMark::new(&self.phases.workers);
+        drop(st.held.take());
         if turn.expired {
             self.refuse(st);
             return;
@@ -1756,6 +1838,9 @@ fn watch_admissions(gate: &Gate, server: &Weak<ServerInner>) {
 }
 
 #[cfg(test)]
+mod received_tests;
+
+#[cfg(test)]
 mod interim_tests {
     use super::*;
 
@@ -1769,7 +1854,7 @@ mod interim_tests {
         Server::new(cfg).inner
     }
 
-    fn pair() -> (ConnState, TcpStream) {
+    pub(super) fn pair() -> (ConnState, TcpStream) {
         let ln = TcpListener::bind("127.0.0.1:0").expect("bind");
         let peer = TcpStream::connect(ln.local_addr().expect("local addr")).expect("connect");
         peer.set_read_timeout(Some(Duration::from_secs(5)))
@@ -1797,6 +1882,7 @@ mod interim_tests {
             refused: false,
             admission_wait: Duration::ZERO,
             interim: None,
+            held: None,
         };
         (st, peer)
     }

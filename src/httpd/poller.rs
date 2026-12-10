@@ -10,6 +10,7 @@ use crate::sync::Mutex;
 
 const WAKE_TOKEN: u64 = u64::MAX;
 const STOP_TICK: Duration = Duration::from_millis(100);
+const RESUME_BATCH: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Interest {
@@ -33,6 +34,18 @@ pub(crate) trait Host<T>: Send + Sync {
     fn ready(self: &Arc<Self>, conn: T);
 
     fn woke(&self, _now: Instant) {}
+
+    fn has_room(&self) -> bool {
+        true
+    }
+
+    fn may_resume(&self) -> bool {
+        true
+    }
+
+    fn resumed(self: &Arc<Self>, conn: T) {
+        self.ready(conn);
+    }
 }
 
 struct Entry<T> {
@@ -40,13 +53,41 @@ struct Entry<T> {
     interest: Interest,
     deadline: Option<Instant>,
     closable_at: Option<Instant>,
+    held: Option<Instant>,
 }
 
 struct Registry<T> {
     entries: HashMap<u64, Entry<T>>,
     deadlines: BTreeSet<(Instant, u64)>,
+    held: BTreeSet<(Instant, u64)>,
     next_token: u64,
     exited: bool,
+}
+
+impl<T> Registry<T> {
+    fn insert(&mut self, entry: Entry<T>) -> u64 {
+        let token = self.next_token;
+        self.next_token += 1;
+        if let Some(d) = entry.deadline {
+            self.deadlines.insert((d, token));
+        }
+        if let Some(since) = entry.held {
+            self.held.insert((since, token));
+        }
+        self.entries.insert(token, entry);
+        token
+    }
+
+    fn remove(&mut self, token: u64) -> Option<Entry<T>> {
+        let entry = self.entries.remove(&token)?;
+        if let Some(d) = entry.deadline {
+            self.deadlines.remove(&(d, token));
+        }
+        if let Some(since) = entry.held {
+            self.held.remove(&(since, token));
+        }
+        Some(entry)
+    }
 }
 
 pub(crate) struct Poller<T> {
@@ -66,6 +107,7 @@ impl<T: Parked> Poller<T> {
             registry: Mutex::new(Registry {
                 entries: HashMap::new(),
                 deadlines: BTreeSet::new(),
+                held: BTreeSet::new(),
                 next_token: 1,
                 exited: false,
             }),
@@ -86,28 +128,17 @@ impl<T: Parked> Poller<T> {
         if reg.exited {
             return Err(conn);
         }
-        let token = reg.next_token;
-        reg.next_token += 1;
         let fd = conn.fd();
         let interest = conn.interest();
-        if let Some(d) = deadline {
-            reg.deadlines.insert((d, token));
-        }
-        reg.entries.insert(
-            token,
-            Entry {
-                conn,
-                interest,
-                deadline,
-                closable_at,
-            },
-        );
+        let token = reg.insert(Entry {
+            conn,
+            interest,
+            deadline,
+            closable_at,
+            held: None,
+        });
         if self.selector.add(fd, token, true, interest).is_err() {
-            let entry = reg.entries.remove(&token);
-            if let Some(d) = deadline {
-                reg.deadlines.remove(&(d, token));
-            }
-            return match entry {
+            return match reg.remove(token) {
                 Some(e) => Err(e.conn),
                 None => Ok(()),
             };
@@ -119,13 +150,46 @@ impl<T: Parked> Poller<T> {
         Ok(())
     }
 
-    fn take(&self, reg: &mut Registry<T>, token: u64) -> Option<T> {
-        let entry = reg.entries.remove(&token)?;
-        if let Some(d) = entry.deadline {
-            reg.deadlines.remove(&(d, token));
+    pub(crate) fn hold(&self, conn: T, deadline: Option<Instant>, since: Instant) -> Result<(), T> {
+        let mut reg = self.registry.lock();
+        if reg.exited {
+            return Err(conn);
         }
-        let _ = self.selector.delete(entry.conn.fd(), entry.interest);
+        let interest = conn.interest();
+        reg.insert(Entry {
+            conn,
+            interest,
+            deadline,
+            closable_at: None,
+            held: Some(since),
+        });
+        Ok(())
+    }
+
+    fn take(&self, reg: &mut Registry<T>, token: u64) -> Option<T> {
+        let entry = reg.remove(token)?;
+        if entry.held.is_none() {
+            let _ = self.selector.delete(entry.conn.fd(), entry.interest);
+        }
         Some(entry.conn)
+    }
+
+    fn take_held(&self) -> Option<T> {
+        let mut reg = self.registry.lock();
+        let (_, token) = reg.held.first().copied()?;
+        self.take(&mut reg, token)
+    }
+
+    fn resume<H: Host<T>>(&self, host: &Arc<H>) {
+        for _ in 0..RESUME_BATCH {
+            if !host.may_resume() {
+                return;
+            }
+            let Some(conn) = self.take_held() else {
+                return;
+            };
+            host.resumed(conn);
+        }
     }
 
     pub(crate) fn run<H: Host<T>>(self: &Arc<Self>, host: &Arc<H>) {
@@ -141,7 +205,9 @@ impl<T: Parked> Poller<T> {
                 let next = reg.deadlines.iter().next().map(|(d, _)| *d);
                 let now = Instant::now();
                 let mut t = next.map(|d| d.saturating_duration_since(now));
-                if stopping {
+                if !reg.held.is_empty() && host.has_room() {
+                    t = Some(Duration::ZERO);
+                } else if stopping || !reg.held.is_empty() {
                     t = Some(t.map_or(STOP_TICK, |t| t.min(STOP_TICK)));
                 }
                 t
@@ -153,7 +219,7 @@ impl<T: Parked> Poller<T> {
             let mut dispatch = Vec::new();
             let mut expired = Vec::new();
             let mut drained = Vec::new();
-            let woke_at = {
+            let (woke_at, holds) = {
                 let mut reg = self.registry.lock();
                 for &token in &ready {
                     if token == WAKE_TOKEN {
@@ -189,7 +255,7 @@ impl<T: Parked> Poller<T> {
                         }
                     }
                 }
-                now
+                (now, !reg.held.is_empty())
             };
             host.woke(woke_at);
             for conn in expired {
@@ -198,9 +264,281 @@ impl<T: Parked> Poller<T> {
             for conn in drained {
                 host.drained(conn);
             }
+            if holds {
+                self.resume(host);
+            }
             for conn in dispatch {
                 host.ready(conn);
             }
         }
+    }
+}
+
+#[cfg(test)]
+impl<T> Poller<T> {
+    pub(crate) fn held(&self) -> usize {
+        self.registry.lock().held.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+    use std::os::fd::AsRawFd;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use super::*;
+
+    struct Waiting {
+        id: usize,
+        stream: Option<TcpStream>,
+    }
+
+    impl Waiting {
+        fn new(id: usize) -> Waiting {
+            Waiting { id, stream: None }
+        }
+    }
+
+    impl Parked for Waiting {
+        fn fd(&self) -> RawFd {
+            self.stream.as_ref().map_or(-1, AsRawFd::as_raw_fd)
+        }
+    }
+
+    #[derive(Default)]
+    struct Seen {
+        stop: AtomicBool,
+        room: AtomicBool,
+        resumes: AtomicBool,
+        rounds: AtomicUsize,
+        resumed: Mutex<Vec<(usize, usize)>>,
+        expired: Mutex<Vec<usize>>,
+        ready: Mutex<Vec<usize>>,
+        order: Mutex<Vec<usize>>,
+    }
+
+    impl Host<Waiting> for Seen {
+        fn stopping(&self) -> bool {
+            self.stop.load(Ordering::SeqCst)
+        }
+
+        fn accept_finished(&self) -> bool {
+            true
+        }
+
+        fn expired(self: &Arc<Self>, conn: Waiting) {
+            self.expired.lock().push(conn.id);
+        }
+
+        fn drained(&self, _conn: Waiting) {}
+
+        fn ready(self: &Arc<Self>, conn: Waiting) {
+            self.ready.lock().push(conn.id);
+            self.order.lock().push(conn.id);
+        }
+
+        fn woke(&self, _now: Instant) {
+            self.rounds.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn has_room(&self) -> bool {
+            self.room.load(Ordering::SeqCst)
+        }
+
+        fn may_resume(&self) -> bool {
+            self.resumes.load(Ordering::SeqCst)
+        }
+
+        fn resumed(self: &Arc<Self>, conn: Waiting) {
+            let round = self.rounds.load(Ordering::SeqCst);
+            self.resumed.lock().push((round, conn.id));
+            self.order.lock().push(conn.id);
+        }
+    }
+
+    struct Running {
+        seen: Arc<Seen>,
+        poller: Arc<Poller<Waiting>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Running {
+        fn start(poller: Poller<Waiting>, room: bool, resumes: bool) -> Running {
+            let poller = Arc::new(poller);
+            let seen = Arc::new(Seen::default());
+            seen.room.store(room, Ordering::SeqCst);
+            seen.resumes.store(resumes, Ordering::SeqCst);
+            let (p, s) = (poller.clone(), seen.clone());
+            let thread = std::thread::spawn(move || p.run(&s));
+            Running {
+                seen,
+                poller,
+                thread: Some(thread),
+            }
+        }
+
+        fn finish(&mut self) {
+            self.seen.room.store(true, Ordering::SeqCst);
+            self.seen.resumes.store(true, Ordering::SeqCst);
+            self.seen.stop.store(true, Ordering::SeqCst);
+            self.poller.wake();
+            if let Some(t) = self.thread.take() {
+                t.join().expect("the poller ends");
+            }
+        }
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                self.finish();
+            }
+        }
+    }
+
+    fn poller() -> Poller<Waiting> {
+        Poller::new().expect("poller")
+    }
+
+    fn hold(poller: &Poller<Waiting>, id: usize, deadline: Option<Instant>, since: Instant) {
+        assert!(poller.hold(Waiting::new(id), deadline, since).is_ok());
+    }
+
+    fn wait_for(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn test_held_connections_come_back_oldest_first() {
+        let p = poller();
+        let start = Instant::now();
+        for (id, after) in [(0, 30), (1, 10), (2, 20), (3, 10)] {
+            hold(&p, id, None, start + Duration::from_millis(after));
+        }
+        let r = Running::start(p, true, true);
+
+        wait_for("every connection comes back", || {
+            r.seen.resumed.lock().len() == 4
+        });
+        let order: Vec<usize> = r.seen.resumed.lock().iter().map(|(_, id)| *id).collect();
+        assert_eq!(order, [1, 3, 2, 0]);
+        assert_eq!(r.poller.held(), 0);
+    }
+
+    #[test]
+    fn test_many_held_connections_come_back_in_bounded_batches_without_pauses() {
+        let p = poller();
+        let start = Instant::now();
+        let total = RESUME_BATCH * 20;
+        for id in 0..total {
+            hold(&p, id, None, start);
+        }
+        let from = Instant::now();
+        let r = Running::start(p, true, true);
+
+        wait_for("every connection comes back", || {
+            r.seen.resumed.lock().len() == total
+        });
+        let took = from.elapsed();
+        assert!(took < STOP_TICK * 10, "{took:?}");
+        let mut per_round = HashMap::new();
+        for (round, _) in r.seen.resumed.lock().iter() {
+            *per_round.entry(*round).or_insert(0) += 1;
+        }
+        assert!(per_round.values().all(|&n| n <= RESUME_BATCH));
+    }
+
+    #[test]
+    fn test_the_poller_paces_itself_while_held_connections_cannot_come_back() {
+        let p = poller();
+        hold(&p, 0, None, Instant::now());
+        let r = Running::start(p, false, false);
+
+        std::thread::sleep(STOP_TICK * 5);
+        let rounds = r.seen.rounds.load(Ordering::SeqCst);
+        assert!((1..=6).contains(&rounds), "{rounds}");
+        assert!(r.seen.resumed.lock().is_empty());
+
+        r.seen.resumes.store(true, Ordering::SeqCst);
+        wait_for("the connection comes back", || {
+            r.seen.resumed.lock().len() == 1
+        });
+    }
+
+    #[test]
+    fn test_the_poller_sleeps_when_nothing_is_held() {
+        let r = Running::start(poller(), false, true);
+
+        std::thread::sleep(STOP_TICK * 4);
+        assert_eq!(r.seen.rounds.load(Ordering::SeqCst), 0);
+    }
+
+    fn with_input(id: usize) -> (Waiting, TcpStream) {
+        let ln = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let mut peer = TcpStream::connect(ln.local_addr().expect("local addr")).expect("connect");
+        let (stream, _) = ln.accept().expect("accept");
+        peer.write_all(b"hello").expect("send");
+        let conn = Waiting {
+            id,
+            stream: Some(stream),
+        };
+        (conn, peer)
+    }
+
+    #[test]
+    fn test_held_connections_come_back_before_new_input_is_handled() {
+        let p = poller();
+        let (conn, _peer) = with_input(1);
+        assert!(p.register(conn, None, None).is_ok());
+        std::thread::sleep(Duration::from_millis(50));
+        hold(&p, 2, None, Instant::now());
+        let r = Running::start(p, true, true);
+
+        wait_for("both are handled", || r.seen.order.lock().len() == 2);
+        assert_eq!(*r.seen.order.lock(), [2, 1]);
+    }
+
+    #[test]
+    fn test_a_held_connection_is_not_watched_for_input() {
+        let p = poller();
+        let (conn, _peer) = with_input(7);
+        assert!(p.hold(conn, None, Instant::now()).is_ok());
+        let r = Running::start(p, false, false);
+
+        std::thread::sleep(STOP_TICK * 3);
+        assert!(r.seen.ready.lock().is_empty());
+        assert_eq!(r.poller.held(), 1);
+    }
+
+    #[test]
+    fn test_a_held_connection_past_its_deadline_expires_once() {
+        let p = poller();
+        let now = Instant::now();
+        hold(&p, 3, Some(now + Duration::from_millis(50)), now);
+        let mut r = Running::start(p, false, false);
+
+        wait_for("the connection expires", || {
+            !r.seen.expired.lock().is_empty()
+        });
+        assert_eq!(r.poller.held(), 0);
+        r.finish();
+        assert_eq!(*r.seen.expired.lock(), [3]);
+        assert!(r.seen.resumed.lock().is_empty());
+    }
+
+    #[test]
+    fn test_a_poller_that_ended_gives_back_a_connection_to_hold() {
+        let mut r = Running::start(poller(), true, true);
+        r.finish();
+
+        let back = r.poller.hold(Waiting::new(5), None, Instant::now());
+        assert_eq!(back.err().map(|c| c.id), Some(5));
+        assert_eq!(r.poller.held(), 0);
     }
 }

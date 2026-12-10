@@ -1,0 +1,697 @@
+use std::io::Read;
+use std::sync::OnceLock;
+
+use super::interim_tests::pair;
+use super::*;
+
+const LIMIT: usize = 64 << 10;
+const BODY: usize = 20 << 10;
+
+struct Running {
+    server: Server,
+    addr: SocketAddr,
+    served: Arc<Mutex<Vec<String>>>,
+    counted: Arc<Mutex<Vec<usize>>>,
+    open: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<io::Result<()>>>,
+}
+
+fn limited(mut cfg: ServerConfig, limit: usize) -> Server {
+    cfg.read_buffer_size = 64 << 10;
+    let mut server = Server::new(cfg);
+    Arc::get_mut(&mut server.inner)
+        .expect("one owner")
+        .received_limit = limit;
+    server
+}
+
+fn still(limit: usize) -> Server {
+    let mut cfg = ServerConfig::new(handler(|_| {}));
+    cfg.workers = 1;
+    cfg.read_timeout = Duration::from_secs(60);
+    limited(cfg, limit)
+}
+
+impl Running {
+    fn start() -> Running {
+        Running::with(|_| {})
+    }
+
+    fn with(tune: impl FnOnce(&mut ServerConfig)) -> Running {
+        let served = Arc::new(Mutex::new(Vec::new()));
+        let counted = Arc::new(Mutex::new(Vec::new()));
+        let open = Arc::new(AtomicBool::new(false));
+        let total: Arc<OnceLock<Arc<Received>>> = Arc::new(OnceLock::new());
+        let (seen, counts, gate, t) =
+            (served.clone(), counted.clone(), open.clone(), total.clone());
+        let mut cfg = ServerConfig::new(handler(move |ctx: &mut RequestCtx| {
+            let uri = String::from_utf8_lossy(ctx.request.header.request_uri()).into_owned();
+            seen.lock().push(uri.clone());
+            counts.lock().extend(t.get().map(|r| r.bytes()));
+            if uri == "/block" {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !gate.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            let n = ctx.post_body().len();
+            ctx.set_body_string(format!("{uri}|{n}"));
+        }));
+        cfg.workers = 1;
+        cfg.queue_timeout = Duration::from_secs(60);
+        cfg.read_timeout = Duration::from_secs(60);
+        tune(&mut cfg);
+        let server = limited(cfg, LIMIT);
+        assert!(total.set(server.inner.received.clone()).is_ok());
+        let ln = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = ln.local_addr().expect("local addr");
+        let s = server.clone();
+        let thread = std::thread::spawn(move || s.serve(ln));
+        wait_for("the poller starts", || server.inner.poller.lock().is_some());
+        Running {
+            server,
+            addr,
+            served,
+            counted,
+            open,
+            thread: Some(thread),
+        }
+    }
+
+    fn fill(&self) -> ReceivedHold {
+        let mut hold = ReceivedHold::new(self.server.inner.received.clone());
+        hold.resize(LIMIT);
+        hold.lead();
+        assert!(hold.leads());
+        hold
+    }
+
+    fn connect(&self) -> TcpStream {
+        let conn = TcpStream::connect(self.addr).expect("connect");
+        conn.set_read_timeout(Some(Duration::from_secs(20)))
+            .expect("read timeout");
+        conn
+    }
+
+    fn send(&self, raw: &[u8]) -> TcpStream {
+        let mut conn = self.connect();
+        conn.write_all(raw).expect("send");
+        conn
+    }
+
+    fn held(&self) -> usize {
+        let poller = self.server.inner.poller.lock().clone();
+        poller.map_or(0, |p| p.held())
+    }
+
+    fn wait_held(&self, n: usize) {
+        wait_for("the connections are held", || self.held() == n);
+    }
+
+    fn bytes(&self) -> usize {
+        self.server.inner.received.bytes()
+    }
+
+    fn wait_empty(&self) {
+        wait_for("nothing is counted any more", || {
+            self.bytes() == 0 && !self.server.inner.received.led()
+        });
+    }
+
+    fn queued(&self) -> usize {
+        self.server.path_view().pool.ordinary_queue
+    }
+
+    fn served(&self) -> Vec<String> {
+        self.served.lock().clone()
+    }
+
+    fn block(&self) -> TcpStream {
+        let conn = self.send(b"GET /block HTTP/1.1\r\nHost: h\r\n\r\n");
+        wait_for("the worker is busy", || {
+            self.served().contains(&"/block".to_string())
+        });
+        conn
+    }
+
+    fn stop(&mut self) {
+        self.open.store(true, Ordering::SeqCst);
+        self.server
+            .shutdown_with_timeout(Duration::from_secs(10))
+            .expect("the server stops");
+        if let Some(t) = self.thread.take() {
+            t.join().expect("join").expect("serve");
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.open.store(true, Ordering::SeqCst);
+        let _ = self.server.shutdown_with_timeout(Duration::from_secs(5));
+    }
+}
+
+fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn head(method: &str, path: &str, extra: &str) -> Vec<u8> {
+    format!("{method} {path} HTTP/1.1\r\nHost: h\r\n{extra}\r\n").into_bytes()
+}
+
+fn post(path: &str, length: usize, sent: usize) -> Vec<u8> {
+    let mut raw = head("POST", path, &format!("Content-Length: {length}\r\n"));
+    raw.resize(raw.len() + sent, b'x');
+    raw
+}
+
+fn read_reply(conn: &mut TcpStream) -> (u16, String) {
+    let mut raw = Vec::new();
+    let mut b = [0u8; 1];
+    while !raw.ends_with(b"\r\n\r\n") {
+        let n = conn.read(&mut b).expect("read the response head");
+        assert_eq!(n, 1, "the connection ended inside the response head");
+        raw.push(b[0]);
+    }
+    let head = String::from_utf8(raw).expect("response head");
+    let status = head
+        .split(' ')
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .expect("status");
+    let length: usize = head
+        .lines()
+        .filter_map(|l| l.split_once(": "))
+        .find(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
+        .and_then(|(_, v)| v.parse().ok())
+        .expect("Content-Length");
+    let mut body = vec![0u8; length];
+    conn.read_exact(&mut body).expect("read the response body");
+    (status, String::from_utf8(body).expect("utf-8 body"))
+}
+
+fn silent(conn: &TcpStream, during: Duration) -> bool {
+    conn.set_read_timeout(Some(during)).expect("read timeout");
+    let got = (&mut &*conn).read(&mut [0u8; 1]);
+    conn.set_read_timeout(Some(Duration::from_secs(20)))
+        .expect("read timeout");
+    got.is_err_and(|e| {
+        matches!(
+            e.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        )
+    })
+}
+
+#[test]
+fn test_a_new_server_takes_the_common_limit() {
+    let server = Server::new(ServerConfig::new(handler(|_| {})));
+    assert_eq!(server.inner.received_limit, MAX_RECEIVED_BYTES);
+}
+
+#[test]
+fn test_room_ends_at_the_limit_and_one_request_may_pass_it() {
+    let server = still(LIMIT);
+    let inner = &server.inner;
+    let mut hold = ReceivedHold::new(inner.received.clone());
+    hold.resize(LIMIT - 1);
+    assert!(inner.has_room() && inner.may_resume());
+    hold.resize(LIMIT);
+    assert!(!inner.has_room() && inner.may_resume());
+    hold.lead();
+    assert!(!inner.may_resume());
+    hold.resize(LIMIT - 1);
+    assert!(inner.may_resume());
+}
+
+#[test]
+fn test_short_requests_are_served_above_the_limit() {
+    let s = Running::start();
+    let _full = s.fill();
+
+    for (method, path) in [
+        ("GET", "/health"),
+        ("HEAD", "/ready"),
+        ("GET", "/api/items"),
+        ("DELETE", "/api/items/1"),
+    ] {
+        let mut conn = s.send(&head(method, path, "Connection: close\r\n"));
+        let mut all = String::new();
+        conn.read_to_string(&mut all).expect("read the answer");
+        assert!(
+            all.starts_with("HTTP/1.1 200 OK\r\n"),
+            "{method} {path}: {all}"
+        );
+    }
+    let mut conn = s.send(&post("/small", 1000, 1000));
+    assert_eq!(read_reply(&mut conn), (200, "/small|1000".to_string()));
+}
+
+#[test]
+fn test_a_short_head_in_pieces_is_served_above_the_limit() {
+    let s = Running::start();
+    let _full = s.fill();
+
+    let raw = head(
+        "GET",
+        "/pieces",
+        &format!("X-Pad: {}\r\n", "p".repeat(3000)),
+    );
+    let mut conn = s.connect();
+    for piece in raw.chunks(700) {
+        conn.write_all(piece).expect("send a piece");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert_eq!(read_reply(&mut conn), (200, "/pieces|0".to_string()));
+}
+
+#[test]
+fn test_a_short_body_in_pieces_is_served_above_the_limit() {
+    let s = Running::start();
+    let _full = s.fill();
+
+    let mut conn = s.send(&post("/pieces", 3000, 0));
+    for _ in 0..3 {
+        std::thread::sleep(Duration::from_millis(30));
+        conn.write_all(&[b'x'; 1000]).expect("send a piece");
+    }
+    assert_eq!(read_reply(&mut conn), (200, "/pieces|3000".to_string()));
+}
+
+#[test]
+fn test_longer_requests_wait_for_room_whatever_their_method() {
+    let s = Running::start();
+    let full = s.fill();
+
+    let sized = format!("Content-Length: {BODY}\r\n");
+    let long = format!("X-Pad: {}\r\n", "p".repeat(6000));
+    let mut chunked = head("POST", "/chunked", "Transfer-Encoding: chunked\r\n");
+    chunked.extend_from_slice(b"5\r\n");
+    let mut read = head("GET", "/read", &sized);
+    read.resize(read.len() + BODY, b'x');
+    let mut conns = [
+        (s.send(&post("/post", BODY, BODY)), "/post|20480"),
+        (s.send(&read), "/read|20480"),
+        (s.send(&head("GET", "/long", &long)), "/long|0"),
+        (s.send(&chunked), "/chunked|5"),
+    ];
+
+    s.wait_held(4);
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(s.held(), 4);
+    assert!(s.served().is_empty());
+    assert_eq!(s.bytes(), LIMIT);
+
+    drop(full);
+    conns[3]
+        .0
+        .write_all(b"hello\r\n0\r\n\r\n")
+        .expect("send the end");
+    for (conn, want) in &mut conns {
+        assert_eq!(read_reply(conn), (200, (*want).to_string()));
+    }
+    s.wait_empty();
+}
+
+#[test]
+fn test_waiting_requests_finish_in_the_order_they_began() {
+    let s = Running::start();
+    let mut conns = Vec::new();
+    for i in 0..4 {
+        let path = format!("/{i}");
+        conns.push((s.send(&post(&path, BODY, 1000)), path));
+        std::thread::sleep(Duration::from_millis(60));
+    }
+
+    let full = s.fill();
+    for (i, (conn, _)) in conns.iter_mut().rev().enumerate() {
+        conn.write_all(&vec![b'x'; BODY - 1000])
+            .expect("send the rest");
+        s.wait_held(i + 1);
+    }
+    drop(full);
+
+    for (conn, path) in &mut conns {
+        assert_eq!(read_reply(conn), (200, format!("{path}|{BODY}")));
+    }
+    assert_eq!(s.served(), ["/0", "/1", "/2", "/3"]);
+    s.wait_empty();
+}
+
+#[test]
+fn test_a_body_larger_than_the_limit_is_read_whole() {
+    let s = Running::with(|cfg| cfg.read_timeout = Duration::from_secs(10));
+    let size = 3 << 20;
+
+    let mut conn = s.send(&post("/large", size, size));
+    assert_eq!(read_reply(&mut conn), (200, format!("/large|{size}")));
+    s.wait_empty();
+}
+
+#[test]
+fn test_bodies_waiting_for_a_worker_stay_within_the_limit_and_one_more() {
+    const CLIENTS: usize = 8;
+    const SIZE: usize = 256 << 10;
+    let s = Running::start();
+    let mut busy = s.block();
+
+    let clients: Vec<_> = (0..CLIENTS)
+        .map(|i| {
+            let mut conn = s.connect();
+            std::thread::spawn(move || {
+                conn.write_all(&post(&format!("/{i}"), SIZE, SIZE))
+                    .expect("send");
+                read_reply(&mut conn)
+            })
+        })
+        .collect();
+    wait_for("one body waits for the worker", || s.queued() == 1);
+    let mut most = 0;
+    for _ in 0..200 {
+        most = most.max(s.bytes());
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(s.queued(), 1);
+    assert_eq!(s.held(), CLIENTS - 1);
+    assert!(s.server.inner.received.led());
+    assert!(most >= SIZE, "{most}");
+    assert!(most <= 3 * LIMIT + 2 * SIZE, "{most}");
+
+    s.open.store(true, Ordering::SeqCst);
+    assert_eq!(read_reply(&mut busy).0, 200);
+    for (i, client) in clients.into_iter().enumerate() {
+        assert_eq!(
+            client.join().expect("client"),
+            (200, format!("/{i}|{SIZE}"))
+        );
+    }
+    s.wait_empty();
+}
+
+#[test]
+fn test_a_waiting_request_gets_its_interim_answer_only_once_there_is_room() {
+    let s = Running::start();
+    let full = s.fill();
+    let expect = format!("Expect: 100-continue\r\nContent-Length: {BODY}\r\n");
+    let mut conn = s.send(&head("POST", "/expect", &expect));
+
+    s.wait_held(1);
+    assert!(silent(&conn, Duration::from_millis(300)));
+
+    drop(full);
+    let mut got = [0u8; CONTINUE.len()];
+    conn.read_exact(&mut got).expect("the interim answer");
+    assert_eq!(got, CONTINUE);
+    conn.write_all(&[b'x'; BODY]).expect("send the body");
+    assert_eq!(read_reply(&mut conn), (200, format!("/expect|{BODY}")));
+}
+
+#[test]
+fn test_a_waiting_request_still_owed_its_interim_answer_is_closed_at_its_deadline() {
+    let s = Running::with(|cfg| cfg.read_timeout = Duration::from_millis(400));
+    let full = s.fill();
+    let expect = format!("Expect: 100-continue\r\nContent-Length: {BODY}\r\n");
+    let mut conn = s.send(&head("POST", "/expect", &expect));
+
+    let mut all = Vec::new();
+    conn.read_to_end(&mut all).expect("the connection ends");
+    assert!(all.is_empty(), "{}", String::from_utf8_lossy(&all));
+    assert!(s.served().is_empty());
+    assert_eq!(s.held(), 0);
+    drop(full);
+    s.wait_empty();
+}
+
+#[test]
+fn test_a_waiting_body_is_answered_408_at_its_deadline() {
+    let s = Running::with(|cfg| cfg.read_timeout = Duration::from_millis(400));
+    let full = s.fill();
+    let from = Instant::now();
+    let mut conn = s.send(&post("/late", BODY, BODY));
+
+    assert_eq!(read_reply(&mut conn), (408, "request timeout".to_string()));
+    let took = from.elapsed();
+    assert!(took >= Duration::from_millis(350), "{took:?}");
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert!(s.served().is_empty());
+    assert_eq!(s.held(), 0);
+    drop(full);
+    s.wait_empty();
+}
+
+#[test]
+fn test_nothing_is_counted_once_a_worker_has_the_request() {
+    let s = Running::start();
+    let mut conn = s.send(&post("/body", BODY, BODY));
+
+    assert_eq!(read_reply(&mut conn), (200, format!("/body|{BODY}")));
+    assert_eq!(*s.counted.lock(), [0]);
+}
+
+#[test]
+fn test_nothing_is_counted_after_the_peer_leaves() {
+    let s = Running::start();
+    let conn = s.send(&post("/body", BODY, 10_000));
+    wait_for("the beginning is counted", || {
+        s.bytes() >= 10_000 - RECEIVE_FIRST
+    });
+    drop(conn);
+    s.wait_empty();
+}
+
+#[test]
+fn test_nothing_is_counted_after_a_partial_body_expires() {
+    let s = Running::with(|cfg| cfg.read_timeout = Duration::from_millis(400));
+    let mut conn = s.send(&post("/body", BODY, 10_000));
+    wait_for("the beginning is counted", || {
+        s.bytes() >= 10_000 - RECEIVE_FIRST
+    });
+    assert_eq!(read_reply(&mut conn).0, 408);
+    s.wait_empty();
+}
+
+#[test]
+fn test_a_queued_body_is_counted_until_it_is_refused() {
+    let s = Running::with(|cfg| cfg.queue_timeout = Duration::from_millis(500));
+    let mut busy = s.block();
+    let mut conn = s.send(&post("/body", BODY, BODY));
+    wait_for("the body waits for a worker", || s.queued() == 1);
+    assert!(s.bytes() >= BODY - RECEIVE_FIRST);
+
+    assert_eq!(read_reply(&mut conn).0, 503);
+    s.wait_empty();
+    s.open.store(true, Ordering::SeqCst);
+    assert_eq!(read_reply(&mut busy).0, 200);
+}
+
+#[test]
+fn test_a_request_sent_back_to_the_queue_is_counted_until_it_is_taken() {
+    let s = Running::start();
+    let mut busy = s.block();
+    let (mut st, mut peer) = pair();
+    st.leftover = post("/again", BODY, BODY);
+    let n = st.leftover.capacity() - RECEIVE_FIRST;
+    s.server.inner.open.fetch_add(1, Ordering::SeqCst);
+
+    s.server.inner.requeue(st);
+    assert_eq!(s.bytes(), n);
+    s.open.store(true, Ordering::SeqCst);
+    assert_eq!(read_reply(&mut busy).0, 200);
+    assert_eq!(read_reply(&mut peer), (200, format!("/again|{BODY}")));
+    s.wait_empty();
+}
+
+#[test]
+fn test_bytes_kept_behind_an_answer_are_counted_until_the_end() {
+    let server = still(LIMIT);
+    let inner = &server.inner;
+    *inner.poller.lock() = Some(Arc::new(Poller::new().expect("poller")));
+    for flushed in [false, true] {
+        let (mut st, _peer) = pair();
+        st.leftover = vec![b'x'; BODY];
+        st.out = Some(Pending {
+            bytes: b"answer".to_vec(),
+            sent: 0,
+            close_after: true,
+            timeout: Duration::from_secs(60),
+            timing: Box::new(PendingTiming {
+                times: PathTimes::default(),
+                write_from: Instant::now(),
+            }),
+            _hold: inner.reserve(6).expect("room to write"),
+        });
+        if flushed {
+            inner.count_received(&mut st);
+            assert_eq!(inner.received.bytes(), BODY - RECEIVE_FIRST);
+            inner.flush_pending(st);
+        } else {
+            inner.park_writing(st);
+            assert_eq!(inner.received.bytes(), BODY - RECEIVE_FIRST);
+            *inner.poller.lock() = None;
+        }
+        assert_eq!(inner.received.bytes(), 0);
+    }
+}
+
+#[test]
+fn test_nothing_is_counted_when_a_connection_cannot_be_parked() {
+    let server = still(LIMIT);
+    for (held, ended) in [(false, false), (true, false), (false, true), (true, true)] {
+        if ended {
+            let poller = Arc::new(Poller::new().expect("poller"));
+            server.inner.stopping.store(true, Ordering::SeqCst);
+            poller.run(&server.inner);
+            *server.inner.poller.lock() = Some(poller);
+        }
+        let (mut st, _peer) = pair();
+        st.leftover = vec![b'x'; BODY];
+        server.inner.count_received(&mut st);
+        server.inner.hold_of(&mut st).lead();
+        let conn = st.inner.clone();
+        if held {
+            server.inner.hold_back(st, Instant::now());
+        } else {
+            server.inner.register(st, None, None);
+        }
+        assert!(conn.is_closed());
+        assert_eq!(server.inner.received.bytes(), 0);
+        assert!(!server.inner.received.led());
+    }
+}
+
+#[test]
+fn test_nothing_is_counted_after_a_stop_with_waiting_requests() {
+    let mut s = Running::with(|cfg| cfg.read_timeout = Duration::from_millis(800));
+    let full = s.fill();
+    let _waiting = [
+        s.send(&post("/a", BODY, BODY)),
+        s.send(&post("/b", BODY, 5000)),
+    ];
+    s.wait_held(2);
+    s.stop();
+    assert_eq!(s.held(), 0);
+    drop(full);
+    assert_eq!(s.bytes(), 0);
+    assert!(!s.server.inner.received.led());
+}
+
+#[test]
+fn test_a_barely_begun_body_keeps_only_its_first_bytes() {
+    let server = still(LIMIT);
+    let (mut st, mut peer) = pair();
+    peer.write_all(&post("/upload", 1 << 20, 10)).expect("send");
+    while st.leftover.is_empty() {
+        assert!(matches!(
+            server.inner.fill(&mut st, Instant::now()),
+            Filled::More
+        ));
+    }
+
+    assert!(st.leftover.capacity() <= RECEIVE_FIRST);
+    assert_eq!(server.inner.received.bytes(), 0);
+}
+
+#[test]
+fn test_a_body_under_way_keeps_its_buffer_and_is_counted_whole() {
+    let server = still(1 << 20);
+    let (mut st, mut peer) = pair();
+    let raw = post("/upload", 1 << 20, 5000);
+    peer.write_all(&raw).expect("send");
+    while st.leftover.len() < raw.len() {
+        assert!(matches!(
+            server.inner.fill(&mut st, Instant::now()),
+            Filled::More
+        ));
+    }
+
+    let capacity = st.leftover.capacity();
+    assert!(capacity >= raw.len() + RECEIVE_STEP, "{capacity}");
+    assert_eq!(server.inner.received.bytes(), capacity - RECEIVE_FIRST);
+    drop(st);
+    assert_eq!(server.inner.received.bytes(), 0);
+}
+
+#[test]
+fn test_a_short_head_above_the_limit_never_outgrows_the_first_bytes() {
+    let server = still(0);
+    let (mut st, mut peer) = pair();
+    st.leftover = head("GET", "/", &format!("X-Pad: {}\r\n", "p".repeat(3000)));
+    st.leftover.truncate(3000);
+    st.leftover.shrink_to_fit();
+    st.stage = Stage::Head;
+    peer.write_all(&[b'p'; 8000]).expect("send");
+    while st.leftover.len() < RECEIVE_FIRST {
+        server.inner.fill(&mut st, Instant::now());
+    }
+
+    assert_eq!(st.leftover.len(), RECEIVE_FIRST);
+    assert_eq!(st.leftover.capacity(), RECEIVE_FIRST);
+    assert!(matches!(
+        server.inner.fill(&mut st, Instant::now()),
+        Filled::Held
+    ));
+}
+
+fn receive(server: &Server, st: &mut ConnState, peer: &mut TcpStream, piece: &[u8]) {
+    let want = st.leftover.len() + piece.len();
+    peer.write_all(piece).expect("send");
+    while st.leftover.len() < want {
+        assert!(matches!(
+            server.inner.fill(st, Instant::now()),
+            Filled::More
+        ));
+    }
+}
+
+#[test]
+fn test_a_body_counts_at_most_four_times_what_was_sent() {
+    let raw = post("/upload", 1 << 20, 64 << 10);
+    for size in [
+        4097,
+        8 << 10,
+        16 << 10,
+        (16 << 10) + 1,
+        20_481,
+        32 << 10,
+        (32 << 10) + 1,
+        64 << 10,
+    ] {
+        for piece in [size, 1000] {
+            let server = still(1 << 20);
+            let (mut st, mut peer) = pair();
+            peer.set_nodelay(true).expect("no delay");
+            for part in raw[..size].chunks(piece) {
+                receive(&server, &mut st, &mut peer, part);
+            }
+            let counted = server.inner.received.bytes();
+            assert_eq!(counted, st.leftover.capacity() - RECEIVE_FIRST);
+            assert!(
+                counted <= 4 * size,
+                "{size} sent by {piece}: {counted} counted"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_a_long_body_in_pieces_seldom_moves_its_buffer() {
+    let server = still(16 << 20);
+    let (mut st, mut peer) = pair();
+    peer.set_nodelay(true).expect("no delay");
+    let raw = post("/upload", 1 << 20, 600 << 10);
+    let mut moves = 0;
+    let mut capacity = 0;
+    for part in raw.chunks(2000) {
+        receive(&server, &mut st, &mut peer, part);
+        if st.leftover.len() > RECEIVE_EXACT {
+            moves += usize::from(st.leftover.capacity() != capacity);
+        }
+        capacity = st.leftover.capacity();
+    }
+    assert!(moves <= 6, "{moves}");
+}
