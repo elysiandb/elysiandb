@@ -731,9 +731,15 @@ pub fn read_multipart_form<R: Read>(
     if size <= 0 {
         return Err(MultipartError::FormSize);
     }
-    let lr = r.take(size as u64);
-    let mut mr = Reader::new(lr, boundary);
-    mr.read_form(max_in_memory_file_size)
+    let mut lr = r.take(size as u64);
+    let form = Reader::new(&mut lr, boundary).read_form(max_in_memory_file_size)?;
+    io::copy(&mut lr, &mut io::sink()).map_err(MultipartError::Read)?;
+    if lr.limit() != 0 {
+        return Err(MultipartError::Read(io::Error::from(
+            io::ErrorKind::UnexpectedEof,
+        )));
+    }
+    Ok(form)
 }
 
 fn valid_boundary(boundary: &[u8]) -> Result<(), &'static str> {

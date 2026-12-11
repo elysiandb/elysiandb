@@ -847,6 +847,7 @@ impl ServerInner {
                     .saturating_add(max.saturating_mul(2))
                     .saturating_add(CHUNKED_SLACK),
                 last: false,
+                ..Chunks::default()
             });
             None
         })
