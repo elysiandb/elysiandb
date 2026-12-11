@@ -15,7 +15,7 @@ use crate::httpd::{
 use crate::httprouter::Router;
 use crate::kv;
 use crate::log::{self, Logger};
-use crate::metrics::HttpPathSample;
+use crate::metrics::{self, HttpPathSample};
 use crate::routing;
 use crate::security;
 use crate::storage;
@@ -205,6 +205,7 @@ pub fn new_http_server() -> Server {
         permits: http_api::admission_permits,
     });
     sc.queue_timeout = queue_timeout(cfg.server.http.queue_timeout_ms);
+    sc.refused = Some(metrics::request_refused);
     sc.name = "ElysianDB".to_string();
     sc.concurrency = CONCURRENCY;
     sc.read_buffer_size = scaled_or(cfg.server.http.max_header_kb, 1 << 10, BUFFER_SIZE);

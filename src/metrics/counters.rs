@@ -170,6 +170,11 @@ pub fn heavy_rejected() {
     add(C_HEAVY_REJECTED, 1);
 }
 
+pub fn request_refused() {
+    add(C_HTTP, 1);
+    add(C_HTTP5XX, 1);
+}
+
 pub fn request_abandoned() {
     add(C_REQUESTS_ABANDONED, 1);
 }

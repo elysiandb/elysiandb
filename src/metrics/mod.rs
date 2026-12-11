@@ -17,8 +17,8 @@ pub use counters::{
     auth_failure, cache_hit, cache_miss, failed_login, forced_flush, heavy_query, heavy_rejected,
     kv_expired, kv_hit, kv_miss, observe_hook, observe_hook_query, observe_http, observe_tcp,
     persistence, record_background_flush, record_flush, recovery_replayed, recovery_write_failed,
-    request_abandoned, set_startup, slow_request, started_at, startup, tcp_connection_closed,
-    tcp_connection_opened,
+    request_abandoned, request_refused, set_startup, slow_request, started_at, startup,
+    tcp_connection_closed, tcp_connection_opened,
 };
 pub use histogram::Histogram;
 pub use overview::{

@@ -19,7 +19,7 @@ use super::intake::{Chunks, Stage, Verdict, with_scratch};
 use super::listener::{Wait, WakePipe, configure_accepted, wait_readable};
 use super::poller::{Host, Interest, Parked, Poller};
 use super::request::{DEFAULT_MAX_REQUEST_BODY_SIZE, HeadError, RequestError, quiet_io};
-use super::workers::{Pool, PoolView, RESERVE_WORKERS, Turn, pool, started_pool};
+use super::workers::{Overload, Pool, PoolView, RESERVE_WORKERS, Turn, pool, started_pool};
 use crate::kv;
 use crate::log::{self, Logger, Throttle, for_component};
 use crate::metrics::{self, PathTimes};
@@ -96,6 +96,7 @@ pub struct ServerConfig {
     pub max_request_body_size: usize,
     pub max_pending_write_bytes: usize,
     pub observe_path: Option<PathObserver>,
+    pub refused: Option<fn()>,
 }
 
 impl ServerConfig {
@@ -117,6 +118,7 @@ impl ServerConfig {
             max_request_body_size: DEFAULT_MAX_REQUEST_BODY_SIZE,
             max_pending_write_bytes: DEFAULT_MAX_PENDING_WRITE_BYTES,
             observe_path: None,
+            refused: None,
         }
     }
 }
@@ -384,9 +386,20 @@ struct Pending {
     bytes: Vec<u8>,
     sent: usize,
     close_after: bool,
+    rolling: bool,
     timeout: Duration,
     timing: Box<PendingTiming>,
     _hold: PendingHold,
+}
+
+impl Pending {
+    fn deadline(&self, progressed: bool, parked: Option<Instant>, now: Instant) -> Option<Instant> {
+        if progressed && self.rolling {
+            Some(now + self.timeout)
+        } else {
+            parked
+        }
+    }
 }
 
 struct PendingTiming {
@@ -606,7 +619,11 @@ impl Host<ConnState> for ServerInner {
             return;
         }
         st.stage = Stage::Ready;
-        self.dispatch(st, poller_now());
+        self.phases
+            .poller
+            .dispatched
+            .fetch_add(1, Ordering::Relaxed);
+        self.submit_conn(st, poller_now(), false);
     }
 
     fn drained(&self, st: ConnState) {
@@ -972,6 +989,7 @@ impl ServerInner {
         let open = self.open.fetch_add(1, Ordering::SeqCst) + 1;
         if usize::try_from(open).unwrap_or(0) > self.concurrency() {
             self.open.fetch_sub(1, Ordering::SeqCst);
+            self.count_refusal();
             self.write_fast_error(&stream, 503, MSG_TOO_MANY_CONNECTIONS);
             drop(stream);
             let mut last = self.last_overflow_log.lock();
@@ -1055,12 +1073,12 @@ impl ServerInner {
             .poller
             .dispatched
             .fetch_add(1, Ordering::Relaxed);
-        self.submit_conn(st, now);
+        self.submit_conn(st, now, true);
     }
 
     fn requeue(self: &Arc<Self>, st: ConnState) {
         self.phases.workers.requeued.fetch_add(1, Ordering::Relaxed);
-        self.submit_conn(st, Instant::now());
+        self.submit_conn(st, Instant::now(), true);
     }
 
     fn admission_permits(&self, admission: Admission) -> usize {
@@ -1204,7 +1222,7 @@ impl ServerInner {
         crate::sync::spawn("http-gate", move || watch_admissions(&gate, &server));
     }
 
-    fn submit_conn(self: &Arc<Self>, mut st: ConnState, now: Instant) {
+    fn submit_conn(self: &Arc<Self>, mut st: ConnState, now: Instant, bounded: bool) {
         let server = self.clone();
         let reserved = st.reserved;
         st.queued_at = Some(now);
@@ -1213,17 +1231,29 @@ impl ServerInner {
         } else {
             Some(now + self.cfg.queue_timeout)
         };
-        self.pool().submit(
-            Box::new(move |turn| server.run_conn(st, &turn)),
-            reserved,
-            expires,
-        );
+        if reserved || !bounded {
+            self.pool().submit(
+                Box::new(move |turn| server.run_conn(st, &turn)),
+                reserved,
+                expires,
+            );
+            return;
+        }
+        let submitted = self.pool().submit_http(st, now, expires, |st| {
+            Box::new(move |turn| server.run_conn(st, &turn))
+        });
+        if let Err((st, overload)) = submitted {
+            self.shed(st, overload);
+        }
     }
 
-    fn refuse(&self, mut st: ConnState) {
-        drop(st.pass.take());
-        let picked = Instant::now();
-        let (read, worker_wait) = st.queue_times(picked);
+    fn count_refusal(&self) {
+        if let Some(refused) = self.cfg.refused {
+            refused();
+        }
+    }
+
+    fn busy_reply(&self) -> RequestCtx {
         let mut ctx = RequestCtx::new();
         ctx.response.header.set("Content-Type", "application/json");
         ctx.response.header.set("Retry-After", "1");
@@ -1233,6 +1263,89 @@ impl ServerInner {
             ctx.response.header.set_server(self.server_name());
         }
         ctx.set_connection_close();
+        ctx
+    }
+
+    fn shed(&self, mut st: ConnState, overload: Option<Overload>) {
+        let _serving = ServingMark::new(&self.phases.workers);
+        if let Some(o) = overload {
+            http_log().warn(
+                "http requests shed, worker queue overloaded",
+                kv![
+                    "queued" => o.queued,
+                    "oldest_wait_ms" => u64::try_from(o.oldest_wait.as_millis()).unwrap_or(u64::MAX)
+                ],
+            );
+        }
+        self.count_refusal();
+        let picked = Instant::now();
+        let (read, worker_wait) = st.queue_times(picked);
+        let times = PathTimes {
+            read,
+            worker_wait,
+            ..PathTimes::default()
+        };
+        let mut out = Vec::new();
+        if self.busy_reply().response.write(&mut out).is_err() {
+            self.close_conn(st);
+            return;
+        }
+        let sent = match st.inner.send_available(&out) {
+            Ok(n) if n > 0 => n,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => 0,
+            _ => {
+                self.close_conn(st);
+                return;
+            }
+        };
+        if sent == out.len() {
+            self.observe_path(&PathTimes {
+                write: picked.elapsed(),
+                ..times
+            });
+            self.close_conn(st);
+            return;
+        }
+        if self.hold_refusal(&mut st, out, sent, times, picked) {
+            self.park_writing(st);
+        } else {
+            self.close_conn(st);
+        }
+    }
+
+    fn hold_refusal(
+        &self,
+        st: &mut ConnState,
+        out: Vec<u8>,
+        sent: usize,
+        times: PathTimes,
+        picked: Instant,
+    ) -> bool {
+        let Some(hold) = self.reserve(out.len().saturating_sub(sent)) else {
+            return false;
+        };
+        st.out = Some(Pending {
+            bytes: out,
+            sent,
+            close_after: true,
+            rolling: false,
+            timeout: REFUSAL_WRITE_WINDOW,
+            timing: Box::new(PendingTiming {
+                times,
+                write_from: picked,
+            }),
+            _hold: hold,
+        });
+        st.leftover = Vec::new();
+        true
+    }
+
+    fn refuse(&self, mut st: ConnState) {
+        self.count_refusal();
+        drop(st.pass.take());
+        let picked = Instant::now();
+        let (read, worker_wait) = st.queue_times(picked);
+        let mut ctx = self.busy_reply();
         st.inner
             .set_write_deadline(Some(Instant::now() + REFUSAL_WRITE_WINDOW));
         let mut w = ConnWriter::new(st.inner.clone(), self.cfg.write_buffer_size);
@@ -1333,11 +1446,7 @@ impl ServerInner {
                     progressed = true;
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    let deadline = if progressed {
-                        Some(Instant::now() + out.timeout)
-                    } else {
-                        st.parked.0
-                    };
+                    let deadline = out.deadline(progressed, st.parked.0, Instant::now());
                     st.out = Some(out);
                     self.register(st, deadline, None);
                     return;
@@ -1604,6 +1713,7 @@ impl ServerInner {
                                 bytes: rest,
                                 sent: 0,
                                 close_after: connection_close,
+                                rolling: true,
                                 timeout: write_timeout,
                                 timing: Box::new(PendingTiming {
                                     times,
@@ -1829,5 +1939,194 @@ mod interim_tests {
             server.phases.poller.dispatched.load(Ordering::Relaxed),
             dispatched
         );
+    }
+}
+
+#[cfg(test)]
+mod shed_tests {
+    use super::*;
+    use std::io::Read;
+
+    fn pair() -> (ConnState, TcpStream) {
+        let ln = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let peer = TcpStream::connect(ln.local_addr().expect("local addr")).expect("connect");
+        peer.set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("read timeout");
+        let (stream, remote) = ln.accept().expect("accept");
+        let local = stream.local_addr().expect("local addr");
+        let now = Instant::now();
+        let st = ConnState {
+            inner: Arc::new(ConnInner::new(stream, remote, local)),
+            leftover: Vec::new(),
+            request_num: 0,
+            conn_id: next_conn_id(),
+            conn_time: now,
+            previous_write_timeout: Duration::ZERO,
+            stage: Stage::Idle,
+            end: None,
+            reserved: false,
+            hooked: false,
+            parked: (None, None),
+            out: None,
+            read_at: None,
+            queued_at: Some(now),
+            whole: false,
+            pass: None,
+            refused: false,
+            admission_wait: Duration::ZERO,
+            interim: None,
+        };
+        (st, peer)
+    }
+
+    fn serving() -> (Server, std::thread::JoinHandle<io::Result<()>>) {
+        let mut cfg = ServerConfig::new(handler(|_| {}));
+        cfg.workers = 1;
+        let server = Server::new(cfg);
+        let ln = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let running = server.clone();
+        let thread = std::thread::spawn(move || running.serve(ln));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while server.inner.poller.lock().is_none() {
+            assert!(Instant::now() < deadline, "the poller starts");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        (server, thread)
+    }
+
+    fn fill(st: &ConnState) -> usize {
+        let chunk = [b'x'; 64 << 10];
+        let mut filler = 0;
+        loop {
+            let before = filler;
+            loop {
+                match st.inner.send_available(&chunk) {
+                    Ok(n) => filler += n,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            if filler == before {
+                return filler;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn pending(inner: &ServerInner) -> (usize, i64) {
+        let total = inner.pending_bytes.lock();
+        (total.bytes, total.writes)
+    }
+
+    fn refused_and_pending(inner: &ServerInner) -> (TcpStream, usize) {
+        for _ in 0..10 {
+            let (st, peer) = pair();
+            let filler = fill(&st);
+            inner.open.fetch_add(1, Ordering::SeqCst);
+            inner.shed(st, None);
+            if pending(inner).1 == 1 {
+                return (peer, filler);
+            }
+            drop(peer);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while pending(inner) != (0, 0) {
+                assert!(Instant::now() < deadline, "the refusal ends");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        panic!("the refusal never had to wait for the socket");
+    }
+
+    #[test]
+    fn test_a_refusal_keeps_its_deadline_while_an_answer_renews_it() {
+        let server = Server::new(ServerConfig::new(handler(|_| {})));
+        let (mut st, _peer) = pair();
+        let picked = Instant::now();
+        assert!(server.inner.hold_refusal(
+            &mut st,
+            vec![b'x'; 10],
+            0,
+            PathTimes::default(),
+            picked
+        ));
+        let parked = Some(picked + REFUSAL_WRITE_WINDOW);
+        let later = picked + Duration::from_millis(700);
+        let mut out = st.out.expect("a pending refusal");
+
+        assert_eq!(out.deadline(true, parked, later), parked);
+        assert_eq!(out.deadline(false, parked, later), parked);
+        out.rolling = true;
+        assert_eq!(
+            out.deadline(true, parked, later),
+            Some(later + REFUSAL_WRITE_WINDOW)
+        );
+        assert_eq!(out.deadline(false, parked, later), parked);
+    }
+
+    #[test]
+    fn test_a_held_refusal_keeps_no_request_bytes() {
+        let server = Server::new(ServerConfig::new(handler(|_| {})));
+        let (mut st, _peer) = pair();
+        st.leftover = b"GET /next HTTP/1.1\r\nHost: h\r\n\r\n".to_vec();
+        assert!(server.inner.hold_refusal(
+            &mut st,
+            vec![b'x'; 10],
+            4,
+            PathTimes::default(),
+            Instant::now()
+        ));
+
+        assert!(st.leftover.is_empty());
+        assert_eq!(st.leftover.capacity(), 0);
+        assert!(st.out.as_ref().is_some_and(|o| !o.rolling && o.close_after));
+    }
+
+    #[test]
+    fn test_a_refusal_that_cannot_be_sent_at_once_is_sent_whole_before_the_close() {
+        let (server, thread) = serving();
+        let inner = server.inner.clone();
+        let (mut peer, filler) = refused_and_pending(&inner);
+
+        let mut all = Vec::new();
+        peer.read_to_end(&mut all)
+            .expect("the whole answer, then the close");
+        assert_eq!(pending(&inner), (0, 0));
+        assert!(all.len() > filler);
+        assert!(all[..filler].iter().all(|&b| b == b'x'));
+        let answer = String::from_utf8_lossy(&all[filler..]);
+        assert!(
+            answer.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+            "{answer}"
+        );
+        assert!(answer.ends_with(MSG_SERVER_BUSY), "{answer}");
+
+        let _ = server.shutdown_with_timeout(Duration::from_secs(5));
+        let _ = thread.join();
+    }
+
+    #[test]
+    fn test_a_refusal_still_unsent_at_its_deadline_is_dropped_while_the_peer_reads_slowly() {
+        let (server, thread) = serving();
+        let inner = server.inner.clone();
+        let (mut peer, _) = refused_and_pending(&inner);
+
+        let reading = Arc::new(AtomicBool::new(true));
+        let still = reading.clone();
+        let reader = std::thread::spawn(move || {
+            let mut b = [0u8; 1];
+            while still.load(Ordering::SeqCst) && peer.read(&mut b).is_ok_and(|n| n == 1) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pending(&inner) != (0, 0) {
+            assert!(Instant::now() < deadline, "the refusal is dropped");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        reading.store(false, Ordering::SeqCst);
+        let _ = reader.join();
+
+        let _ = server.shutdown_with_timeout(Duration::from_secs(5));
+        let _ = thread.join();
     }
 }

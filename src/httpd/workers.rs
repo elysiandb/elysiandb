@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::globals::procs;
 use crate::log::{self, Logger, Throttle};
-use crate::sync::{Condvar, Mutex, panic_message};
+use crate::sync::{Condvar, Mutex, MutexGuard, panic_message};
 
 const POOL_LOG: Logger = log::for_component("workers");
 static PANIC_THROTTLE: Throttle = Throttle::new(Duration::from_secs(60));
@@ -27,13 +27,96 @@ const SPAWN_RETRY_MAX: Duration = Duration::from_secs(1);
 pub const RESERVE_WORKERS: usize = 2;
 pub const RESERVED_QUEUE: usize = 64;
 
+const HTTP_QUEUE_PER_WORKER: usize = 64;
+const SHED_TARGET: Duration = Duration::from_millis(200);
+const SHED_AFTER: Duration = Duration::from_secs(1);
+const SHED_EPISODE_GAP: Duration = Duration::from_secs(5);
+
 pub fn worker_limit() -> usize {
-    (procs() * WORKERS_PER_PROC).clamp(MIN_WORKERS, MAX_WORKERS)
+    worker_limit_for(procs())
+}
+
+pub fn worker_limit_for(procs: usize) -> usize {
+    procs
+        .saturating_mul(WORKERS_PER_PROC)
+        .clamp(MIN_WORKERS, MAX_WORKERS)
 }
 
 struct Waiting {
     job: Job,
     expires: Option<Instant>,
+    http: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Overload {
+    pub(crate) queued: usize,
+    pub(crate) oldest_wait: Duration,
+}
+
+#[derive(Default)]
+struct Shedding {
+    arrivals: VecDeque<Instant>,
+    above_since: Option<Instant>,
+    active: bool,
+    last: Option<Instant>,
+}
+
+impl Shedding {
+    fn oldest_wait(&self, now: Instant) -> Duration {
+        self.arrivals
+            .front()
+            .map_or(Duration::ZERO, |&at| now.saturating_duration_since(at))
+    }
+
+    fn overload(&self, now: Instant) -> Overload {
+        Overload {
+            queued: self.arrivals.len(),
+            oldest_wait: self.oldest_wait(now),
+        }
+    }
+
+    fn recent(&self, now: Instant) -> bool {
+        self.last
+            .is_some_and(|t| now.saturating_duration_since(t) <= SHED_EPISODE_GAP)
+    }
+
+    fn assess(&mut self, now: Instant, timed: bool) -> bool {
+        if self.oldest_wait(now) <= SHED_TARGET {
+            self.above_since = None;
+            if self.active {
+                self.active = false;
+                self.last = Some(now);
+            }
+            return false;
+        }
+        let since = *self.above_since.get_or_insert(now);
+        if self.active {
+            self.last = Some(now);
+            return false;
+        }
+        if !timed {
+            return false;
+        }
+        if now.saturating_duration_since(since) < SHED_AFTER && !self.recent(now) {
+            return false;
+        }
+        let fresh = !self.recent(now);
+        self.active = true;
+        self.last = Some(now);
+        fresh
+    }
+
+    fn refused(&mut self, now: Instant) -> bool {
+        let fresh = !self.active && !self.recent(now);
+        self.last = Some(now);
+        fresh
+    }
+
+    fn left(&mut self, now: Instant) {
+        self.arrivals.pop_front();
+        self.assess(now, false);
+    }
 }
 
 struct State {
@@ -42,6 +125,7 @@ struct State {
     idle: Vec<usize>,
     idle_reserve: usize,
     closed: bool,
+    shedding: Shedding,
 }
 
 struct Shared {
@@ -53,6 +137,7 @@ struct Shared {
 pub(crate) struct Pool {
     shared: Arc<Shared>,
     threads: usize,
+    ordinary: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -97,11 +182,13 @@ impl Pool {
                 idle: Vec::with_capacity(workers),
                 idle_reserve: 0,
                 closed: false,
+                shedding: Shedding::default(),
             }),
             wake: (0..workers).map(|_| Condvar::new()).collect(),
             watch: Condvar::new(),
         });
         let mut threads = 0;
+        let mut ordinary = 0;
         let slots: Vec<Option<usize>> = (0..workers)
             .map(Some)
             .chain((0..reserve).map(|_| None))
@@ -112,6 +199,7 @@ impl Pool {
             loop {
                 if spawn(name, stack_size, &shared, slot) {
                     threads += 1;
+                    ordinary += usize::from(slot.is_some());
                     started_ordinary |= slot.is_some();
                     break;
                 }
@@ -122,7 +210,11 @@ impl Pool {
                 delay = (delay * 2).min(SPAWN_RETRY_MAX);
             }
         }
-        Pool { shared, threads }
+        Pool {
+            shared,
+            threads,
+            ordinary,
+        }
     }
 
     pub(crate) fn threads(&self) -> usize {
@@ -160,7 +252,19 @@ impl Pool {
             }
             return;
         }
-        st.ordinary.push_back(Waiting { job, expires });
+        self.push_ordinary(
+            st,
+            Waiting {
+                job,
+                expires,
+                http: false,
+            },
+        );
+    }
+
+    fn push_ordinary(&self, mut st: MutexGuard<'_, State>, waiting: Waiting) {
+        let expires = waiting.expires;
+        st.ordinary.push_back(waiting);
         let watch = expires.is_some() && st.ordinary.len() > st.idle.len() && st.idle_reserve > 0;
         let worker = st.idle.pop();
         drop(st);
@@ -172,9 +276,41 @@ impl Pool {
         }
     }
 
+    pub(crate) fn submit_http<T>(
+        &self,
+        item: T,
+        at: Instant,
+        expires: Option<Instant>,
+        wrap: impl FnOnce(T) -> Job,
+    ) -> Result<(), (T, Option<Overload>)> {
+        let mut st = self.shared.state.lock();
+        let fresh = st.shedding.assess(at, expires.is_some());
+        let full = st.shedding.arrivals.len()
+            >= self.ordinary.max(1).saturating_mul(HTTP_QUEUE_PER_WORKER);
+        if st.shedding.active || full {
+            let fresh = st.shedding.refused(at) || fresh;
+            let overload = fresh.then(|| st.shedding.overload(at));
+            return Err((item, overload));
+        }
+        st.shedding.arrivals.push_back(at);
+        self.push_ordinary(
+            st,
+            Waiting {
+                job: wrap(item),
+                expires,
+                http: true,
+            },
+        );
+        Ok(())
+    }
+
     pub(crate) fn submit_first(&self, job: Job, expires: Option<Instant>) {
         let mut st = self.shared.state.lock();
-        st.ordinary.push_front(Waiting { job, expires });
+        st.ordinary.push_front(Waiting {
+            job,
+            expires,
+            http: false,
+        });
         let worker = st.idle.pop();
         let watch = expires.is_some() && worker.is_none() && st.idle_reserve > 0;
         drop(st);
@@ -208,7 +344,11 @@ fn run(shared: &Shared, slot: Option<usize>) {
             }
             if let Some(i) = slot {
                 if let Some(w) = st.ordinary.pop_front() {
-                    let expired = w.expires.is_some_and(|at| at <= Instant::now());
+                    let now = Instant::now();
+                    if w.http {
+                        st.shedding.left(now);
+                    }
+                    let expired = w.expires.is_some_and(|at| at <= now);
                     break (w.job, expired);
                 }
                 st.idle.push(i);
@@ -223,6 +363,9 @@ fn run(shared: &Shared, slot: Option<usize>) {
             if due.is_some_and(|at| at <= now)
                 && let Some(w) = st.ordinary.pop_front()
             {
+                if w.http {
+                    st.shedding.left(now);
+                }
                 break (w.job, true);
             }
             st.idle_reserve += 1;
@@ -249,5 +392,232 @@ fn run(shared: &Shared, slot: Option<usize>) {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod shedding_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    const MS: Duration = Duration::from_millis(1);
+
+    fn block(pool: &Pool) -> mpsc::Sender<()> {
+        let (release, wait) = mpsc::channel::<()>();
+        let (started, running) = mpsc::channel::<()>();
+        pool.submit(
+            Box::new(move |_| {
+                let _ = started.send(());
+                let _ = wait.recv();
+            }),
+            false,
+            None,
+        );
+        running.recv().expect("the worker runs");
+        release
+    }
+
+    fn drain(pool: &Pool, release: &mpsc::Sender<()>) {
+        release.send(()).expect("release the worker");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while pool.view() != PoolView::default() {
+            assert!(Instant::now() < deadline, "the queue drains");
+            std::thread::sleep(MS);
+        }
+    }
+
+    fn noop(_: ()) -> Job {
+        Box::new(|_| {})
+    }
+
+    fn offer(pool: &Pool, at: Instant) -> Result<(), Option<Overload>> {
+        let expires = Some(at + Duration::from_secs(60));
+        pool.submit_http((), at, expires, noop).map_err(|(_, o)| o)
+    }
+
+    #[test]
+    fn test_an_episode_opened_as_a_request_leaves_is_still_reported() {
+        let mut s = Shedding::default();
+        let t0 = Instant::now();
+        s.arrivals.push_back(t0);
+        s.arrivals.push_back(t0 + 300 * MS);
+        s.assess(t0 + 300 * MS, true);
+        s.left(t0 + 1400 * MS);
+        let t = t0 + 1500 * MS;
+        let fresh = s.assess(t, true);
+        assert!(s.refused(t) || fresh);
+    }
+
+    #[test]
+    fn test_a_full_http_queue_refuses_and_reports_once() {
+        let pool = Pool::new("test-worker", 1 << 20, 1, 0);
+        let release = block(&pool);
+        let now = Instant::now();
+        for _ in 0..HTTP_QUEUE_PER_WORKER {
+            assert_eq!(
+                pool.submit_http((), now, None, noop).map_err(|_| ()),
+                Ok(())
+            );
+        }
+        let first = pool.submit_http((), now, None, noop).map_err(|(_, o)| o);
+        assert_eq!(
+            first,
+            Err(Some(Overload {
+                queued: HTTP_QUEUE_PER_WORKER,
+                oldest_wait: Duration::ZERO,
+            }))
+        );
+        assert_eq!(
+            pool.submit_http((), now, None, noop).map_err(|(_, o)| o),
+            Err(None)
+        );
+        drain(&pool, &release);
+    }
+
+    #[test]
+    fn test_requests_taken_once_expired_leave_the_http_queue() {
+        let pool = Pool::new("test-worker", 1 << 20, 1, 1);
+        let release = block(&pool);
+        let now = Instant::now();
+        for _ in 0..HTTP_QUEUE_PER_WORKER {
+            assert_eq!(
+                pool.submit_http((), now, Some(now), noop).map_err(|_| ()),
+                Ok(())
+            );
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while pool.view().ordinary_queue > 0 {
+            assert!(Instant::now() < deadline, "the reserve worker takes them");
+            std::thread::sleep(MS);
+        }
+        assert_eq!(
+            pool.submit_http((), now, None, noop).map_err(|_| ()),
+            Ok(())
+        );
+        drain(&pool, &release);
+    }
+
+    #[test]
+    fn test_tasks_outside_the_http_bounds_are_never_shed() {
+        let pool = Pool::new("test-worker", 1 << 20, 1, 0);
+        let release = block(&pool);
+        let now = Instant::now();
+        while pool.submit_http((), now, None, noop).is_ok() {}
+        let (done, ran) = mpsc::channel::<&str>();
+        let tcp = done.clone();
+        pool.submit(
+            Box::new(move |_| {
+                let _ = tcp.send("submit");
+            }),
+            false,
+            None,
+        );
+        pool.submit_first(
+            Box::new(move |_| {
+                let _ = done.send("submit_first");
+            }),
+            None,
+        );
+        assert_eq!(pool.view().ordinary_queue, HTTP_QUEUE_PER_WORKER + 2);
+        assert!(pool.submit_http((), now, None, noop).is_err());
+        drain(&pool, &release);
+        let mut seen = [ran.recv().expect("ran"), ran.recv().expect("ran")];
+        seen.sort_unstable();
+        assert_eq!(seen, ["submit", "submit_first"]);
+    }
+
+    #[test]
+    fn test_a_queue_slow_for_a_whole_second_refuses_new_requests() {
+        let pool = Pool::new("test-worker", 1 << 20, 1, 0);
+        let release = block(&pool);
+        let base = Instant::now();
+        assert_eq!(offer(&pool, base), Ok(()));
+        assert_eq!(offer(&pool, base + 300 * MS), Ok(()));
+        assert_eq!(offer(&pool, base + 1299 * MS), Ok(()));
+        assert_eq!(
+            offer(&pool, base + 1300 * MS),
+            Err(Some(Overload {
+                queued: 3,
+                oldest_wait: 1300 * MS,
+            }))
+        );
+        assert_eq!(offer(&pool, base + 1400 * MS), Err(None));
+        drain(&pool, &release);
+    }
+
+    #[test]
+    fn test_a_queue_that_is_never_slow_long_enough_refuses_nothing() {
+        let pool = Pool::new("test-worker", 1 << 20, 1, 0);
+        let release = block(&pool);
+        let base = Instant::now();
+        assert_eq!(offer(&pool, base), Ok(()));
+        assert_eq!(offer(&pool, base + 900 * MS), Ok(()));
+        assert_eq!(offer(&pool, base + 1800 * MS), Ok(()));
+        drain(&pool, &release);
+    }
+
+    #[test]
+    fn test_no_time_limit_means_no_refusal_on_time() {
+        let pool = Pool::new("test-worker", 1 << 20, 1, 0);
+        let release = block(&pool);
+        let base = Instant::now();
+        for at in [0, 300, 1300, 5000] {
+            assert_eq!(
+                pool.submit_http((), base + at * MS, None, noop)
+                    .map_err(|_| ()),
+                Ok(())
+            );
+        }
+        drain(&pool, &release);
+    }
+
+    #[test]
+    fn test_a_new_overload_within_five_seconds_continues_the_same_episode() {
+        let pool = Pool::new("test-worker", 1 << 20, 1, 0);
+        let release = block(&pool);
+        let base = Instant::now();
+        assert_eq!(offer(&pool, base), Ok(()));
+        assert_eq!(offer(&pool, base + 300 * MS), Ok(()));
+        assert!(matches!(offer(&pool, base + 1300 * MS), Err(Some(_))));
+        drain(&pool, &release);
+
+        let release = block(&pool);
+        let again = base + 2000 * MS;
+        assert_eq!(offer(&pool, again), Ok(()));
+        assert_eq!(offer(&pool, again + 201 * MS), Err(None));
+        drain(&pool, &release);
+    }
+
+    #[test]
+    fn test_an_overload_after_five_calm_seconds_is_a_new_episode() {
+        let pool = Pool::new("test-worker", 1 << 20, 1, 0);
+        let release = block(&pool);
+        let base = Instant::now();
+        assert_eq!(offer(&pool, base), Ok(()));
+        assert_eq!(offer(&pool, base + 300 * MS), Ok(()));
+        assert!(matches!(offer(&pool, base + 1300 * MS), Err(Some(_))));
+        drain(&pool, &release);
+
+        let release = block(&pool);
+        let later = base + 10_000 * MS;
+        assert_eq!(offer(&pool, later), Ok(()));
+        assert_eq!(offer(&pool, later + 300 * MS), Ok(()));
+        assert!(matches!(offer(&pool, later + 1300 * MS), Err(Some(_))));
+        drain(&pool, &release);
+    }
+
+    #[test]
+    fn test_an_empty_queue_ends_the_refusals() {
+        let pool = Pool::new("test-worker", 1 << 20, 1, 0);
+        let release = block(&pool);
+        let base = Instant::now();
+        assert_eq!(offer(&pool, base), Ok(()));
+        assert_eq!(offer(&pool, base + 300 * MS), Ok(()));
+        assert!(offer(&pool, base + 1300 * MS).is_err());
+        drain(&pool, &release);
+
+        let release = block(&pool);
+        assert_eq!(offer(&pool, base + 1400 * MS), Ok(()));
+        drain(&pool, &release);
     }
 }
