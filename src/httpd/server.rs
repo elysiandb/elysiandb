@@ -29,7 +29,6 @@ pub type Handler = Arc<dyn Fn(&mut RequestCtx) + Send + Sync>;
 pub type HeaderReceived = fn(&mut RequestHeader) -> RequestConfig;
 pub type Reserved = fn(&RequestHeader) -> bool;
 pub type PathObserver = Arc<dyn Fn(&PathTimes) + Send + Sync>;
-pub type Abandoned = fn(&ConnHandle, &[u8]) -> bool;
 
 pub const DEFAULT_CONCURRENCY: usize = 256 * 1024;
 pub const MSG_TOO_MANY_CONNECTIONS: &str = "too many connections";
@@ -47,7 +46,6 @@ const ACCEPT_RETRY_MAX: Duration = Duration::from_secs(1);
 const ADMISSION_QUEUE_PER_PERMIT: usize = 64;
 const ADMISSION_QUEUE_BYTES: usize = 64 << 20;
 const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
-const ABANDON_PROBE_AFTER: Duration = Duration::from_millis(10);
 
 static ACCEPT_THROTTLE: Throttle = Throttle::new(Duration::from_secs(60));
 
@@ -99,7 +97,6 @@ pub struct ServerConfig {
     pub max_pending_write_bytes: usize,
     pub observe_path: Option<PathObserver>,
     pub refused: Option<fn()>,
-    pub abandoned: Option<Abandoned>,
 }
 
 impl ServerConfig {
@@ -122,7 +119,6 @@ impl ServerConfig {
             max_pending_write_bytes: DEFAULT_MAX_PENDING_WRITE_BYTES,
             observe_path: None,
             refused: None,
-            abandoned: None,
         }
     }
 }
@@ -283,7 +279,6 @@ pub(crate) struct ConnState {
     refused: bool,
     admission_wait: Duration,
     interim: Option<usize>,
-    extent: Option<usize>,
 }
 
 impl ConnState {
@@ -723,7 +718,6 @@ impl ServerInner {
         st.reserved = false;
         st.hooked = false;
         st.whole = false;
-        st.extent = None;
     }
 
     fn fill(&self, st: &mut ConnState, now: Instant) -> Filled {
@@ -848,7 +842,6 @@ impl ServerInner {
             }
             if length == -2 {
                 st.whole = h.ignore_body();
-                st.extent = st.whole.then_some(head);
                 return Some(Verdict::Go);
             }
             if length >= 0 {
@@ -861,7 +854,6 @@ impl ServerInner {
                 st.stage = Stage::Fixed {
                     total: head + length,
                 };
-                st.extent = Some(head + length);
                 return None;
             }
             st.stage = Stage::Chunked(Chunks {
@@ -1031,7 +1023,6 @@ impl ServerInner {
             refused: false,
             admission_wait: Duration::ZERO,
             interim: None,
-            extent: None,
         };
         self.register(st, None, Some(now + NEW_CONN_CLOSABLE_AFTER));
     }
@@ -1349,23 +1340,6 @@ impl ServerInner {
         true
     }
 
-    fn left_before_work(&self, st: &ConnState) -> bool {
-        let Some(abandoned) = self.cfg.abandoned else {
-            return false;
-        };
-        let waited = st
-            .queued_at
-            .is_some_and(|q| q.elapsed() >= ABANDON_PROBE_AFTER);
-        waited
-            && st.extent == Some(st.leftover.len())
-            && abandoned(
-                &ConnHandle {
-                    inner: st.inner.clone(),
-                },
-                &st.leftover,
-            )
-    }
-
     fn refuse(&self, mut st: ConnState) {
         self.count_refusal();
         drop(st.pass.take());
@@ -1392,10 +1366,6 @@ impl ServerInner {
         let serving = ServingMark::new(&self.phases.workers);
         if turn.expired {
             self.refuse(st);
-            return;
-        }
-        if self.left_before_work(&st) {
-            self.close_conn(st);
             return;
         }
         let guard = OpenGuard {
@@ -1937,7 +1907,6 @@ mod interim_tests {
             refused: false,
             admission_wait: Duration::ZERO,
             interim: None,
-            extent: None,
         };
         (st, peer)
     }
@@ -2006,7 +1975,6 @@ mod shed_tests {
             refused: false,
             admission_wait: Duration::ZERO,
             interim: None,
-            extent: None,
         };
         (st, peer)
     }

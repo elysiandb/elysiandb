@@ -8,13 +8,14 @@ use std::time::{Duration, Instant};
 
 use elysiandb::api;
 use elysiandb::boot;
+use elysiandb::gocompat::json::{Map, Value};
 use elysiandb::httpd::{
     Handler, MSG_SERVER_BUSY, RequestCtx, RequestHeader, Server, ServerConfig, bind_tcp4, handler,
 };
-use elysiandb::log::{self, Options};
+use elysiandb::log::{self, AttrValue, Entry, Level, Options, Query};
 use elysiandb::metrics::counters::{C_HTTP, C_HTTP5XX, C_REQUESTS_ABANDONED, COUNTERS};
 use elysiandb::sync::Mutex;
-use elysiandb::transport::http::api::{left_before_work, stops_when_abandoned};
+use elysiandb::transport::http::observe;
 
 const QUEUE: usize = 64;
 const SHED_LINE: &str = "http requests shed, worker queue overloaded";
@@ -515,7 +516,7 @@ fn test_refused_requests_count_in_the_http_series() {
 
 fn api_server() -> Running {
     let h = boot::new_http_handler(boot::new_router());
-    Running::wrapping(Some(h), |cfg| cfg.abandoned = Some(left_before_work))
+    Running::wrapping(Some(h), |_| {})
 }
 
 fn half_closed(s: &Running, request: &str) -> TcpStream {
@@ -533,20 +534,115 @@ fn abandoned() -> u64 {
     COUNTERS[C_REQUESTS_ABANDONED].load(Ordering::SeqCst)
 }
 
+fn text(e: &Entry, key: &str) -> Option<String> {
+    match e.attrs.get(key) {
+        Some(AttrValue::Str(s)) => Some(String::from_utf8_lossy(s).into_owned()),
+        _ => None,
+    }
+}
+
+fn logged(message: &str, route: &str) -> Vec<Arc<Entry>> {
+    log::logs(&Query {
+        min_level: Level::DEBUG,
+        ..Query::default()
+    })
+    .entries
+    .into_iter()
+    .filter(|e| e.message == message && text(e, "route").as_deref() == Some(route))
+    .collect()
+}
+
 #[test]
-fn test_a_read_whose_client_left_while_it_waited_is_dropped_before_any_work() {
+fn test_a_list_whose_client_left_while_it_waited_for_a_worker_is_logged_with_status_499() {
     let _setup = crate::hook::setup_with(|cfg| {
         cfg.security.authentication.enabled = false;
+        cfg.log.access_log = true;
     });
+    let _restore = RestoreLog;
+    let _ = log::configure(&Options::default());
+    log::configure(&Options {
+        level: "debug".to_string(),
+        buffer_lines: 1000,
+        ..Options::default()
+    })
+    .expect("configure the log");
+    log::set_output(Some(Box::new(io::sink())), false);
+    observe::reset_throttles();
+    let mut list: Vec<Map> = (0..100)
+        .map(|i| {
+            Map::from([
+                ("id".to_string(), Value::String(format!("b{i}"))),
+                ("title".to_string(), Value::String(format!("title {i}"))),
+            ])
+        })
+        .collect();
+    api::write_list_of_entities(b"books", &mut list);
     let before = abandoned();
     let s = api_server();
-    let _block = s.block("/block");
-    let mut conn = half_closed(&s, "GET /api/books HTTP/1.1\r\nHost: h\r\n\r\n");
+    for gate in ["/block", "/block2"] {
+        let _block = s.block(gate);
+        let mut conn = half_closed(
+            &s,
+            "GET /api/books?fields=title HTTP/1.1\r\nHost: h\r\n\r\n",
+        );
+        s.gates.release(gate);
+        let answer = read_all(&mut conn);
+        assert!(answer.starts_with("HTTP/1.1 499 "), "{answer}");
+    }
+    wait_for("both requests are logged", || {
+        logged("request", "/api/{entity}").len() == 2
+    });
 
-    s.gates.release("/block");
-    closed(&mut conn);
-    assert!(!s.gates.served("/api/books"));
-    assert!(abandoned() - before >= 1);
+    let lines = logged("request", "/api/{entity}");
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    let line = &lines[0];
+    assert_eq!(line.level, "INFO", "{line:?}");
+    assert_eq!(line.component, b"http".to_vec(), "{line:?}");
+    assert_eq!(text(line, "method").as_deref(), Some("GET"), "{line:?}");
+    assert_eq!(
+        line.attrs.get("status"),
+        Some(&AttrValue::Int(499)),
+        "{line:?}"
+    );
+    let body = r#"{"error":"request abandoned by the client"}"#;
+    assert_eq!(
+        line.attrs.get("bytes"),
+        Some(&AttrValue::Int(body.len() as i64)),
+        "{line:?}"
+    );
+    let keys: Vec<&str> = line.attrs.keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        [
+            "bytes",
+            "duration_ms",
+            "method",
+            "remote_addr",
+            "request_id",
+            "route",
+            "status"
+        ],
+        "{line:?}"
+    );
+    let rejected = logged("request rejected", "/api/{entity}");
+    assert_eq!(rejected.len(), 1, "{rejected:?}");
+    let warn = &rejected[0];
+    assert_eq!(warn.level, "WARN", "{warn:?}");
+    assert_eq!(warn.component, b"http".to_vec(), "{warn:?}");
+    assert_eq!(text(warn, "method").as_deref(), Some("GET"), "{warn:?}");
+    assert_eq!(text(warn, "reason").as_deref(), Some("client gone"));
+    assert_eq!(
+        warn.attrs.get("status"),
+        Some(&AttrValue::Int(499)),
+        "{warn:?}"
+    );
+    let keys: Vec<&str> = warn.attrs.keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        ["method", "reason", "request_id", "route", "status"],
+        "{warn:?}"
+    );
+    assert!(abandoned() - before >= 2);
 }
 
 #[test]
@@ -618,107 +714,7 @@ fn test_a_write_sent_behind_a_read_whose_client_left_is_applied() {
 }
 
 #[test]
-fn test_only_document_reads_are_dropped_when_their_client_left() {
-    for (request, dropped) in [
-        ("GET /api/books HTTP/1.1", true),
-        ("HEAD /api/books HTTP/1.1", true),
-        ("GET /api/books?limit=5 HTTP/1.1", true),
-        ("GET /api/books/b1 HTTP/1.1", false),
-        ("GET /api/books/ HTTP/1.1", false),
-        ("POST /api/query HTTP/1.1", true),
-        ("POST /api/books HTTP/1.1", false),
-        ("PUT /api/books/b1 HTTP/1.1", false),
-        ("DELETE /api/books/b1 HTTP/1.1", false),
-        ("GET /api/books/count HTTP/1.1", false),
-        ("GET /api/books/schema HTTP/1.1", false),
-        ("GET /api/books/b1/exists HTTP/1.1", false),
-        ("GET /api/export HTTP/1.1", false),
-        ("GET /api/backup HTTP/1.1", false),
-        ("GET /api/entity/types HTTP/1.1", false),
-        ("GET /api/security/user HTTP/1.1", false),
-        ("GET /api/acl/alice HTTP/1.1", false),
-        ("GET /api/hook/books HTTP/1.1", false),
-        ("GET /kv/key HTTP/1.1", false),
-        ("GET /health HTTP/1.1", false),
-        ("GET /api/ HTTP/1.1", false),
-        ("", false),
-    ] {
-        let raw = format!("{request}\r\nHost: h\r\n\r\n");
-        assert_eq!(stops_when_abandoned(raw.as_bytes()), dropped, "{request}");
-    }
-}
-
-fn request_line(raw: &[u8]) -> (&[u8], &[u8]) {
-    let line = raw
-        .split(|&c| c == b'\n')
-        .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
-        .find(|l| !l.is_empty())
-        .unwrap_or_default();
-    let method = line.split(|&c| c == b' ').next().unwrap_or_default();
-    let after = line.get(method.len() + 1..).unwrap_or_default();
-    let target = match after.iter().rposition(|&c| c == b' ') {
-        Some(i) => &after[..i],
-        None => after,
-    };
-    let path = target
-        .split(|&c| c == b'?' || c == b'#')
-        .next()
-        .unwrap_or_default();
-    (method, path)
-}
-
-#[test]
-fn test_malformed_request_bytes_never_make_the_abandon_check_panic_or_drop_a_write() {
-    const PIECES: [&[u8]; 16] = [
-        b"GET",
-        b"HEAD",
-        b"POST",
-        b"PUT",
-        b"DELETE",
-        b" ",
-        b"/",
-        b"/api/",
-        b"/api/query",
-        b"books",
-        b"\r\n",
-        b"\n",
-        b"?#",
-        b"//h",
-        b"\x00\xff",
-        b"HTTP/1.1",
-    ];
-    let mut seed: u64 = 0x2440_2440;
-    let mut next = move || {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        seed
-    };
-    for _ in 0..20_000 {
-        let parts = next() % 12;
-        let mut raw = Vec::new();
-        for _ in 0..parts {
-            raw.extend_from_slice(PIECES[(next() % 16) as usize]);
-        }
-        let dropped = stops_when_abandoned(&raw);
-        if dropped {
-            let (method, path) = request_line(&raw);
-            assert!(
-                method == b"GET" || method == b"HEAD" || method == b"POST",
-                "{raw:?}"
-            );
-            if method == b"POST" {
-                assert!(path.ends_with(b"/api/query"), "{raw:?}");
-            }
-        }
-    }
-    assert!(!stops_when_abandoned(&vec![b'/'; 1 << 16]));
-    assert!(!stops_when_abandoned(&vec![b' '; 1 << 16]));
-    assert!(!stops_when_abandoned(&vec![b'\n'; 1 << 16]));
-}
-
-#[test]
-fn test_a_malformed_read_whose_client_left_is_answered_instead_of_dropped() {
+fn test_a_malformed_read_whose_client_left_is_answered() {
     let _setup = crate::hook::setup_with(|cfg| {
         cfg.security.authentication.enabled = false;
     });

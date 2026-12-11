@@ -3,15 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::api::guard::AbandonedProbe;
-use crate::globals;
 use crate::httpd::ConnHandle;
-use crate::metrics;
-
-use super::admission::stops_when_abandoned;
-
-fn cancels_abandoned_requests() -> bool {
-    globals::config().is_none_or(|cfg| cfg.api.query.cancels_abandoned_requests())
-}
 
 const DISCONNECT_PROBE_INTERVAL_NANOS: i64 = 10_000_000;
 
@@ -47,15 +39,6 @@ fn peer_gone(conn: &ConnHandle) -> bool {
         io::Error::last_os_error().raw_os_error(),
         Some(libc::ECONNRESET) | Some(libc::ENOTCONN) | Some(libc::EPIPE)
     )
-}
-
-pub fn left_before_work(conn: &ConnHandle, raw: &[u8]) -> bool {
-    if !cancels_abandoned_requests() || !stops_when_abandoned(raw) || !peer_gone(conn) {
-        return false;
-    }
-
-    metrics::request_abandoned();
-    true
 }
 
 pub fn disconnect_probe(conn: Option<&ConnHandle>) -> Option<AbandonedProbe> {

@@ -5,15 +5,6 @@ use super::list::hooks_enabled;
 
 const API_PREFIX: &[u8] = b"/api/";
 const QUERY_PATH: &[u8] = b"/api/query";
-const NOT_DOCUMENTS: [&[u8]; 7] = [
-    b"export",
-    b"backup",
-    b"entity",
-    b"security",
-    b"acl",
-    b"hook",
-    b"tx",
-];
 
 pub fn admission_permits() -> usize {
     api::lane_slots().saturating_add(1)
@@ -30,23 +21,6 @@ pub fn admission_route(raw: &[u8]) -> bool {
         b"GET" | b"HEAD" => path.strip_prefix(API_PREFIX).is_some_and(may_take_a_slot),
         _ => false,
     }
-}
-
-pub fn stops_when_abandoned(raw: &[u8]) -> bool {
-    let Some((method, target)) = request_line(raw) else {
-        return false;
-    };
-
-    let path = target_path(target);
-    match method {
-        b"POST" => path == QUERY_PATH,
-        b"GET" | b"HEAD" => path.strip_prefix(API_PREFIX).is_some_and(reads_documents),
-        _ => false,
-    }
-}
-
-fn reads_documents(rest: &[u8]) -> bool {
-    !rest.is_empty() && !rest.contains(&b'/') && !NOT_DOCUMENTS.contains(&rest)
 }
 
 fn may_take_a_slot(rest: &[u8]) -> bool {

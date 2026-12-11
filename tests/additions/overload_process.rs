@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use elysiandb::gocompat::json::{self, Map, Value};
 use elysiandb::httpd::worker_limit_for;
 
 use crate::process::{Server, binary, free_port, spawn_with, write_private};
@@ -66,8 +67,29 @@ fn read_all(conn: &mut TcpStream) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+fn log_lines(s: &Server, msg: &str) -> Vec<Map> {
+    s.log
+        .string()
+        .lines()
+        .filter_map(|line| match json::unmarshal_value(line.as_bytes()) {
+            Ok(Value::Object(ref m)) => Some(m.clone()),
+            _ => None,
+        })
+        .filter(|m| m.get("msg") == Some(&Value::String(msg.to_string())))
+        .collect()
+}
+
+fn field(m: &Map, key: &str) -> String {
+    match m.get(key) {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::Int(n)) => n.to_string(),
+        other => format!("{other:?}"),
+    }
+}
+
 #[test]
-fn test_an_overloaded_server_counts_its_refusals_and_drops_abandoned_reads() {
+fn test_an_overloaded_server_counts_its_refusals_and_logs_abandoned_reads() {
     let _serial = crate::serial();
     let dir = TempDir::new();
     let folder = dir.path().join("data");
@@ -87,7 +109,7 @@ server:
 security:
   authentication: {{ enabled: false }}
 monitoring: {{ prometheus: {{ enabled: true }} }}
-log: {{ level: info, format: text }}
+log: {{ level: info, format: json, accessLog: true }}
 ",
             folder.display()
         )
@@ -102,6 +124,16 @@ log: {{ level: info, format: text }}
         &[("ELYSIANDB_PROCS", "1")],
     );
     let _stop = Terminate(s.clone());
+    let books: Vec<String> = (0..100)
+        .map(|i| format!(r#"{{"id":"b{i}","title":"title {i}"}}"#))
+        .collect();
+    let (status, body) = s.fetch(
+        "POST",
+        "/api/books",
+        &format!("[{}]", books.join(",")),
+        "seed",
+    );
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
 
     let restore = "POST /api/restore HTTP/1.1\r\nHost: h\r\nContent-Type: application/gzip\r\nContent-Length: 10\r\n\r\n";
     let workers = worker_limit_for(1);
@@ -115,7 +147,10 @@ log: {{ level: info, format: text }}
     }
 
     let read = "GET /api/books HTTP/1.1\r\nHost: h\r\n\r\n";
-    let mut gone = send_raw(port, read);
+    let mut gone = send_raw(
+        port,
+        "GET /api/books?fields=title HTTP/1.1\r\nHost: h\r\n\r\n",
+    );
     gone.shutdown(Shutdown::Write)
         .unwrap_or_else(|e| panic!("{e}"));
     std::thread::sleep(Duration::from_millis(500));
@@ -132,7 +167,8 @@ log: {{ level: info, format: text }}
         let answer = read_all(conn);
         assert!(answer.starts_with("HTTP/1.1 400 "), "{answer}");
     }
-    assert_eq!(read_all(&mut gone), "");
+    let left = read_all(&mut gone);
+    assert!(left.starts_with("HTTP/1.1 499 "), "{left}");
     let mut answer = [0u8; 12];
     waiting
         .read_exact(&mut answer)
@@ -144,4 +180,42 @@ log: {{ level: info, format: text }}
         1.0
     );
     assert_eq!(metric_value(&s, "elysiandb_requests_abandoned_total"), 1.0);
+
+    let access: Vec<Map> = log_lines(&s, "request")
+        .into_iter()
+        .filter(|m| field(m, "status") == "499")
+        .collect();
+    assert_eq!(access.len(), 1, "{}", s.log.string());
+    let line = &access[0];
+    assert_eq!(field(line, "level"), "INFO");
+    assert_eq!(field(line, "component"), "http");
+    assert_eq!(field(line, "method"), "GET");
+    assert_eq!(field(line, "route"), "/api/{entity}");
+    let answer = r#"{"error":"request abandoned by the client"}"#;
+    assert_eq!(field(line, "bytes"), answer.len().to_string());
+    let mut keys: Vec<&str> = line.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "bytes",
+            "component",
+            "duration_ms",
+            "level",
+            "method",
+            "msg",
+            "remote_addr",
+            "request_id",
+            "route",
+            "status",
+            "time"
+        ],
+        "{line:?}"
+    );
+    let rejected: Vec<Map> = log_lines(&s, "request rejected")
+        .into_iter()
+        .filter(|m| field(m, "reason") == "client gone")
+        .collect();
+    assert_eq!(rejected.len(), 1, "{}", s.log.string());
+    assert_eq!(field(&rejected[0], "status"), "499");
 }
