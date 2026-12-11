@@ -46,6 +46,12 @@ impl ConnInner {
         *self.write_deadline.lock() = d;
     }
 
+    pub(crate) fn write_deadline_passed(&self) -> bool {
+        self.write_deadline
+            .lock()
+            .is_some_and(|d| d <= Instant::now())
+    }
+
     pub(crate) fn receive_available(&self, dst: &mut Vec<u8>, max: usize) -> io::Result<usize> {
         dst.reserve(max);
         loop {

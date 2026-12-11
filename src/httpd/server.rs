@@ -45,6 +45,7 @@ const ACCEPT_RETRY_MIN: Duration = Duration::from_millis(5);
 const ACCEPT_RETRY_MAX: Duration = Duration::from_secs(1);
 const ADMISSION_QUEUE_PER_PERMIT: usize = 64;
 const ADMISSION_QUEUE_BYTES: usize = 64 << 20;
+const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
 
 static ACCEPT_THROTTLE: Throttle = Throttle::new(Duration::from_secs(60));
 
@@ -275,9 +276,14 @@ pub(crate) struct ConnState {
     pass: Option<Pass>,
     refused: bool,
     admission_wait: Duration,
+    interim: Option<usize>,
 }
 
 impl ConnState {
+    fn owes_interim(&self) -> bool {
+        self.interim.is_some_and(|n| n < CONTINUE.len())
+    }
+
     fn queue_times(&mut self, picked: Instant) -> (Duration, Duration) {
         let read_at = self.read_at.take();
         match self.queued_at.take() {
@@ -414,7 +420,7 @@ impl Parked for ConnState {
     }
 
     fn interest(&self) -> Interest {
-        if self.out.is_some() {
+        if self.out.is_some() || self.owes_interim() {
             Interest::Write
         } else {
             Interest::Read
@@ -481,6 +487,7 @@ enum Outcome {
 enum Filled {
     Go,
     More,
+    Wait,
     Closed,
 }
 
@@ -594,7 +601,7 @@ impl Host<ConnState> for ServerInner {
             self.close_conn(st);
             return;
         }
-        if st.leftover.is_empty() {
+        if st.leftover.is_empty() || st.owes_interim() {
             self.close_conn(st);
             return;
         }
@@ -615,6 +622,7 @@ impl Host<ConnState> for ServerInner {
         match self.fill(&mut st, now) {
             Filled::Go => self.dispatch(st, now),
             Filled::Closed => self.close_conn(st),
+            Filled::Wait => self.park_partial(st),
             Filled::More => {
                 if st.leftover.is_empty() {
                     let (deadline, closable_at) = st.parked;
@@ -697,6 +705,9 @@ impl ServerInner {
 
     fn fill(&self, st: &mut ConnState, now: Instant) -> Filled {
         loop {
+            if let Some(waiting) = self.send_interim(st) {
+                return waiting;
+            }
             let limit = match st.stage {
                 Stage::Idle | Stage::Head => self.read_buffer_size(),
                 Stage::Fixed { total } => total,
@@ -721,9 +732,7 @@ impl ServerInner {
                         st.inner.set_read_deadline(None);
                         self.start_request(st, now);
                     }
-                    if self.frame(st) == Verdict::Go {
-                        return Filled::Go;
-                    }
+                    self.frame(st);
                     continue;
                 }
                 Err(e) => match e.kind() {
@@ -737,7 +746,22 @@ impl ServerInner {
             }
             st.end = Some(end);
             st.stage = Stage::Ready;
-            return Filled::Go;
+        }
+    }
+
+    fn send_interim(&self, st: &mut ConnState) -> Option<Filled> {
+        let sent = st.interim.filter(|&n| n < CONTINUE.len())?;
+        match st.inner.send_available(&CONTINUE[sent..]) {
+            Ok(0) => Some(Filled::Closed),
+            Ok(n) => {
+                st.interim = Some(sent + n);
+                st.owes_interim().then_some(Filled::Wait)
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Some(Filled::Wait),
+            Err(e) => {
+                self.log_io_error(st, &e);
+                Some(Filled::Closed)
+            }
         }
     }
 
@@ -792,8 +816,11 @@ impl ServerInner {
                 st.hooked = true;
             }
             st.reserved = self.cfg.reserved.is_some_and(|f| f(h));
+            if h.may_continue() && st.interim.is_none() && !st.inner.write_deadline_passed() {
+                st.interim = Some(0);
+            }
             let length = h.content_length();
-            if h.may_continue() || length != declared {
+            if length != declared || (h.may_continue() && st.interim.is_none()) {
                 return Some(Verdict::Go);
             }
             if length == -2 {
@@ -977,6 +1004,7 @@ impl ServerInner {
             pass: None,
             refused: false,
             admission_wait: Duration::ZERO,
+            interim: None,
         };
         self.register(st, None, Some(now + NEW_CONN_CLOSABLE_AFTER));
     }
@@ -1055,7 +1083,7 @@ impl ServerInner {
         if !(admission.classify)(&st.leftover) {
             return Some((st, Ticket::Free));
         }
-        if !st.whole {
+        if !st.whole || st.interim.is_some() {
             return Some((st, Ticket::Late));
         }
         let permits = self.admission_permits(admission);
@@ -1351,7 +1379,8 @@ impl ServerInner {
             return Next::Idle;
         }
         self.start_request(st, now.unwrap_or_else(Instant::now));
-        if self.frame(st) == Verdict::More && st.end.is_none() {
+        let verdict = self.frame(st);
+        if st.owes_interim() || (verdict == Verdict::More && st.end.is_none()) {
             return Next::Partial;
         }
         st.stage = Stage::Ready;
@@ -1416,6 +1445,7 @@ impl ServerInner {
                     Ticket::Held(granted) => pass = Some(granted),
                 }
             }
+            let interim = st.interim.take();
             let mut refused = std::mem::take(&mut st.refused);
             let admission_wait = std::mem::take(&mut st.admission_wait);
             let begin = Instant::now();
@@ -1474,9 +1504,8 @@ impl ServerInner {
 
             if ctx.request.may_continue() {
                 let mut w = ConnWriter::new(st.inner.clone(), self.cfg.write_buffer_size);
-                let continued = w
-                    .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
-                    .and_then(|()| w.flush());
+                let from = interim.unwrap_or(0).min(CONTINUE.len());
+                let continued = w.write_all(&CONTINUE[from..]).and_then(|()| w.flush());
                 if let Err(e) = continued {
                     self.log_io_error(&st, &e);
                     return Outcome::Close(st);
@@ -1723,5 +1752,82 @@ fn watch_admissions(gate: &Gate, server: &Weak<ServerInner>) {
             Some(at) => gate.tick.wait_until(state, at).0,
             None => gate.tick.wait(state),
         };
+    }
+}
+
+#[cfg(test)]
+mod interim_tests {
+    use super::*;
+
+    const HEAD: &[u8] =
+        b"POST /upload HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n";
+
+    fn server() -> Arc<ServerInner> {
+        let mut cfg = ServerConfig::new(handler(|_| {}));
+        cfg.workers = 1;
+        cfg.read_timeout = Duration::from_secs(60);
+        Server::new(cfg).inner
+    }
+
+    fn pair() -> (ConnState, TcpStream) {
+        let ln = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let peer = TcpStream::connect(ln.local_addr().expect("local addr")).expect("connect");
+        peer.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        let (stream, remote) = ln.accept().expect("accept");
+        let local = stream.local_addr().expect("local addr");
+        let now = Instant::now();
+        let st = ConnState {
+            inner: Arc::new(ConnInner::new(stream, remote, local)),
+            leftover: Vec::new(),
+            request_num: 0,
+            conn_id: next_conn_id(),
+            conn_time: now,
+            previous_write_timeout: Duration::ZERO,
+            stage: Stage::Idle,
+            end: None,
+            reserved: false,
+            hooked: false,
+            parked: (None, None),
+            out: None,
+            read_at: None,
+            queued_at: None,
+            whole: false,
+            pass: None,
+            refused: false,
+            admission_wait: Duration::ZERO,
+            interim: None,
+        };
+        (st, peer)
+    }
+
+    #[test]
+    fn test_a_whole_request_still_owing_its_interim_answer_goes_back_to_the_poller() {
+        let server = server();
+        let (mut st, _peer) = pair();
+        st.leftover = [HEAD, b"hello"].concat();
+
+        let next = server.next_request(&mut st, None);
+
+        assert!(matches!(next, Next::Partial));
+        assert_eq!(st.interim, Some(0));
+    }
+
+    #[test]
+    fn test_an_expired_connection_still_owing_its_interim_answer_is_closed_without_work() {
+        let server = server();
+        let (mut st, _peer) = pair();
+        st.leftover = HEAD.to_vec();
+        st.interim = Some(3);
+        let inner = st.inner.clone();
+        let dispatched = server.phases.poller.dispatched.load(Ordering::Relaxed);
+
+        server.expired(st);
+
+        assert!(inner.is_closed());
+        assert_eq!(
+            server.phases.poller.dispatched.load(Ordering::Relaxed),
+            dispatched
+        );
     }
 }
