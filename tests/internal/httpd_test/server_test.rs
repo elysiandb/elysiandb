@@ -848,6 +848,107 @@ fn test_multipart_pre_parse() {
     );
 }
 
+const SMALL_FORM: &str =
+    "--XX\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--XX--\r\n";
+const SMALL_FORM_ECHO: &str =
+    "POST /m|/m|/m|h|--XX\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--XX--\r\n";
+const AFTER: &str = "GET /after HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n";
+const AFTER_ECHO: &str = "GET /after|/after|/after|h|";
+
+fn form_head(extra: &str, length: usize) -> String {
+    format!(
+        "POST /m HTTP/1.1\r\nHost: h\r\n{extra}Content-Type: multipart/form-data; boundary=XX\r\nContent-Length: {length}\r\n\r\n"
+    )
+}
+
+#[test]
+fn test_multipart_body_read_to_length() {
+    let _g = serial();
+    let ts = server();
+    let tail = "x".repeat(9000);
+    let mut c = ts.connect();
+    let req = format!(
+        "{}{SMALL_FORM}{tail}{AFTER}",
+        form_head("", SMALL_FORM.len() + tail.len())
+    );
+    let _ = c.write_all(req.as_bytes());
+    let (raw, closed) = read_response(&mut c, Until::Close(Duration::from_secs(10)));
+    let rs = parse_responses(&raw);
+    assert_eq!(rs.len(), 2, "{}", text(&raw));
+    assert_eq!(rs[0].status, "HTTP/1.1 200 OK");
+    assert_eq!(text(&rs[0].body), SMALL_FORM_ECHO);
+    assert_eq!(rs[1].status, "HTTP/1.1 200 OK");
+    assert_eq!(text(&rs[1].body), AFTER_ECHO);
+    assert!(closed);
+}
+
+#[test]
+fn test_multipart_body_read_to_length_with_continue() {
+    let _g = serial();
+    let ts = server();
+    let tail = "x".repeat(9000);
+    let mut c = ts.connect();
+    let head = form_head("Expect: 100-continue\r\n", SMALL_FORM.len() + tail.len());
+    let _ = c.write_all(head.as_bytes());
+    let (raw, _) = read_response(
+        &mut c,
+        Until::Quiet(Duration::from_millis(300), Duration::from_secs(5)),
+    );
+    assert_eq!(raw, b"HTTP/1.1 100 Continue\r\n\r\n");
+    let _ = c.write_all(format!("{SMALL_FORM}{tail}{AFTER}").as_bytes());
+    let (raw, closed) = read_response(&mut c, Until::Close(Duration::from_secs(10)));
+    let rs = parse_responses(&raw);
+    assert_eq!(rs.len(), 2, "{}", text(&raw));
+    assert_eq!(rs[0].status, "HTTP/1.1 200 OK");
+    assert_eq!(text(&rs[0].body), SMALL_FORM_ECHO);
+    assert_eq!(rs[1].status, "HTTP/1.1 200 OK");
+    assert_eq!(text(&rs[1].body), AFTER_ECHO);
+    assert!(closed);
+}
+
+#[test]
+fn test_multipart_body_short_closes() {
+    let _g = serial();
+    let mut cfg = elysian_config(echo);
+    cfg.read_timeout = Duration::from_millis(500);
+    let ts = TestServer::start(cfg);
+    let req = format!("{}{SMALL_FORM}", form_head("", SMALL_FORM.len() + 100));
+
+    let mut c = ts.connect();
+    let _ = c.write_all(req.as_bytes());
+    let (raw, closed) = read_response(&mut c, Until::Close(Duration::from_secs(10)));
+    assert!(closed);
+    assert!(!text(&raw).contains("200 OK"), "{}", text(&raw));
+    assert!(!text(&raw).contains(SMALL_FORM_ECHO), "{}", text(&raw));
+
+    let (raw, closed) = roundtrip_half_close(&ts, req.as_bytes());
+    assert!(closed);
+    assert!(!text(&raw).contains("200 OK"), "{}", text(&raw));
+    assert!(!text(&raw).contains(SMALL_FORM_ECHO), "{}", text(&raw));
+}
+
+#[test]
+fn test_multipart_keeps_connection() {
+    let _g = serial();
+    let ts = server();
+    let mut c = ts.connect();
+    let _ = c.write_all(format!("{}{SMALL_FORM}", form_head("", SMALL_FORM.len())).as_bytes());
+    let (raw, closed) = read_response(
+        &mut c,
+        Until::Quiet(Duration::from_millis(300), Duration::from_secs(5)),
+    );
+    assert!(!closed);
+    let rs = parse_responses(&raw);
+    assert_eq!(rs.len(), 1, "{}", text(&raw));
+    assert_eq!(text(&rs[0].body), SMALL_FORM_ECHO);
+    let _ = c.write_all(AFTER.as_bytes());
+    let (raw, closed) = read_response(&mut c, Until::Close(Duration::from_secs(5)));
+    let rs = parse_responses(&raw);
+    assert_eq!(rs.len(), 1, "{}", text(&raw));
+    assert_eq!(text(&rs[0].body), AFTER_ECHO);
+    assert!(closed);
+}
+
 #[test]
 fn test_handler_runs_on_elastic_workers() {
     let _g = serial();
