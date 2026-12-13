@@ -373,6 +373,7 @@ mod tests {
                     "Transfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n0\r\n\r\n",
                     "Expect: 100-continue\r\n\r\n",
                     "Content-Length: 0\r\nExpect: 100-continue\r\n\r\n",
+                    "expect: 100-continue\r\n\r\n",
                 ] {
                     assert!(
                         !reserved(&format!("{method} {path} HTTP/1.1\r\nHost: h\r\n{head}")),
@@ -392,6 +393,12 @@ mod tests {
         ));
         assert!(reserved(
             "HEAD /ready HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\n\r\n"
+        ));
+        assert!(reserved(
+            "GET /health HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: identity\r\n\r\n"
+        ));
+        assert!(reserved(
+            "GET /health HTTP/1.1\r\nHost: h\r\nExpect: \r\n\r\n"
         ));
     }
 
