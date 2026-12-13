@@ -138,6 +138,13 @@ impl Chunks {
         }
     }
 
+    pub(crate) fn reach(&self, len: usize, beyond: usize) -> usize {
+        match self.line {
+            SizeLine::Data { end } => end.saturating_sub(len).saturating_add(beyond),
+            _ => beyond,
+        }
+    }
+
     fn byte(&mut self, buf: &[u8], i: usize) -> Option<u8> {
         let c = buf.get(i).copied();
         #[cfg(test)]
@@ -412,5 +419,26 @@ mod tests {
         assert!(c.examined - seen <= 8, "{} {seen}", c.examined);
         let received = buf.len() - HEAD.len();
         assert!(c.examined <= received + 8, "{} {received}", c.examined);
+    }
+
+    #[test]
+    fn reach_stops_a_little_past_the_current_chunk() {
+        let body = [b"10\r\n".as_slice(), &[b'd'; 16], b"\r\n0\r\n\r\n"].concat();
+        let buf = message(&body);
+        let mut c = start(1 << 20);
+        let in_line = HEAD.len() + 1;
+        assert_eq!(c.scan(&buf[..in_line], WINDOW), Verdict::More);
+        assert_eq!(c.reach(in_line, 100), 100);
+
+        let in_data = HEAD.len() + 7;
+        assert_eq!(c.scan(&buf[..in_data], WINDOW), Verdict::More);
+        let end = HEAD.len() + 22;
+        assert_eq!(c.line, SizeLine::Data { end });
+        assert_eq!(c.reach(in_data, 100), end - in_data + 100);
+
+        let in_trailer = end + 3;
+        assert_eq!(c.scan(&buf[..in_trailer], WINDOW), Verdict::More);
+        assert!(c.last);
+        assert_eq!(c.reach(in_trailer, 100), 100);
     }
 }

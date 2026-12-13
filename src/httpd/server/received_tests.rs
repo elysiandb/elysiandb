@@ -741,14 +741,14 @@ fn test_little_is_kept_behind_an_answer_sent_in_part() {
     let longer = format!("X-Pad: {}\r\n", "p".repeat(40_000));
     let sized = format!("Content-Length: {BODY}\r\n");
     let chunked = "Transfer-Encoding: chunked\r\nConnection: close\r\n";
+    let chunked_open = "Transfer-Encoding: chunked\r\n";
+    let pieces = [b"1400\r\n", &[b'x'; 5120][..], b"\r\n0\r\n\r\n"].concat();
     for (extra, body) in [
         (long.as_str(), Vec::new()),
         (longer.as_str(), Vec::new()),
         (sized.as_str(), vec![b'x'; BODY]),
-        (
-            chunked,
-            [b"1400\r\n", &[b'x'; 5120][..], b"\r\n0\r\n\r\n"].concat(),
-        ),
+        (chunked, pieces.clone()),
+        (chunked_open, pieces),
     ] {
         let s = Running::with(|cfg| cfg.write_timeout = Duration::from_secs(60));
         let mut raw = head("POST", "/big", extra);
@@ -992,5 +992,29 @@ fn test_waiting_requests_that_come_back_together_are_all_queued_and_served() {
     for (i, conn) in conns.iter_mut().enumerate() {
         assert_eq!(read_reply(conn), (200, format!("/{i}|{SIZE}")));
     }
+    s.wait_empty();
+}
+
+#[test]
+fn test_a_chunked_body_finished_by_the_worker_keeps_little_of_what_follows() {
+    const MAX: usize = 20 << 10;
+    let s = Running::with_limit(1 << 20, |cfg| {
+        cfg.write_timeout = Duration::from_secs(60);
+        cfg.max_request_body_size = MAX;
+    });
+    let mut raw = head("POST", "/big", "Transfer-Encoding: chunked\r\n");
+    for _ in 0..MAX {
+        raw.extend_from_slice(b"1\r\nx\r\n");
+    }
+    raw.extend_from_slice(b"0\r\n\r\n");
+    raw.resize(raw.len() + 40_000, b'n');
+    let conn = s.send(&raw);
+    wait_for("the answer waits for its reader", || {
+        s.server.path_view().writing == 1
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(s.bytes(), 0);
+    assert_eq!(s.served(), vec!["/big".to_string()]);
+    drop(conn);
     s.wait_empty();
 }

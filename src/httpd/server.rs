@@ -829,6 +829,10 @@ impl ServerInner {
             } else {
                 RECEIVE_FIRST
             };
+            let step = match st.stage {
+                Stage::Chunked(c) => step.min(c.reach(st.leftover.len(), RECEIVE_FIRST)),
+                _ => step,
+            };
             let want = room.min(step);
             if st.leftover.len().saturating_add(want) <= RECEIVE_EXACT {
                 st.leftover.reserve_exact(want);
@@ -1710,6 +1714,9 @@ impl ServerInner {
                         .write_timeout
                         .filter(|d| !d.is_zero())
                         .unwrap_or(self.cfg.write_timeout);
+                }
+                if ctx.request.header.content_length() == -1 {
+                    br.get_mut().limit_reads(RECEIVE_FIRST);
                 }
                 result = ctx.request.read_limit_body(&mut br, max_body, true);
             }
