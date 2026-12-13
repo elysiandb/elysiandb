@@ -18,6 +18,7 @@ use elysiandb::sync::Mutex;
 use elysiandb::transport::http::observe;
 
 const QUEUE: usize = 64;
+const FULL_WAIT: Duration = Duration::from_millis(100);
 const SHED_LINE: &str = "http requests shed, worker queue overloaded";
 
 static REFUSED: AtomicUsize = AtomicUsize::new(0);
@@ -132,11 +133,17 @@ impl Running {
         });
     }
 
-    fn fill(&self) -> Vec<TcpStream> {
+    fn fill_now(&self) -> Vec<TcpStream> {
         let conns = (0..QUEUE)
             .map(|i| self.send(&format!("/q?n={i}")))
             .collect();
         self.wait_queued(QUEUE);
+        conns
+    }
+
+    fn fill(&self) -> Vec<TcpStream> {
+        let conns = self.fill_now();
+        std::thread::sleep(FULL_WAIT + Duration::from_millis(10));
         conns
     }
 }
@@ -318,6 +325,33 @@ fn test_a_full_queue_answers_server_busy_at_once() {
     wait_for("no connection is left waiting for a worker", || {
         s.server.path_view().queued == 0
     });
+}
+
+#[test]
+fn test_a_full_queue_that_waited_less_than_its_limit_serves_new_requests() {
+    let _serial = crate::serial();
+    for _ in 0..5 {
+        let before = refused();
+        let s = Running::start(|_| {});
+        let _block = s.block("/block");
+        let mut waiting = s.fill_now();
+        let mut late = s.send("/late");
+        wait_for("the late request waits or is refused", || {
+            s.queued() == QUEUE + 1 || refused() != before
+        });
+        let shed = refused() != before;
+        s.gates.release("/block");
+        if shed {
+            busy(&mut late);
+            finish(&mut waiting);
+            continue;
+        }
+        served_ok(&mut late, "/late");
+        finish(&mut waiting);
+        assert_eq!(refused() - before, 0);
+        return;
+    }
+    panic!("the late request was refused every time");
 }
 
 #[test]

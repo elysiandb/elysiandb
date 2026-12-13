@@ -28,6 +28,7 @@ pub const RESERVE_WORKERS: usize = 2;
 pub const RESERVED_QUEUE: usize = 64;
 
 const HTTP_QUEUE_PER_WORKER: usize = 64;
+const SHED_FULL_AFTER: Duration = Duration::from_millis(100);
 const SHED_TARGET: Duration = Duration::from_millis(200);
 const SHED_AFTER: Duration = Duration::from_secs(1);
 const SHED_EPISODE_GAP: Duration = Duration::from_secs(5);
@@ -286,7 +287,8 @@ impl Pool {
         let mut st = self.shared.state.lock();
         let fresh = st.shedding.assess(at, expires.is_some());
         let full = st.shedding.arrivals.len()
-            >= self.ordinary.max(1).saturating_mul(HTTP_QUEUE_PER_WORKER);
+            >= self.ordinary.max(1).saturating_mul(HTTP_QUEUE_PER_WORKER)
+            && st.shedding.oldest_wait(at) > SHED_FULL_AFTER;
         if st.shedding.active || full {
             let fresh = st.shedding.refused(at) || fresh;
             let overload = fresh.then(|| st.shedding.overload(at));
@@ -459,16 +461,17 @@ mod shedding_tests {
                 Ok(())
             );
         }
-        let first = pool.submit_http((), now, None, noop).map_err(|(_, o)| o);
+        let late = now + SHED_FULL_AFTER + MS;
+        let first = pool.submit_http((), late, None, noop).map_err(|(_, o)| o);
         assert_eq!(
             first,
             Err(Some(Overload {
                 queued: HTTP_QUEUE_PER_WORKER,
-                oldest_wait: Duration::ZERO,
+                oldest_wait: SHED_FULL_AFTER + MS,
             }))
         );
         assert_eq!(
-            pool.submit_http((), now, None, noop).map_err(|(_, o)| o),
+            pool.submit_http((), late, None, noop).map_err(|(_, o)| o),
             Err(None)
         );
         drain(&pool, &release);
@@ -502,7 +505,10 @@ mod shedding_tests {
         let pool = Pool::new("test-worker", 1 << 20, 1, 0);
         let release = block(&pool);
         let now = Instant::now();
-        while pool.submit_http((), now, None, noop).is_ok() {}
+        for _ in 0..HTTP_QUEUE_PER_WORKER {
+            assert!(pool.submit_http((), now, None, noop).is_ok());
+        }
+        let late = now + SHED_FULL_AFTER + MS;
         let (done, ran) = mpsc::channel::<&str>();
         let tcp = done.clone();
         pool.submit(
@@ -519,11 +525,73 @@ mod shedding_tests {
             None,
         );
         assert_eq!(pool.view().ordinary_queue, HTTP_QUEUE_PER_WORKER + 2);
-        assert!(pool.submit_http((), now, None, noop).is_err());
+        assert!(pool.submit_http((), late, None, noop).is_err());
         drain(&pool, &release);
         let mut seen = [ran.recv().expect("ran"), ran.recv().expect("ran")];
         seen.sort_unstable();
         assert_eq!(seen, ["submit", "submit_first"]);
+    }
+
+    #[test]
+    fn test_a_full_queue_whose_oldest_waited_less_than_its_limit_refuses_nothing() {
+        let pool = Pool::new("test-worker", 1 << 20, 1, 0);
+        let release = block(&pool);
+        let base = Instant::now();
+        let step = Duration::from_micros(300);
+        for i in 0..4 * HTTP_QUEUE_PER_WORKER {
+            let at = base + step * u32::try_from(i).expect("small");
+            assert_eq!(offer(&pool, at), Ok(()));
+        }
+        assert_eq!(offer(&pool, base + SHED_FULL_AFTER), Ok(()));
+        assert_eq!(pool.view().ordinary_queue, 4 * HTTP_QUEUE_PER_WORKER + 1);
+        drain(&pool, &release);
+    }
+
+    #[test]
+    fn test_a_full_queue_whose_oldest_waited_too_long_refuses_at_once() {
+        let pool = Pool::new("test-worker", 1 << 20, 1, 0);
+        let release = block(&pool);
+        let base = Instant::now();
+        for _ in 0..HTTP_QUEUE_PER_WORKER {
+            assert_eq!(offer(&pool, base), Ok(()));
+        }
+        assert_eq!(offer(&pool, base + SHED_FULL_AFTER), Ok(()));
+        assert_eq!(
+            offer(&pool, base + SHED_FULL_AFTER + MS),
+            Err(Some(Overload {
+                queued: HTTP_QUEUE_PER_WORKER + 1,
+                oldest_wait: SHED_FULL_AFTER + MS,
+            }))
+        );
+        assert_eq!(offer(&pool, base + SHED_FULL_AFTER + MS), Err(None));
+        drain(&pool, &release);
+    }
+
+    #[test]
+    fn test_without_time_limit_a_full_queue_still_refuses_past_its_wait() {
+        let pool = Pool::new("test-worker", 1 << 20, 1, 0);
+        let release = block(&pool);
+        let base = Instant::now();
+        for _ in 0..HTTP_QUEUE_PER_WORKER {
+            assert_eq!(
+                pool.submit_http((), base, None, noop).map_err(|_| ()),
+                Ok(())
+            );
+        }
+        assert_eq!(
+            pool.submit_http((), base + SHED_FULL_AFTER, None, noop)
+                .map_err(|_| ()),
+            Ok(())
+        );
+        assert_eq!(
+            pool.submit_http((), base + SHED_FULL_AFTER + MS, None, noop)
+                .map_err(|(_, o)| o),
+            Err(Some(Overload {
+                queued: HTTP_QUEUE_PER_WORKER + 1,
+                oldest_wait: SHED_FULL_AFTER + MS,
+            }))
+        );
+        drain(&pool, &release);
     }
 
     #[test]
