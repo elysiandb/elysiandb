@@ -531,6 +531,7 @@ fn test_bytes_kept_behind_an_answer_are_counted_until_the_end() {
             bytes: b"answer".to_vec(),
             sent: 0,
             close_after: true,
+            rolling: true,
             timeout: Duration::from_secs(60),
             timing: Box::new(PendingTiming {
                 times: PathTimes::default(),
