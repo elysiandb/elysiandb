@@ -39,6 +39,10 @@ impl Running {
     }
 
     fn with(tune: impl FnOnce(&mut ServerConfig)) -> Running {
+        Running::with_limit(LIMIT, tune)
+    }
+
+    fn with_limit(limit: usize, tune: impl FnOnce(&mut ServerConfig)) -> Running {
         let served = Arc::new(Mutex::new(Vec::new()));
         let counted = Arc::new(Mutex::new(Vec::new()));
         let open = Arc::new(AtomicBool::new(false));
@@ -66,7 +70,7 @@ impl Running {
         cfg.queue_timeout = Duration::from_secs(60);
         cfg.read_timeout = Duration::from_secs(60);
         tune(&mut cfg);
-        let server = limited(cfg, LIMIT);
+        let server = limited(cfg, limit);
         assert!(total.set(server.inner.received.clone()).is_ok());
         let ln = TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = ln.local_addr().expect("local addr");
@@ -85,7 +89,7 @@ impl Running {
 
     fn crowd(&self) -> ReceivedHold {
         let mut hold = ReceivedHold::new(self.server.inner.received.clone());
-        hold.resize(LIMIT);
+        hold.resize(self.server.inner.received_limit);
         hold
     }
 
@@ -964,4 +968,29 @@ fn test_a_short_chunked_body_above_the_limit_never_outgrows_the_first_bytes() {
         server.inner.fill(&mut st, Instant::now()),
         Filled::Held
     ));
+}
+
+#[test]
+fn test_waiting_requests_that_come_back_together_are_all_queued_and_served() {
+    const CLIENTS: usize = 100;
+    const SIZE: usize = 5 << 10;
+    let s = Running::with_limit(1 << 20, |_| {});
+    let mut busy = s.block();
+    let full = s.fill();
+    let mut conns: Vec<_> = (0..CLIENTS)
+        .map(|i| s.send(&post(&format!("/{i}"), SIZE, SIZE)))
+        .collect();
+    s.wait_held(CLIENTS);
+    assert_eq!(s.queued(), 0);
+
+    drop(full);
+    wait_for("the requests are queued", || s.queued() == CLIENTS);
+    assert!(s.queued() > crate::httpd::workers::HTTP_QUEUE_PER_WORKER);
+    assert_eq!(s.held(), 0);
+    s.open.store(true, Ordering::SeqCst);
+    assert_eq!(read_reply(&mut busy).0, 200);
+    for (i, conn) in conns.iter_mut().enumerate() {
+        assert_eq!(read_reply(conn), (200, format!("/{i}|{SIZE}")));
+    }
+    s.wait_empty();
 }

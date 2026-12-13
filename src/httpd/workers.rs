@@ -27,7 +27,7 @@ const SPAWN_RETRY_MAX: Duration = Duration::from_secs(1);
 pub const RESERVE_WORKERS: usize = 2;
 pub const RESERVED_QUEUE: usize = 64;
 
-const HTTP_QUEUE_PER_WORKER: usize = 64;
+pub(crate) const HTTP_QUEUE_PER_WORKER: usize = 64;
 const SHED_FULL_AFTER: Duration = Duration::from_millis(100);
 const SHED_TARGET: Duration = Duration::from_millis(200);
 const SHED_AFTER: Duration = Duration::from_secs(1);

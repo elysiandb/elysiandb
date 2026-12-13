@@ -1368,6 +1368,7 @@ impl ServerInner {
     }
 
     fn shed(&self, mut st: ConnState, overload: Option<Overload>) {
+        drop(st.held.take());
         let _serving = ServingMark::new(&self.phases.workers);
         if let Some(o) = overload {
             http_log().warn(
@@ -1464,12 +1465,12 @@ impl ServerInner {
     }
 
     fn run_conn(self: &Arc<Self>, mut st: ConnState, turn: &Turn) {
-        let serving = ServingMark::new(&self.phases.workers);
         let led = st.leads();
         drop(st.held.take());
         if led {
             self.wake_poller();
         }
+        let serving = ServingMark::new(&self.phases.workers);
         if turn.expired {
             self.refuse(st);
             return;
@@ -2087,8 +2088,15 @@ mod shed_tests {
     }
 
     fn serving() -> (Server, std::thread::JoinHandle<io::Result<()>>) {
+        serving_with(|_| {})
+    }
+
+    fn serving_with(
+        tune: impl FnOnce(&mut ServerConfig),
+    ) -> (Server, std::thread::JoinHandle<io::Result<()>>) {
         let mut cfg = ServerConfig::new(handler(|_| {}));
         cfg.workers = 1;
+        tune(&mut cfg);
         let server = Server::new(cfg);
         let ln = TcpListener::bind("127.0.0.1:0").expect("bind");
         let running = server.clone();
@@ -2126,9 +2134,17 @@ mod shed_tests {
     }
 
     fn refused_and_pending(inner: &ServerInner) -> (TcpStream, usize) {
+        refused_and_pending_after(inner, |_| {})
+    }
+
+    fn refused_and_pending_after(
+        inner: &ServerInner,
+        prepare: impl Fn(&mut ConnState),
+    ) -> (TcpStream, usize) {
         for _ in 0..10 {
-            let (st, peer) = pair();
+            let (mut st, peer) = pair();
             let filler = fill(&st);
+            prepare(&mut st);
             inner.open.fetch_add(1, Ordering::SeqCst);
             inner.shed(st, None);
             if pending(inner).1 == 1 {
@@ -2186,6 +2202,72 @@ mod shed_tests {
         assert!(st.leftover.is_empty());
         assert_eq!(st.leftover.capacity(), 0);
         assert!(st.out.as_ref().is_some_and(|o| !o.rolling && o.close_after));
+    }
+
+    fn counted_and_led(inner: &ServerInner, st: &mut ConnState, led: bool) {
+        st.leftover = vec![b'x'; 20 << 10];
+        inner.count_received(st);
+        assert!(inner.received.bytes() > 0);
+        if led {
+            inner.hold_of(st).lead();
+            assert!(inner.received.led());
+        }
+    }
+
+    #[test]
+    fn test_a_held_refusal_gives_back_its_received_bytes_and_its_turn() {
+        let (server, thread) = serving();
+        let inner = server.inner.clone();
+        for led in [false, true] {
+            let (peer, _) =
+                refused_and_pending_after(&inner, |st| counted_and_led(&inner, st, led));
+
+            assert_eq!(pending(&inner).1, 1);
+            assert_eq!(inner.received.bytes(), 0);
+            assert!(!inner.received.led());
+            drop(peer);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while pending(&inner) != (0, 0) {
+                assert!(Instant::now() < deadline, "the refusal ends");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        let _ = server.shutdown_with_timeout(Duration::from_secs(5));
+        let _ = thread.join();
+    }
+
+    #[test]
+    fn test_without_room_to_wait_a_refusal_sent_in_part_is_dropped_with_nothing_kept() {
+        let (server, thread) = serving_with(|cfg| cfg.max_pending_write_bytes = 0);
+        let inner = server.inner.clone();
+        let mut whole = Vec::new();
+        assert!(inner.busy_reply().response.write(&mut whole).is_ok());
+        let mut cut = false;
+        for _ in 0..10 {
+            let (mut st, mut peer) = pair();
+            let filler = fill(&st);
+            counted_and_led(&inner, &mut st, true);
+            let inner_conn = st.inner.clone();
+            inner.open.fetch_add(1, Ordering::SeqCst);
+            inner.shed(st, None);
+
+            assert!(inner_conn.is_closed());
+            assert_eq!(pending(&inner), (0, 0));
+            assert_eq!(inner.received.bytes(), 0);
+            assert!(!inner.received.led());
+            let mut all = Vec::new();
+            peer.read_to_end(&mut all).expect("the close");
+            assert!(all.len() <= filler + whole.len());
+            if all.len() < filler + whole.len() {
+                cut = true;
+                break;
+            }
+        }
+        assert!(cut, "the refusal never had to wait for the socket");
+
+        let _ = server.shutdown_with_timeout(Duration::from_secs(5));
+        let _ = thread.join();
     }
 
     #[test]
