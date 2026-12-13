@@ -146,7 +146,12 @@ impl<T: Parked> Poller<T> {
         Ok(())
     }
 
-    pub(crate) fn hold(&self, conn: T, deadline: Option<Instant>, since: Instant) -> Result<(), T> {
+    pub(crate) fn hold(
+        &self,
+        conn: T,
+        deadline: Option<Instant>,
+        since: Instant,
+    ) -> Result<usize, T> {
         let mut reg = self.registry.lock();
         if reg.exited {
             return Err(conn);
@@ -159,7 +164,7 @@ impl<T: Parked> Poller<T> {
             closable_at: None,
             held: Some(since),
         });
-        Ok(())
+        Ok(reg.held.len())
     }
 
     fn take(&self, reg: &mut Registry<T>, token: u64) -> Option<T> {

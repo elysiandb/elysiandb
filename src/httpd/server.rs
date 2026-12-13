@@ -207,6 +207,15 @@ thread_local! {
     static WOKE_AT: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
+fn held_log_due(last: &Mutex<Option<Instant>>, now: Instant) -> bool {
+    let mut last = last.lock();
+    if last.is_some_and(|t| now.saturating_duration_since(t) <= Duration::from_secs(60)) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
 fn poller_now() -> Instant {
     WOKE_AT.with(Cell::get).unwrap_or_else(Instant::now)
 }
@@ -473,6 +482,7 @@ pub(crate) struct ServerInner {
     wake: Mutex<Option<Arc<WakePipe>>>,
     poller: Mutex<Option<Arc<Poller<ConnState>>>>,
     last_overflow_log: Mutex<Option<Instant>>,
+    last_held_log: Mutex<Option<Instant>>,
     own_pool: Option<Pool>,
     pending_bytes: Arc<Mutex<PendingTotal>>,
     received: Arc<Received>,
@@ -551,6 +561,7 @@ impl Server {
                 wake: Mutex::new(None),
                 poller: Mutex::new(None),
                 last_overflow_log: Mutex::new(None),
+                last_held_log: Mutex::new(None),
                 pending_bytes: Arc::new(Mutex::new(PendingTotal::default())),
                 received: Arc::new(Received::default()),
                 received_limit: MAX_RECEIVED_BYTES,
@@ -791,9 +802,23 @@ impl ServerInner {
         };
         let deadline = st.inner.read_deadline();
         let since = st.read_at.unwrap_or(now);
-        if let Err(st) = poller.hold(st, deadline, since) {
-            self.close_conn(st);
+        match poller.hold(st, deadline, since) {
+            Ok(held) => {
+                self.note_held(held, now);
+            }
+            Err(st) => self.close_conn(st),
         }
+    }
+
+    fn note_held(&self, held: usize, now: Instant) -> bool {
+        if !held_log_due(&self.last_held_log, now) {
+            return false;
+        }
+        http_log().warn(
+            "http requests held, body memory full",
+            kv!["held" => held, "received_bytes" => self.received.bytes()],
+        );
+        true
     }
 
     fn fill(&self, st: &mut ConnState, now: Instant) -> Filled {

@@ -1050,3 +1050,81 @@ fn test_waiting_requests_that_come_back_to_a_full_queue_are_refused_like_new_one
     }
     s.wait_empty();
 }
+
+fn held_lines(held: u64) -> usize {
+    if !log::buffer_enabled() {
+        log::configure(&log::Options {
+            level: "info".to_string(),
+            format: "text".to_string(),
+            buffer_lines: 10_000,
+        })
+        .expect("log configured");
+    }
+    log::logs(&log::Query {
+        min_level: log::Level::INFO,
+        limit: log::MAX_QUERY_LIMIT,
+        ..log::Query::default()
+    })
+    .entries
+    .iter()
+    .filter(|e| {
+        e.message == "http requests held, body memory full"
+            && e.level == "WARN"
+            && e.component == b"http"
+            && matches!(e.attrs.get("held"), Some(log::AttrValue::Uint(n)) if *n == held)
+            && e.attrs.contains_key("received_bytes")
+    })
+    .count()
+}
+
+#[test]
+fn test_a_request_put_on_wait_is_reported_at_most_once_a_minute() {
+    held_lines(0);
+    let server = still(LIMIT);
+    let start = Instant::now();
+    for (held, after, logged) in [
+        (7_001, 0, true),
+        (7_002, 30, false),
+        (7_003, 60, false),
+        (7_004, 61, true),
+        (7_005, 90, false),
+    ] {
+        let now = start + Duration::from_secs(after);
+        assert_eq!(server.inner.note_held(held, now), logged, "{after} s");
+        assert_eq!(held_lines(held as u64), usize::from(logged), "{after} s");
+    }
+}
+
+#[test]
+fn test_requests_put_on_wait_are_reported_once() {
+    let s = Running::start();
+    assert!(s.server.inner.last_held_log.lock().is_none());
+    let full = s.fill();
+    let mut first = s.send(&post("/a", BODY, BODY));
+    s.wait_held(1);
+    wait_for("the wait is reported", || held_lines(1) > 0);
+    let reported = *s.server.inner.last_held_log.lock();
+    assert!(reported.is_some());
+    let mut second = s.send(&post("/b", BODY, BODY));
+    s.wait_held(2);
+    assert_eq!(*s.server.inner.last_held_log.lock(), reported);
+    drop(full);
+    assert_eq!(read_reply(&mut first), (200, format!("/a|{BODY}")));
+    assert_eq!(read_reply(&mut second), (200, format!("/b|{BODY}")));
+    assert_eq!(*s.server.inner.last_held_log.lock(), reported);
+}
+
+#[test]
+fn test_requests_that_never_wait_are_not_reported() {
+    let s = Running::start();
+    for i in 0..4 {
+        let mut conn = s.send(&post(&format!("/{i}"), BODY, BODY));
+        assert_eq!(read_reply(&mut conn), (200, format!("/{i}|{BODY}")));
+    }
+    let full = s.fill();
+    let mut short = s.send(&head("GET", "/short", ""));
+    assert_eq!(read_reply(&mut short).0, 200);
+    drop(full);
+    assert_eq!(s.held(), 0);
+    assert!(s.server.inner.last_held_log.lock().is_none());
+}
