@@ -1,7 +1,8 @@
 use elysiandb::gocompat::time::Time;
 use elysiandb::httpd::{
     Args, Cookie, CookieSameSite, MultipartReader, Request, RequestCtx, Response, ResponseHeader,
-    URI, normalize_path, parse_media_type, status_message, write_multipart_form,
+    URI, normalize_path, parse_media_type, read_multipart_form, status_message,
+    write_multipart_form,
 };
 
 use super::support::text;
@@ -306,6 +307,27 @@ fn test_response_write() {
     let s = text(&out);
     assert!(!s.contains("Transfer-Encoding"), "{s}");
     assert!(s.contains("Content-Length: 5\r\n"), "{s}");
+}
+
+#[test]
+fn test_multipart_form_reads_to_length() {
+    let form = b"--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--B--\r\n";
+    let tail = vec![b'x'; 9000];
+    let body = [form.as_slice(), &tail, b"NEXT"].concat();
+    let size = (form.len() + tail.len()) as i64;
+
+    let mut r = body.as_slice();
+    let f = read_multipart_form(&mut r, b"B", size, size);
+    assert!(f.is_ok());
+    assert_eq!(r, b"NEXT");
+
+    let mut r = body.as_slice();
+    assert!(read_multipart_form(&mut r, b"B", size + 10, size).is_err());
+
+    let mut r = form.as_slice();
+    let f = read_multipart_form(&mut r, b"B", form.len() as i64, 1 << 20);
+    assert!(f.is_ok());
+    assert!(r.is_empty());
 }
 
 #[test]
