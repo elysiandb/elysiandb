@@ -2245,6 +2245,50 @@ mod shed_tests {
     }
 
     #[test]
+    fn test_an_expired_turn_gives_back_its_received_bytes_and_its_turn_before_refusing() {
+        let server = Server::new(ServerConfig::new(handler(|_| {})));
+        let inner = server.inner.clone();
+        for led in [false, true] {
+            let mut seen = false;
+            for _ in 0..10 {
+                let (mut st, peer) = pair();
+                fill(&st);
+                counted_and_led(&inner, &mut st, led);
+                inner.open.fetch_add(1, Ordering::SeqCst);
+                let running = inner.clone();
+                let worker = std::thread::spawn(move || {
+                    running.run_conn(
+                        st,
+                        &Turn {
+                            expired: true,
+                            reserve: false,
+                        },
+                    );
+                });
+                let deadline = Instant::now() + Duration::from_millis(300);
+                let freed = loop {
+                    if inner.received.bytes() == 0 && !inner.received.led() {
+                        break true;
+                    }
+                    if Instant::now() >= deadline {
+                        break false;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                };
+                let refusing = !worker.is_finished();
+                drop(peer);
+                worker.join().expect("the worker");
+                if refusing {
+                    assert!(freed);
+                    seen = true;
+                    break;
+                }
+            }
+            assert!(seen, "the refusal never had to wait for the socket");
+        }
+    }
+
+    #[test]
     fn test_without_room_to_wait_a_refusal_sent_in_part_is_dropped_with_nothing_kept() {
         let (server, thread) = serving_with(|cfg| cfg.max_pending_write_bytes = 0);
         let inner = server.inner.clone();

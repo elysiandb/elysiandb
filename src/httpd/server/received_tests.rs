@@ -1018,3 +1018,35 @@ fn test_a_chunked_body_finished_by_the_worker_keeps_little_of_what_follows() {
     drop(conn);
     s.wait_empty();
 }
+
+#[test]
+fn test_waiting_requests_that_come_back_to_a_full_queue_are_refused_like_new_ones() {
+    const QUEUED: usize = crate::httpd::workers::HTTP_QUEUE_PER_WORKER;
+    let s = Running::start();
+    let mut busy = s.block();
+    let mut queued: Vec<_> = (0..QUEUED)
+        .map(|i| s.send(head("GET", &format!("/q{i}"), "").as_slice()))
+        .collect();
+    wait_for("the queue is full", || s.queued() == QUEUED);
+    std::thread::sleep(Duration::from_millis(150));
+    let full = s.fill();
+    let mut waiting: Vec<_> = (0..3)
+        .map(|i| s.send(&post(&format!("/w{i}"), BODY, BODY)))
+        .collect();
+    s.wait_held(3);
+
+    drop(full);
+    for conn in &mut waiting {
+        let (status, _) = read_reply(conn);
+        assert_eq!(status, 503);
+        let mut rest = Vec::new();
+        conn.read_to_end(&mut rest).expect("the close");
+        assert!(rest.is_empty());
+    }
+    s.open.store(true, Ordering::SeqCst);
+    assert_eq!(read_reply(&mut busy).0, 200);
+    for (i, conn) in queued.iter_mut().enumerate() {
+        assert_eq!(read_reply(conn), (200, format!("/q{i}|0")));
+    }
+    s.wait_empty();
+}
