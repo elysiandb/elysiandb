@@ -1,7 +1,7 @@
 use std::io::Read;
 use std::sync::OnceLock;
 
-use super::interim_tests::pair;
+use super::interim_tests::{pair, without_date};
 use super::*;
 
 const LIMIT: usize = 64 << 10;
@@ -429,17 +429,60 @@ fn test_a_waiting_request_gets_its_interim_answer_only_once_there_is_room() {
 }
 
 #[test]
-fn test_a_waiting_request_still_owed_its_interim_answer_is_closed_at_its_deadline() {
+fn test_a_waiting_request_still_owed_its_interim_answer_is_answered_408_at_its_deadline() {
     let s = Running::with(|cfg| cfg.read_timeout = Duration::from_millis(400));
     let full = s.fill();
+    let from = Instant::now();
     let expect = format!("Expect: 100-continue\r\nContent-Length: {BODY}\r\n");
     let mut conn = s.send(&head("POST", "/expect", &expect));
+    let mut plain = s.send(&post("/plain", BODY, BODY));
 
     let mut all = Vec::new();
     conn.read_to_end(&mut all).expect("the connection ends");
-    assert!(all.is_empty(), "{}", String::from_utf8_lossy(&all));
+    let took = from.elapsed();
+    assert!(took >= Duration::from_millis(350), "{took:?}");
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    let mut ordinary = Vec::new();
+    plain
+        .read_to_end(&mut ordinary)
+        .expect("the connection ends");
+    assert!(
+        String::from_utf8_lossy(&ordinary).starts_with("HTTP/1.1 408 Request Timeout\r\n"),
+        "{}",
+        String::from_utf8_lossy(&ordinary)
+    );
+    assert_eq!(without_date(&all), without_date(&ordinary));
     assert!(s.served().is_empty());
     assert_eq!(s.held(), 0);
+    drop(full);
+    s.wait_empty();
+}
+
+#[test]
+fn test_a_waiting_body_without_an_interim_answer_is_still_read_by_a_worker_at_its_deadline() {
+    let s = Running::with(|cfg| cfg.read_timeout = Duration::from_millis(400));
+    let full = s.fill();
+    let mut conn = s.send(&post("/late", BODY, BODY));
+    s.wait_held(1);
+    let dispatched = s
+        .server
+        .inner
+        .phases
+        .poller
+        .dispatched
+        .load(Ordering::Relaxed);
+
+    assert_eq!(read_reply(&mut conn), (408, "request timeout".to_string()));
+    assert_eq!(
+        s.server
+            .inner
+            .phases
+            .poller
+            .dispatched
+            .load(Ordering::Relaxed),
+        dispatched + 1
+    );
+    assert!(s.served().is_empty());
     drop(full);
     s.wait_empty();
 }

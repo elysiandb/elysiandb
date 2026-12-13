@@ -19,7 +19,9 @@ use super::intake::{Chunks, Stage, Verdict, with_scratch};
 use super::listener::{Wait, WakePipe, configure_accepted, wait_readable};
 use super::poller::{Host, Interest, Parked, Poller};
 use super::received::{MAX_RECEIVED_BYTES, Received, ReceivedHold};
-use super::request::{DEFAULT_MAX_REQUEST_BODY_SIZE, HeadError, RequestError, quiet_io};
+use super::request::{
+    DEFAULT_MAX_REQUEST_BODY_SIZE, HeadError, MSG_REQUEST_TIMEOUT, RequestError, quiet_io,
+};
 use super::workers::{Overload, Pool, PoolView, RESERVE_WORKERS, Turn, pool, started_pool};
 use crate::kv;
 use crate::log::{self, Logger, Throttle, for_component};
@@ -652,6 +654,10 @@ impl Host<ConnState> for ServerInner {
         if st.out.is_some() {
             self.log_io_error(&st, &timeout_error());
             self.close_conn(st);
+            return;
+        }
+        if st.interim == Some(0) {
+            self.answer_timed_out(st);
             return;
         }
         if st.leftover.is_empty() || st.owes_interim() {
@@ -1645,12 +1651,26 @@ impl ServerInner {
         }
     }
 
-    fn write_error_response(&self, st: &ConnState, ctx: &mut RequestCtx, status: u16, body: &str) {
+    fn prepare_error(&self, ctx: &mut RequestCtx, status: u16, body: &str) {
         ctx.error(body, status);
         if !self.server_name().is_empty() {
             ctx.response.header.set_server(self.server_name());
         }
         ctx.set_connection_close();
+    }
+
+    fn answer_timed_out(&self, st: ConnState) {
+        let mut ctx = RequestCtx::new();
+        self.prepare_error(&mut ctx, 408, MSG_REQUEST_TIMEOUT);
+        let mut out = Vec::new();
+        if ctx.response.write(&mut out).is_ok() {
+            let _ = st.inner.send_available(&out);
+        }
+        self.close_conn(st);
+    }
+
+    fn write_error_response(&self, st: &ConnState, ctx: &mut RequestCtx, status: u16, body: &str) {
+        self.prepare_error(ctx, status, body);
         let mut w = ConnWriter::new(st.inner.clone(), self.cfg.write_buffer_size);
         let _ = ctx.response.write(&mut w);
         ctx.response.reset();
@@ -2006,6 +2026,8 @@ mod received_tests;
 #[cfg(test)]
 mod interim_tests {
     use super::*;
+    use crate::httpd::request::{MSG_BAD_REQUEST, MSG_BODY_TOO_LARGE};
+    use std::io::Read;
 
     const HEAD: &[u8] =
         b"POST /upload HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n";
@@ -2050,6 +2072,44 @@ mod interim_tests {
         (st, peer)
     }
 
+    pub(super) fn without_date(raw: &[u8]) -> String {
+        String::from_utf8_lossy(raw)
+            .split("\r\n")
+            .filter(|line| !line.starts_with("Date: "))
+            .collect::<Vec<_>>()
+            .join("\r\n")
+    }
+
+    fn error_answer(server: &ServerInner, status: u16, body: &str) -> Vec<u8> {
+        let (st, mut peer) = pair();
+        let mut ctx = RequestCtx::new();
+        server.write_error_response(&st, &mut ctx, status, body);
+        st.inner.close();
+        let mut got = Vec::new();
+        peer.read_to_end(&mut got).expect("the answer");
+        got
+    }
+
+    #[test]
+    fn test_error_answers_keep_their_bytes() {
+        let server = server();
+        for (status, body, reason) in [
+            (408, MSG_REQUEST_TIMEOUT, "Request Timeout"),
+            (400, MSG_BAD_REQUEST, "Bad Request"),
+            (413, MSG_BODY_TOO_LARGE, "Request Entity Too Large"),
+        ] {
+            let got = error_answer(&server, status, body);
+            assert!(String::from_utf8_lossy(&got).contains("\r\nDate: "));
+            assert_eq!(
+                without_date(&got),
+                format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            );
+        }
+    }
+
     #[test]
     fn test_a_whole_request_still_owing_its_interim_answer_goes_back_to_the_poller() {
         let server = server();
@@ -2065,7 +2125,7 @@ mod interim_tests {
     #[test]
     fn test_an_expired_connection_still_owing_its_interim_answer_is_closed_without_work() {
         let server = server();
-        let (mut st, _peer) = pair();
+        let (mut st, mut peer) = pair();
         st.leftover = HEAD.to_vec();
         st.interim = Some(3);
         let inner = st.inner.clone();
@@ -2077,6 +2137,33 @@ mod interim_tests {
         assert_eq!(
             server.phases.poller.dispatched.load(Ordering::Relaxed),
             dispatched
+        );
+        let mut got = Vec::new();
+        peer.read_to_end(&mut got).expect("the connection ends");
+        assert!(got.is_empty(), "{}", String::from_utf8_lossy(&got));
+    }
+
+    #[test]
+    fn test_an_expired_connection_owing_its_whole_interim_answer_gets_the_timeout_answer() {
+        let server = server();
+        let (mut st, mut peer) = pair();
+        st.leftover = HEAD.to_vec();
+        st.interim = Some(0);
+        let inner = st.inner.clone();
+        let dispatched = server.phases.poller.dispatched.load(Ordering::Relaxed);
+
+        server.expired(st);
+
+        assert!(inner.is_closed());
+        assert_eq!(
+            server.phases.poller.dispatched.load(Ordering::Relaxed),
+            dispatched
+        );
+        let mut got = Vec::new();
+        peer.read_to_end(&mut got).expect("the connection ends");
+        assert_eq!(
+            without_date(&got),
+            without_date(&error_answer(&server, 408, MSG_REQUEST_TIMEOUT))
         );
     }
 }
