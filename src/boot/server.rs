@@ -8,7 +8,7 @@ use crate::api::{self, WriteFailure};
 use crate::ariane::{self, ERR_WRITE_FAILED};
 use crate::gocompat::json::append_string;
 use crate::httpd::{
-    Admission, DEFAULT_MAX_REQUEST_BODY_SIZE, Handler, RequestCtx, RequestHeader,
+    Admission, DEFAULT_MAX_REQUEST_BODY_SIZE, HEADER_EXPECT, Handler, RequestCtx, RequestHeader,
     STATUS_INSUFFICIENT_STORAGE, STATUS_INTERNAL_SERVER_ERROR, STATUS_SERVICE_UNAVAILABLE, Server,
     ServerConfig, bind_tcp4,
 };
@@ -187,6 +187,9 @@ fn reserved_route(h: &RequestHeader) -> bool {
     if !h.is_get() && !h.is_head() {
         return false;
     }
+    if !matches!(h.content_length(), -2 | 0) || !h.peek(HEADER_EXPECT).is_empty() {
+        return false;
+    }
     let uri = h.request_uri();
     let path = match uri.iter().position(|&c| c == b'?') {
         Some(i) => &uri[..i],
@@ -357,6 +360,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_reading_the_health_routes_with_a_body_takes_the_ordinary_lane() {
+        for method in ["GET", "HEAD"] {
+            for path in ["/health", "/ready"] {
+                for head in [
+                    "Content-Length: 5\r\n\r\nhello",
+                    "Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+                    "Content-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+                    "Transfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n0\r\n\r\n",
+                    "Expect: 100-continue\r\n\r\n",
+                    "Content-Length: 0\r\nExpect: 100-continue\r\n\r\n",
+                ] {
+                    assert!(
+                        !reserved(&format!("{method} {path} HTTP/1.1\r\nHost: h\r\n{head}")),
+                        "{method} {path} {head:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_reading_the_health_routes_without_a_body_keeps_the_reserved_lane() {
+        assert!(reserved("GET /health HTTP/1.1\r\nHost: h\r\n\r\n"));
+        assert!(reserved("HEAD /ready HTTP/1.1\r\nHost: h\r\n\r\n"));
+        assert!(reserved(
+            "GET /health HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\n\r\n"
+        ));
+        assert!(reserved(
+            "HEAD /ready HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\n\r\n"
+        ));
     }
 
     #[test]
