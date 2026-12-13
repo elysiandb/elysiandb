@@ -526,6 +526,15 @@ mod tests {
     }
 
     #[test]
+    fn test_each_hold_tells_how_many_connections_are_held() {
+        let p = poller();
+        let now = Instant::now();
+        assert_eq!(p.hold(Waiting::new(1), None, now).ok(), Some(1));
+        assert_eq!(p.hold(Waiting::new(2), None, now).ok(), Some(2));
+        assert_eq!(p.held(), 2);
+    }
+
+    #[test]
     fn test_a_held_connection_past_its_deadline_expires_once() {
         let p = poller();
         let now = Instant::now();

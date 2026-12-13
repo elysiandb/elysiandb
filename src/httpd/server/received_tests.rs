@@ -1104,7 +1104,9 @@ fn held_lines(held: u64) -> usize {
         .expect("log configured");
     }
     log::logs(&log::Query {
-        min_level: log::Level::INFO,
+        min_level: log::Level::WARN,
+        component: b"http".to_vec(),
+        text: b"http requests held".to_vec(),
         limit: log::MAX_QUERY_LIMIT,
         ..log::Query::default()
     })
@@ -1140,12 +1142,15 @@ fn test_a_request_put_on_wait_is_reported_at_most_once_a_minute() {
 
 #[test]
 fn test_requests_put_on_wait_are_reported_once() {
+    held_lines(0);
     let s = Running::start();
     assert!(s.server.inner.last_held_log.lock().is_none());
     let full = s.fill();
     let mut first = s.send(&post("/a", BODY, BODY));
     s.wait_held(1);
-    wait_for("the wait is reported", || held_lines(1) > 0);
+    wait_for("the wait is reported", || {
+        s.server.inner.last_held_log.lock().is_some()
+    });
     let reported = *s.server.inner.last_held_log.lock();
     assert!(reported.is_some());
     let mut second = s.send(&post("/b", BODY, BODY));
