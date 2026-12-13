@@ -250,6 +250,7 @@ pub(crate) struct PrefixReader {
     pos: usize,
     end: Option<ReadEnd>,
     inner: Arc<ConnInner>,
+    most: usize,
 }
 
 impl PrefixReader {
@@ -263,7 +264,12 @@ impl PrefixReader {
             pos: 0,
             end,
             inner,
+            most: usize::MAX,
         }
+    }
+
+    pub(crate) fn limit_reads(&mut self, most: usize) {
+        self.most = most;
     }
 
     pub(crate) fn take_rest(&mut self) -> (Vec<u8>, Option<ReadEnd>) {
@@ -288,7 +294,10 @@ impl Read for PrefixReader {
                 Ok(0)
             }
             Some(ReadEnd::Failed(e)) => Err(e),
-            None => self.inner.read_with_deadline(p),
+            None => {
+                let n = p.len().min(self.most);
+                self.inner.read_with_deadline(&mut p[..n])
+            }
         }
     }
 }

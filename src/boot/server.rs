@@ -8,7 +8,7 @@ use crate::api::{self, WriteFailure};
 use crate::ariane::{self, ERR_WRITE_FAILED};
 use crate::gocompat::json::append_string;
 use crate::httpd::{
-    Admission, DEFAULT_MAX_REQUEST_BODY_SIZE, Handler, RequestCtx, RequestHeader,
+    Admission, DEFAULT_MAX_REQUEST_BODY_SIZE, HEADER_EXPECT, Handler, RequestCtx, RequestHeader,
     STATUS_INSUFFICIENT_STORAGE, STATUS_INTERNAL_SERVER_ERROR, STATUS_SERVICE_UNAVAILABLE, Server,
     ServerConfig, bind_tcp4,
 };
@@ -184,6 +184,12 @@ fn queue_timeout(ms: i64) -> Duration {
 }
 
 fn reserved_route(h: &RequestHeader) -> bool {
+    if !h.is_get() && !h.is_head() {
+        return false;
+    }
+    if !matches!(h.content_length(), -2 | 0) || !h.peek(HEADER_EXPECT).is_empty() {
+        return false;
+    }
     let uri = h.request_uri();
     let path = match uri.iter().position(|&c| c == b'?') {
         Some(i) => &uri[..i],
@@ -317,5 +323,88 @@ pub fn http_connections() -> i64 {
     match HTTP_SERVER.lock().as_ref() {
         Some(srv) => i64::from(srv.open_connections()),
         None => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reserved(raw: &str) -> bool {
+        let mut h = RequestHeader::new();
+        h.parse(raw.as_bytes()).expect("a valid head");
+        reserved_route(&h)
+    }
+
+    #[test]
+    fn test_reading_the_health_routes_takes_the_reserved_lane() {
+        for method in ["GET", "HEAD"] {
+            for path in ["/health", "/ready", "/health?full=1"] {
+                assert!(
+                    reserved(&format!("{method} {path} HTTP/1.1\r\nHost: h\r\n\r\n")),
+                    "{method} {path}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_any_other_method_on_the_health_routes_takes_the_ordinary_lane() {
+        for method in ["POST", "PUT", "PATCH", "DELETE", "OPTIONS", "get"] {
+            for path in ["/health", "/ready"] {
+                assert!(
+                    !reserved(&format!(
+                        "{method} {path} HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello"
+                    )),
+                    "{method} {path}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_reading_the_health_routes_with_a_body_takes_the_ordinary_lane() {
+        for method in ["GET", "HEAD"] {
+            for path in ["/health", "/ready"] {
+                for head in [
+                    "Content-Length: 5\r\n\r\nhello",
+                    "Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+                    "Content-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+                    "Transfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n0\r\n\r\n",
+                    "Expect: 100-continue\r\n\r\n",
+                    "Content-Length: 0\r\nExpect: 100-continue\r\n\r\n",
+                    "expect: 100-continue\r\n\r\n",
+                ] {
+                    assert!(
+                        !reserved(&format!("{method} {path} HTTP/1.1\r\nHost: h\r\n{head}")),
+                        "{method} {path} {head:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_reading_the_health_routes_without_a_body_keeps_the_reserved_lane() {
+        assert!(reserved("GET /health HTTP/1.1\r\nHost: h\r\n\r\n"));
+        assert!(reserved("HEAD /ready HTTP/1.1\r\nHost: h\r\n\r\n"));
+        assert!(reserved(
+            "GET /health HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\n\r\n"
+        ));
+        assert!(reserved(
+            "HEAD /ready HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\n\r\n"
+        ));
+        assert!(reserved(
+            "GET /health HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: identity\r\n\r\n"
+        ));
+        assert!(reserved(
+            "GET /health HTTP/1.1\r\nHost: h\r\nExpect: \r\n\r\n"
+        ));
+    }
+
+    #[test]
+    fn test_other_routes_take_the_ordinary_lane() {
+        assert!(!reserved("GET /healthy HTTP/1.1\r\nHost: h\r\n\r\n"));
+        assert!(!reserved("GET /api/health HTTP/1.1\r\nHost: h\r\n\r\n"));
     }
 }
