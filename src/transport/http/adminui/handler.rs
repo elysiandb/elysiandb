@@ -29,7 +29,7 @@ pub fn admin_ui_handler(ctx: &mut RequestCtx) {
             return;
         };
         ctx.set_content_type("text/html");
-        ctx.set_body(index);
+        ctx.set_static_body(index);
         return;
     };
 
@@ -43,5 +43,5 @@ pub fn admin_ui_handler(ctx: &mut RequestCtx) {
         _ => {}
     }
 
-    ctx.set_body(data);
+    ctx.set_static_body(data);
 }

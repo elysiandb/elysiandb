@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fmt;
@@ -10,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use super::bufio::BufReader;
 use super::conn::{
-    ConnHandle, ConnInner, ConnWriter, HijackConn, PrefixReader, ReadEnd, TryWriter, timeout_error,
+    ConnHandle, ConnInner, ConnWriter, HijackConn, PrefixReader, ReadEnd, TryWriter, Unsent,
+    timeout_error,
 };
 use super::ctx::{RequestCtx, next_conn_id};
 use super::date::server_date;
@@ -419,6 +421,7 @@ struct Released {
 
 struct Pending {
     bytes: Vec<u8>,
+    fixed: &'static [u8],
     sent: usize,
     close_after: bool,
     rolling: bool,
@@ -428,6 +431,13 @@ struct Pending {
 }
 
 impl Pending {
+    fn rest(&self) -> &[u8] {
+        match self.sent.checked_sub(self.bytes.len()) {
+            Some(sent) => self.fixed.get(sent..).unwrap_or_default(),
+            None => self.bytes.get(self.sent..).unwrap_or_default(),
+        }
+    }
+
     fn deadline(&self, progressed: bool, parked: Option<Instant>, now: Instant) -> Option<Instant> {
         if progressed && self.rolling {
             Some(now + self.timeout)
@@ -1463,6 +1473,7 @@ impl ServerInner {
         };
         st.out = Some(Pending {
             bytes: out,
+            fixed: &[],
             sent,
             close_after: true,
             rolling: false,
@@ -1574,7 +1585,7 @@ impl ServerInner {
         };
         let mut progressed = false;
         loop {
-            let rest = out.bytes.get(out.sent..).unwrap_or_default();
+            let rest = out.rest();
             if rest.is_empty() {
                 break;
             }
@@ -1845,11 +1856,19 @@ impl ServerInner {
                 let parkable = hijack_handler.is_none()
                     && !ctx.response.is_body_stream()
                     && !write_timeout.is_zero();
-                let mut rest = Vec::new();
+                let mut rest = Unsent::default();
                 let written = if parkable {
                     let mut w = TryWriter::new(&st.inner, self.cfg.write_buffer_size);
-                    match ctx.response.write(&mut w) {
-                        Ok(()) => w.into_pending().map(|p| rest = p),
+                    let mut fixed: &'static [u8] = &[];
+                    let written = ctx.response.write_with(&mut w, |w, body| match body {
+                        Cow::Borrowed(body) => {
+                            fixed = body;
+                            Ok(())
+                        }
+                        Cow::Owned(body) => w.write_all(body),
+                    });
+                    match written {
+                        Ok(()) => w.finish(fixed).map(|unsent| rest = unsent),
                         Err(e) => Err(e),
                     }
                 } else {
@@ -1862,13 +1881,14 @@ impl ServerInner {
                     return Outcome::Close(st);
                 }
                 if !rest.is_empty() {
-                    match self.reserve(rest.len()) {
+                    match self.reserve(rest.bytes.len()) {
                         Some(hold) => {
                             if !connection_close {
                                 st.keep_rest(&mut br);
                             }
                             st.out = Some(Pending {
-                                bytes: rest,
+                                bytes: rest.bytes,
+                                fixed: rest.fixed,
                                 sent: 0,
                                 close_after: connection_close,
                                 rolling: true,
@@ -1886,7 +1906,11 @@ impl ServerInner {
                             let mut w =
                                 ConnWriter::new(st.inner.clone(), self.cfg.write_buffer_size)
                                     .rolling(write_timeout);
-                            if let Err(e) = w.write_all(&rest).and_then(|()| w.flush()) {
+                            let written = w
+                                .write_all(&rest.bytes)
+                                .and_then(|()| w.write_all(rest.fixed))
+                                .and_then(|()| w.flush());
+                            if let Err(e) = written {
                                 self.log_io_error(&st, &e);
                                 return Outcome::Close(st);
                             }
@@ -2022,6 +2046,9 @@ fn watch_admissions(gate: &Gate, server: &Weak<ServerInner>) {
 
 #[cfg(test)]
 mod received_tests;
+
+#[cfg(test)]
+mod static_body_tests;
 
 #[cfg(test)]
 mod interim_tests {
@@ -2210,7 +2237,7 @@ mod shed_tests {
         serving_with(|_| {})
     }
 
-    fn serving_with(
+    pub(super) fn serving_with(
         tune: impl FnOnce(&mut ServerConfig),
     ) -> (Server, std::thread::JoinHandle<io::Result<()>>) {
         let mut cfg = ServerConfig::new(handler(|_| {}));
@@ -2228,7 +2255,7 @@ mod shed_tests {
         (server, thread)
     }
 
-    fn fill(st: &ConnState) -> usize {
+    pub(super) fn fill(st: &ConnState) -> usize {
         let chunk = [b'x'; 64 << 10];
         let mut filler = 0;
         loop {
@@ -2247,7 +2274,7 @@ mod shed_tests {
         }
     }
 
-    fn pending(inner: &ServerInner) -> (usize, i64) {
+    pub(super) fn pending(inner: &ServerInner) -> (usize, i64) {
         let total = inner.pending_bytes.lock();
         (total.bytes, total.writes)
     }

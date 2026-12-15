@@ -379,6 +379,10 @@ impl RequestCtx {
         self.response.set_body(body);
     }
 
+    pub fn set_static_body(&mut self, body: &'static [u8]) {
+        self.response.set_static_body(body);
+    }
+
     pub fn set_body_string(&mut self, body: impl AsRef<str>) {
         self.response.set_body_string(body);
     }

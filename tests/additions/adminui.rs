@@ -35,6 +35,25 @@ fn admin_get(path: &str) -> (u16, Option<String>, Vec<u8>) {
     )
 }
 
+fn served_by_reference(path: &str, file: &'static [u8]) -> bool {
+    let mut ctx = new_ctx("GET", path, "");
+    adminui::admin_ui_handler(&mut ctx);
+    std::ptr::eq(ctx.response.body_bytes(), file)
+}
+
+#[test]
+fn test_embedded_files_are_answered_by_reference() {
+    for (name, file) in elysiandb::adminui::files() {
+        let path = format!("/admin/{name}");
+        assert!(served_by_reference(&path, file), "{path}");
+    }
+    if let Some(index) = elysiandb::adminui::read_file(b"dist/index.html") {
+        for path in ["/admin", "/admin/", "/admin/nope"] {
+            assert!(served_by_reference(path, index), "{path}");
+        }
+    }
+}
+
 fn expected_content_type(name: &str, data: &[u8]) -> Option<&'static str> {
     let base = name.rsplit('/').next().unwrap_or(name);
     let ext = base.rfind('.').map(|i| &base[i..]).unwrap_or("");
