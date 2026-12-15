@@ -576,6 +576,7 @@ fn test_bytes_kept_behind_an_answer_are_counted_until_the_end() {
         st.leftover = vec![b'x'; BODY];
         st.out = Some(Pending {
             bytes: b"answer".to_vec(),
+            fixed: &[],
             sent: 0,
             close_after: true,
             rolling: true,

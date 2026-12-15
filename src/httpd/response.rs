@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::io::{self, Read, Write};
 
 use super::bytesconv::LOWER_HEX;
@@ -15,7 +16,7 @@ enum BodyStream {
 #[derive(Default)]
 pub struct Response {
     pub header: ResponseHeader,
-    body: Vec<u8>,
+    body: Cow<'static, [u8]>,
     body_stream: Option<BodyStream>,
     pub skip_body: bool,
     pub immediate_header_flush: bool,
@@ -192,7 +193,7 @@ impl Response {
                     }
                 }
             }
-            self.body = out;
+            self.body = Cow::Owned(out);
         }
         &self.body
     }
@@ -203,8 +204,18 @@ impl Response {
 
     pub fn set_body(&mut self, body: impl AsRef<[u8]>) {
         self.close_body_stream();
-        self.body.clear();
-        self.body.extend_from_slice(body.as_ref());
+        let mut owned = match std::mem::take(&mut self.body) {
+            Cow::Owned(owned) => owned,
+            Cow::Borrowed(_) => Vec::new(),
+        };
+        owned.clear();
+        owned.extend_from_slice(body.as_ref());
+        self.body = Cow::Owned(owned);
+    }
+
+    pub fn set_static_body(&mut self, body: &'static [u8]) {
+        self.close_body_stream();
+        self.body = Cow::Borrowed(body);
     }
 
     pub fn set_body_string(&mut self, body: impl AsRef<str>) {
@@ -213,12 +224,12 @@ impl Response {
 
     pub fn append_body(&mut self, p: impl AsRef<[u8]>) {
         self.close_body_stream();
-        self.body.extend_from_slice(p.as_ref());
+        self.body.to_mut().extend_from_slice(p.as_ref());
     }
 
     pub fn reset_body(&mut self) {
         self.close_body_stream();
-        self.body = Vec::new();
+        self.body = Cow::Owned(Vec::new());
     }
 
     pub fn set_body_stream(&mut self, body_stream: Box<dyn Read + Send>, body_size: i64) {
@@ -239,6 +250,14 @@ impl Response {
     }
 
     pub fn write<W: Write + Send>(&mut self, w: &mut W) -> io::Result<()> {
+        self.write_with(w, |w, body| w.write_all(body))
+    }
+
+    pub(crate) fn write_with<W: Write + Send>(
+        &mut self,
+        w: &mut W,
+        write_body: impl FnOnce(&mut W, &Cow<'static, [u8]>) -> io::Result<()>,
+    ) -> io::Result<()> {
         let send_body = !self.must_skip_body();
         if self.body_stream.is_some() {
             return self.write_body_stream(w, send_body);
@@ -249,7 +268,7 @@ impl Response {
         }
         w.write_all(&self.header.header())?;
         if send_body {
-            w.write_all(&self.body)?;
+            write_body(w, &self.body)?;
         }
         Ok(())
     }
@@ -317,5 +336,83 @@ impl Response {
             f(&mut sw);
         }
         w.write_all(&self.header.trailer_header())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEXT: &[u8] = b"static text";
+
+    fn with_static_body() -> Response {
+        let mut r = Response::new();
+        r.set_body("before");
+        r.set_static_body(TEXT);
+        r
+    }
+
+    fn wire(r: &mut Response) -> String {
+        let mut out = Vec::new();
+        r.write(&mut out).expect("write");
+        String::from_utf8(out).expect("utf-8")
+    }
+
+    #[test]
+    fn test_a_static_body_is_kept_by_reference() {
+        let mut r = with_static_body();
+        assert_eq!(r.body_bytes().as_ptr(), TEXT.as_ptr());
+        assert_eq!(r.body_bytes(), TEXT);
+        assert_eq!(r.body(), TEXT);
+        assert!(format!("{r:?}").contains("static text"));
+        assert!(wire(&mut r).ends_with("\r\n\r\nstatic text"));
+    }
+
+    #[test]
+    fn test_text_is_added_after_a_static_body() {
+        let mut r = with_static_body();
+        r.append_body(" and more");
+        assert_eq!(r.body_bytes(), b"static text and more");
+        assert_eq!(TEXT, b"static text");
+    }
+
+    #[test]
+    fn test_another_body_takes_the_place_of_a_static_one() {
+        let mut r = with_static_body();
+        r.set_body("other");
+        assert_eq!(r.body_bytes(), b"other");
+
+        let mut r = with_static_body();
+        r.reset_body();
+        assert!(r.body_bytes().is_empty());
+
+        let mut r = with_static_body();
+        r.reset();
+        assert!(r.body_bytes().is_empty());
+
+        let mut r = with_static_body();
+        r.set_body_stream(Box::new(&b"stream"[..]), 6);
+        assert!(wire(&mut r).ends_with("\r\n\r\nstream"));
+    }
+
+    #[test]
+    fn test_a_static_body_takes_the_place_of_a_stream() {
+        let mut r = Response::new();
+        r.set_body_stream(Box::new(&b"stream"[..]), 6);
+        r.set_static_body(TEXT);
+        assert!(!r.is_body_stream());
+        let out = wire(&mut r);
+        assert!(out.contains("\r\nContent-Length: 11\r\n"), "{out}");
+        assert!(out.ends_with("\r\n\r\nstatic text"), "{out}");
+    }
+
+    #[test]
+    fn test_a_copied_body_reuses_its_buffer() {
+        let mut r = Response::new();
+        r.set_body([b'a'; 1000]);
+        let at = r.body_bytes().as_ptr();
+        r.set_body([b'b'; 500]);
+        assert_eq!(r.body_bytes().as_ptr(), at);
+        assert_eq!(r.body_bytes(), [b'b'; 500]);
     }
 }

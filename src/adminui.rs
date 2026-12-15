@@ -1,4 +1,12 @@
+#[cfg(not(test))]
 include!(concat!(env!("OUT_DIR"), "/adminui_files.rs"));
+
+#[cfg(test)]
+static ADMINUI_FILES: &[(&str, &[u8])] = &[
+    ("assets/app.js", b"let page = 1;"),
+    ("index.html", b"<!doctype html><title>page</title>"),
+    ("notes", b"some text"),
+];
 
 pub const ROOT: &str = "dist";
 

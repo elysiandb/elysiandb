@@ -358,6 +358,27 @@ impl Write for ConnWriter {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct Unsent {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) fixed: &'static [u8],
+}
+
+impl Unsent {
+    fn after(sent: usize, bytes: &[u8], fixed: &'static [u8]) -> Unsent {
+        Unsent {
+            bytes: bytes.get(sent..).unwrap_or_default().to_vec(),
+            fixed: fixed
+                .get(sent.saturating_sub(bytes.len())..)
+                .unwrap_or_default(),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.bytes.is_empty() && self.fixed.is_empty()
+    }
+}
+
 pub(crate) struct TryWriter<'a> {
     inner: &'a ConnInner,
     buf: Vec<u8>,
@@ -375,29 +396,49 @@ impl<'a> TryWriter<'a> {
         }
     }
 
-    fn push(&mut self, p: &[u8]) -> io::Result<()> {
-        if !self.pending.is_empty() {
-            self.pending.extend_from_slice(p);
-            return Ok(());
-        }
-        let mut rest = p;
-        while !rest.is_empty() {
+    fn send(&self, p: &[u8]) -> io::Result<usize> {
+        let mut sent = 0;
+        while let Some(rest) = p.get(sent..).filter(|rest| !rest.is_empty()) {
             match self.inner.send_available(rest) {
                 Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
-                Ok(n) => rest = rest.get(n..).unwrap_or_default(),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    self.pending.extend_from_slice(rest);
-                    return Ok(());
-                }
+                Ok(n) => sent += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) => return Err(e),
             }
         }
+        Ok(sent)
+    }
+
+    fn push(&mut self, p: &[u8]) -> io::Result<()> {
+        let sent = if self.pending.is_empty() {
+            self.send(p)?
+        } else {
+            0
+        };
+        self.pending
+            .extend_from_slice(p.get(sent..).unwrap_or_default());
         Ok(())
     }
 
-    pub(crate) fn into_pending(mut self) -> io::Result<Vec<u8>> {
-        self.flush()?;
-        Ok(std::mem::take(&mut self.pending))
+    pub(crate) fn finish(&mut self, fixed: &'static [u8]) -> io::Result<Unsent> {
+        if self.buf.len() + fixed.len() > self.cap || !self.pending.is_empty() {
+            self.flush()?;
+        }
+        if !self.pending.is_empty() {
+            return Ok(Unsent {
+                bytes: std::mem::take(&mut self.pending),
+                fixed,
+            });
+        }
+        let head = self.buf.len();
+        let sent = if head == 0 {
+            self.send(fixed)?
+        } else {
+            self.buf.extend_from_slice(fixed);
+            self.send(&self.buf)?
+        };
+        self.buf.truncate(head);
+        Ok(Unsent::after(sent, &self.buf, fixed))
     }
 }
 
@@ -492,5 +533,81 @@ impl Write for HijackConn {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    fn full() -> (ConnInner, TcpStream, usize) {
+        let ln = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let peer = TcpStream::connect(ln.local_addr().expect("local addr")).expect("connect");
+        let (stream, remote) = ln.accept().expect("accept");
+        let local = stream.local_addr().expect("local addr");
+        let conn = ConnInner::new(stream, remote, local);
+        let mut filler = 0;
+        loop {
+            let before = filler;
+            while let Ok(n) = conn.send_available(&[b'x'; 1 << 10]) {
+                filler += n;
+            }
+            if filler == before {
+                return (conn, peer, filler);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn test_what_is_written_after_a_wait_keeps_its_place() {
+        let (conn, mut peer, filler) = full();
+        let mut w = TryWriter::new(&conn, 512);
+        w.write_all(&[b'a'; 4 << 20]).expect("write");
+        let mut read = vec![0; filler];
+        peer.read_exact(&mut read).expect("what was sent");
+        std::thread::sleep(Duration::from_millis(50));
+        w.write_all(&[b'b'; 600]).expect("write");
+        w.write_all(b"c").expect("write");
+
+        let left = w.finish(b"body").expect("finish");
+        assert!(left.bytes.len() > 601);
+        let (first, rest) = left.bytes.split_at(left.bytes.len() - 601);
+        assert!(first.iter().all(|&b| b == b'a'));
+        assert_eq!(rest, [&[b'b'; 600][..], b"c"].concat());
+        assert_eq!(left.fixed, b"body");
+    }
+
+    #[test]
+    fn test_a_static_body_larger_than_the_buffer_never_enters_it() {
+        static BODY: [u8; 1 << 20] = [b's'; 1 << 20];
+        let (conn, mut peer, _) = full();
+        let reader = std::thread::spawn(move || {
+            let mut all = Vec::new();
+            peer.read_to_end(&mut all).expect("read");
+        });
+        let mut w = TryWriter::new(&conn, 512);
+        w.write_all(b"head").expect("write");
+        w.finish(&BODY).expect("finish");
+        assert!(w.buf.capacity() <= 512, "{}", w.buf.capacity());
+        conn.close();
+        reader.join().expect("the reader");
+    }
+
+    #[test]
+    fn test_what_is_left_to_send_starts_where_the_socket_stopped() {
+        for (sent, bytes, fixed) in [
+            (0, "head", "body"),
+            (3, "d", "body"),
+            (4, "", "body"),
+            (5, "", "ody"),
+            (8, "", ""),
+        ] {
+            let left = Unsent::after(sent, b"head", b"body");
+            assert_eq!(left.bytes, bytes.as_bytes(), "{sent}");
+            assert_eq!(left.fixed, fixed.as_bytes(), "{sent}");
+            assert_eq!(left.is_empty(), sent == 8, "{sent}");
+        }
     }
 }
