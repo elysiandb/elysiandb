@@ -385,6 +385,131 @@ fn test_connection_errors() {
     assert!(!logs.buf.text().contains("http connection error"));
 }
 
+const REFUSED: &str = "HTTP/1.1 400 Bad Request\r\nServer: ElysianDB\r\nDate: <DATE>\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad request";
+
+#[test]
+fn test_only_chunked_is_accepted_as_transfer_encoding() {
+    let _g = serial();
+    let logs = LogCapture::start();
+    let ts = server();
+    for method in ["GET", "POST"] {
+        for coding in ["gzip", "identity", "Identity", "IDENTITY"] {
+            let line = format!("Transfer-Encoding: {coding}\r\n");
+            for (headers, body) in [
+                (line.clone(), ""),
+                (format!("{line}Content-Length: 0\r\n"), ""),
+                (format!("Content-Length: 0\r\n{line}"), ""),
+                (format!("{line}Content-Length: 5\r\n"), "hello"),
+                (format!("Content-Length: 5\r\n{line}"), "hello"),
+                (
+                    format!("{line}Transfer-Encoding: chunked\r\n"),
+                    "5\r\nhello\r\n0\r\n\r\n",
+                ),
+                (
+                    format!("Transfer-Encoding: chunked\r\n{line}"),
+                    "5\r\nhello\r\n0\r\n\r\n",
+                ),
+            ] {
+                logs.buf.clear();
+                let req = format!("{method} /t HTTP/1.1\r\nHost: h\r\n{headers}\r\n{body}");
+                let (raw, closed) = roundtrip(&ts, req.as_bytes());
+                assert_eq!(mask_date(&raw), REFUSED, "{req:?}");
+                assert!(closed, "{req:?}");
+                let logged = logs.buf.wait_for("\n");
+                assert_eq!(
+                    logged.split_once(' ').map(|(_, rest)| rest),
+                    Some(
+                        "level=WARN msg=\"http connection error\" component=http remote_addr=127.0.0.1 error=\"invalid header line\"\n"
+                    ),
+                    "{req:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_the_connection_is_closed_after_a_refused_transfer_encoding() {
+    let _g = serial();
+    let served = Arc::new(AtomicUsize::new(0));
+    let count = served.clone();
+    let ts = TestServer::start(elysian_config(move |_: &mut RequestCtx| {
+        count.fetch_add(1, Ordering::SeqCst);
+    }));
+    for method in ["GET", "POST"] {
+        for headers in [
+            "Transfer-Encoding: gzip\r\n",
+            "Transfer-Encoding: identity\r\n",
+            "Transfer-Encoding: identity\r\nContent-Length: 0\r\n",
+            "Transfer-Encoding: identity\r\nConnection: keep-alive\r\n",
+        ] {
+            let req = format!(
+                "{method} /t HTTP/1.1\r\nHost: h\r\n{headers}\r\nGET /next HTTP/1.1\r\nHost: h\r\n\r\n"
+            );
+            let (raw, closed) = roundtrip(&ts, req.as_bytes());
+            assert_eq!(mask_date(&raw), REFUSED, "{req:?}");
+            assert!(closed, "{req:?}");
+        }
+    }
+    assert_eq!(served.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn test_chunked_is_accepted_in_any_case() {
+    let _g = serial();
+    let ts = server();
+    for method in ["GET", "POST"] {
+        for headers in [
+            "Transfer-Encoding: chunked\r\n",
+            "Transfer-Encoding: Chunked\r\n",
+            "transfer-encoding: CHUNKED\r\n",
+        ] {
+            let req = format!(
+                "{method} /c HTTP/1.1\r\nHost: h\r\n{headers}\r\n5\r\nhello\r\n0\r\n\r\nGET /next HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n"
+            );
+            let (raw, closed) = roundtrip(&ts, req.as_bytes());
+            let answers: Vec<(String, String)> = parse_responses(&raw)
+                .iter()
+                .map(|r| (r.status.clone(), text(&r.body)))
+                .collect();
+            assert_eq!(
+                answers,
+                [
+                    (
+                        "HTTP/1.1 200 OK".to_string(),
+                        format!("{method} /c|/c|/c|h|hello")
+                    ),
+                    (
+                        "HTTP/1.1 200 OK".to_string(),
+                        "GET /next|/next|/next|h|".to_string()
+                    ),
+                ],
+                "{req:?}"
+            );
+            assert!(closed, "{req:?}");
+        }
+    }
+}
+
+#[test]
+fn test_a_refused_transfer_encoding_gets_no_interim_answer() {
+    let _g = serial();
+    let ts = server();
+    for headers in [
+        "Transfer-Encoding: gzip\r\nExpect: 100-continue\r\n",
+        "Transfer-Encoding: identity\r\nExpect: 100-continue\r\n",
+        "Expect: 100-continue\r\nTransfer-Encoding: identity\r\n",
+        "Expect: 100-continue\r\nTransfer-Encoding: identity\r\nContent-Length: 5\r\n",
+        "Expect: 100-continue\r\nTransfer-Encoding: identity\r\nTransfer-Encoding: chunked\r\n",
+        "Expect: 100-continue\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: identity\r\n",
+    ] {
+        let req = format!("POST /e HTTP/1.1\r\nHost: h\r\n{headers}\r\n");
+        let (raw, closed) = roundtrip(&ts, req.as_bytes());
+        assert_eq!(mask_date(&raw), REFUSED, "{req:?}");
+        assert!(closed, "{req:?}");
+    }
+}
+
 #[test]
 fn test_limits() {
     let _g = serial();

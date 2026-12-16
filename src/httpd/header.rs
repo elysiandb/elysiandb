@@ -965,21 +965,17 @@ impl RequestHeader {
                 }
                 b't' => {
                     if case_insensitive_compare(&key, b"Transfer-Encoding") {
-                        let is_identity = case_insensitive_compare(&value, b"identity");
-                        let is_chunked = case_insensitive_compare(&value, b"chunked");
-                        if !is_identity && !is_chunked {
+                        if !case_insensitive_compare(&value, b"chunked") {
                             self.c.connection_close = true;
                             return Err(ParseError::HeaderLine);
                         }
-                        if is_chunked {
-                            self.c.content_length = -1;
-                            set_arg(
-                                &mut self.c.h,
-                                HEADER_TRANSFER_ENCODING.as_bytes(),
-                                b"chunked",
-                                false,
-                            );
-                        }
+                        self.c.content_length = -1;
+                        set_arg(
+                            &mut self.c.h,
+                            HEADER_TRANSFER_ENCODING.as_bytes(),
+                            b"chunked",
+                            false,
+                        );
                         continue;
                     }
                     if case_insensitive_compare(&key, b"Trailer") {

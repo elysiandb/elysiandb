@@ -395,11 +395,27 @@ mod tests {
             "HEAD /ready HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\n\r\n"
         ));
         assert!(reserved(
-            "GET /health HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: identity\r\n\r\n"
-        ));
-        assert!(reserved(
             "GET /health HTTP/1.1\r\nHost: h\r\nExpect: \r\n\r\n"
         ));
+    }
+
+    #[test]
+    fn test_the_health_routes_accept_only_chunked_as_transfer_encoding() {
+        for method in ["GET", "HEAD"] {
+            for path in ["/health", "/ready"] {
+                for (coding, accepted) in [("chunked", true), ("gzip", false), ("identity", false)]
+                {
+                    let raw = format!(
+                        "{method} {path} HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: {coding}\r\n\r\n"
+                    );
+                    assert_eq!(
+                        RequestHeader::new().parse(raw.as_bytes()).is_ok(),
+                        accepted,
+                        "{method} {path} {coding}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
