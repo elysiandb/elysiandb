@@ -896,7 +896,7 @@ impl RequestHeader {
         let mut content_length_seen = false;
         let mut s = HeaderScanner::new(buf);
         while let Some((mut key, value)) = s.next() {
-            if key.is_empty() {
+            if key.is_empty() || key.ends_with(b" ") {
                 self.c.connection_close = true;
                 return Err(ParseError::HeaderLine);
             }

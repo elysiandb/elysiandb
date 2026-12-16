@@ -924,6 +924,29 @@ fn test_an_unsupported_transfer_encoding_is_refused_at_once_above_the_limit() {
 }
 
 #[test]
+fn test_a_space_before_a_colon_is_refused_at_once_above_the_limit() {
+    let s = Running::start();
+    let _full = s.fill();
+    for extra in [
+        "Expect: 100-continue\r\nContent-Length : 5\r\n",
+        "Content-Length : 5\r\nExpect: 100-continue\r\nContent-Length: 5\r\n",
+        "Expect: 100-continue\r\nTransfer-Encoding : chunked\r\n",
+        "Expect: 100-continue\r\nTransfer-Encoding: chunked\r\nX-Foo  : 1\r\n",
+        "Expect : 100-continue\r\nContent-Length: 5\r\n",
+    ] {
+        let mut conn = s.send(&head("POST", "/expect", extra));
+        let mut raw = Vec::new();
+        conn.read_to_end(&mut raw).expect("read until the end");
+        assert_eq!(
+            without_date(&raw),
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad request",
+            "{extra:?}"
+        );
+    }
+    assert!(s.served().is_empty());
+}
+
+#[test]
 fn test_a_worker_wakes_the_poller_only_for_the_request_that_led() {
     let server = still(LIMIT);
     let inner = &server.inner;
