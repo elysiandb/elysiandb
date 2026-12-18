@@ -1005,6 +1005,9 @@ impl RequestHeader {
             let v = peek_arg(&self.c.h, HEADER_CONNECTION.as_bytes()).unwrap_or(&[]);
             self.c.connection_close = !has_header_value(v, b"keep-alive");
         }
+        if self.c.content_length == -1 && (content_length_seen || self.c.no_http11) {
+            self.c.connection_close = true;
+        }
         Ok(s.r)
     }
 

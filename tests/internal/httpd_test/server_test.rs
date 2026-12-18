@@ -1419,3 +1419,83 @@ fn test_requests_sent_in_pieces_get_the_same_bytes_as_sent_whole() {
         }
     }
 }
+
+fn served_then_closed(ts: &TestServer, raw: &[u8]) -> (String, bool) {
+    let mut c = ts.connect();
+    let _ = c.write_all(raw);
+    let (out, closed) = read_response(&mut c, Until::Close(Duration::from_secs(10)));
+    (mask_date(&out), closed)
+}
+
+const NEXT: &[u8] = b"GET /next HTTP/1.1\r\nHost: h\r\n\r\n";
+
+fn hello_answer(connection: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\nServer: ElysianDB\r\nDate: <DATE>\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 21\r\n{connection}\r\nPOST /c|/c|/c|h|hello"
+    )
+}
+
+#[test]
+fn test_a_chunked_request_with_a_declared_length_closes_after_its_response() {
+    let _g = serial();
+    let ts = server();
+    for head in [
+        "Transfer-Encoding: chunked\r\nContent-Length: 5\r\n",
+        "Content-Length: 5\r\nTransfer-Encoding: chunked\r\n",
+        "Content-Length: 5\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n",
+        "Transfer-Encoding: chunked\r\nContent-Length: zz\r\n",
+    ] {
+        let raw = [
+            format!("POST /c HTTP/1.1\r\nHost: h\r\n{head}\r\n5\r\nhello\r\n0\r\n\r\n").as_bytes(),
+            NEXT,
+        ]
+        .concat();
+        let (got, closed) = served_then_closed(&ts, &raw);
+        assert_eq!(got, hello_answer("Connection: close\r\n"), "{head}");
+        assert!(closed, "{head}");
+    }
+
+    let raw = [
+        b"POST /c HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+            .as_slice(),
+        b"GET /c HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n",
+    ]
+    .concat();
+    let (got, closed) = served_then_closed(&ts, &raw);
+    assert_eq!(parse_responses(got.as_bytes()).len(), 2, "{got}");
+    assert!(got.starts_with(&hello_answer("")), "{got}");
+    assert!(closed);
+}
+
+#[test]
+fn test_a_chunked_http10_request_closes_after_its_response() {
+    let _g = serial();
+    let ts = server();
+    for connection in ["", "Connection: keep-alive\r\n"] {
+        let raw = [
+            format!(
+                "POST /c HTTP/1.0\r\nHost: h\r\nTransfer-Encoding: chunked\r\n{connection}\r\n5\r\nhello\r\n0\r\n\r\n"
+            )
+            .as_bytes(),
+            NEXT,
+        ]
+        .concat();
+        let (got, closed) = served_then_closed(&ts, &raw);
+        assert_eq!(got, hello_answer("Connection: close\r\n"), "{connection}");
+        assert!(closed, "{connection}");
+    }
+
+    let raw = [
+        b"POST /c HTTP/1.0\r\nHost: h\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello"
+            .as_slice(),
+        b"GET /c HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n",
+    ]
+    .concat();
+    let (got, closed) = served_then_closed(&ts, &raw);
+    assert_eq!(parse_responses(got.as_bytes()).len(), 2, "{got}");
+    assert!(
+        got.starts_with(&hello_answer("Connection: keep-alive\r\n")),
+        "{got}"
+    );
+    assert!(closed);
+}
