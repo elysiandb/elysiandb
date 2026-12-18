@@ -2,14 +2,13 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use crate::acl;
-use crate::api::{self, ImportRejection, NULL_DOCUMENT_PANIC};
+use crate::api::{self, NULL_DOCUMENT_PANIC};
 use crate::engine;
 use crate::gocompat::json::{self, Map, RawMessage};
 use crate::hook;
 use crate::httpd::{RequestCtx, STATUS_BAD_REQUEST, STATUS_INTERNAL_SERVER_ERROR, STATUS_OK};
 use crate::kv;
 use crate::log;
-use crate::schema::ValidationError;
 use crate::transport::http::observe;
 
 use super::core_entity::reject_core_entity_references;
@@ -56,7 +55,7 @@ pub fn import_controller(ctx: &mut RequestCtx) {
     }
 
     let mut rejected = engine::validate_import(&dump);
-    rejected.extend(reference_rejections(&dump));
+    rejected.extend(api::import_reference_rejections(&dump));
     if !rejected.is_empty() {
         send_import_response(
             ctx,
@@ -138,23 +137,6 @@ pub fn import_controller(ctx: &mut RequestCtx) {
         vec![("status", json_text(&"import completed".to_string()))],
         &ignored,
     );
-}
-
-fn reference_rejections(dump: &Dump) -> Vec<ImportRejection> {
-    let mut rejected = Vec::new();
-    for (entity, items) in dump {
-        for (index, item) in items.iter().enumerate() {
-            let Some(item) = item else {
-                continue;
-            };
-            if let Some(err) = api::reference_limit(entity, item) {
-                let errs = vec![ValidationError::new("", err.to_string())];
-                rejected.push(api::new_import_rejection(entity, index, item, errs));
-            }
-        }
-    }
-
-    rejected
 }
 
 fn json_text<T: json::Encode + ?Sized>(v: &T) -> RawMessage {

@@ -1123,40 +1123,267 @@ fn capture_log() -> (Captured, RestoreLog) {
     (captured, RestoreLog)
 }
 
-#[test]
-fn test_an_import_refused_after_merging_logs_the_write_failure() {
-    let _setup = crate::hook::setup_with(open_config);
-    let owner = body("o1", "friends", &references(MAX_REFERENCES));
-    let mut owner = map(&owner);
+fn owner_link(id: &str, field: &str, value: &str) -> String {
+    format!(r#"{{"@entity":"owners","id":"{id}","{field}":{value}}}"#)
+}
+
+fn write_owner(id: &str, friends: usize) -> Map {
+    let mut owner = map(&body(id, "friends", &references(friends)));
     assert!(api::write_entity(b"owners", &mut owner).is_empty());
     assert_eq!(api::take_write_failure(), None);
+    owner
+}
+
+#[test]
+fn test_import_checks_nested_entities_merged_with_stored_documents() {
+    let _setup = crate::hook::setup_with(open_config);
+    write_plain("i0");
+    let owner = write_owner("o1", MAX_REFERENCES);
 
     let item = body(
         "i1",
         "owner",
-        &format!(
-            r#"{{"@entity":"owners","id":"o1","extra":[{}]}}"#,
-            reference("users", "x")
-        ),
+        &owner_link("o1", "extra", &format!("[{}]", reference("users", "x"))),
     );
     assert!(api::reference_limit(ENTITY, &map(&item)).is_none());
 
-    let (captured, _restore) = capture_log();
     let reply = send("POST", "/api/import", &format!(r#"{{"items":[{item}]}}"#));
+    assert_eq!(reply.status, 400, "{}", reply.body);
+    assert!(
+        reply
+            .body
+            .contains("invalid documents, nothing was imported"),
+        "{}",
+        reply.body
+    );
+    assert!(
+        reply.body.contains(r#""index":0,"id":"i1""#),
+        "{}",
+        reply.body
+    );
+    assert!(reply.body.contains("too many references"), "{}", reply.body);
+    assert!(stored(ENTITY, "i0").is_some());
+    assert!(stored(ENTITY, "i1").is_none());
+    let mut kept = owner;
+    kept.insert("id".to_string(), Value::String("o1".to_string()));
+    assert_eq!(stored(b"owners", "o1"), Some(kept));
+}
+
+#[test]
+fn test_import_checks_nested_entities_merged_within_the_import() {
+    let _setup = crate::hook::setup_with(open_config);
+    let half = MAX_REFERENCES / 2;
+    let first = body("i1", "owner", &owner_link("o1", "a", &references(half + 1)));
+    let second = body(
+        "i2",
+        "owner",
+        &owner_link("o1", "b", &references(MAX_REFERENCES - half)),
+    );
+    for text in [&first, &second] {
+        assert!(api::reference_limit(ENTITY, &map(text)).is_none());
+    }
+
+    let dump: BTreeMap<Vec<u8>, Vec<Map>> =
+        BTreeMap::from([(ENTITY.to_vec(), vec![map(&first), map(&second)])]);
+    let rejected = api::import_reference_rejections(&dump);
+    assert_eq!(rejected.len(), 1, "{rejected:?}");
+    assert_eq!(rejected[0].index, 1);
+    assert_eq!(rejected[0].id, "i2");
+}
+
+#[test]
+fn test_import_checks_nested_entities_of_an_entity_it_replaces() {
+    let _setup = crate::hook::setup_with(open_config);
+    write_owner("o1", MAX_REFERENCES);
+    let item = |id: &str| {
+        map(&body(
+            id,
+            "owner",
+            &owner_link("o1", "extra", &format!("[{}]", reference("users", "x"))),
+        ))
+    };
+    let fresh = map(&body("o1", "name", r#""fresh""#));
+
+    let before: BTreeMap<Vec<u8>, Vec<Map>> = BTreeMap::from([
+        (b"aaa".to_vec(), vec![item("a1")]),
+        (b"owners".to_vec(), vec![fresh.clone()]),
+    ]);
+    assert_eq!(api::import_reference_rejections(&before).len(), 1);
+
+    let after: BTreeMap<Vec<u8>, Vec<Map>> = BTreeMap::from([
+        (b"owners".to_vec(), vec![fresh]),
+        (b"zzz".to_vec(), vec![item("z1")]),
+    ]);
+    assert!(api::import_reference_rejections(&after).is_empty());
+}
+
+fn import_refused(dump: &mut BTreeMap<Vec<u8>, Vec<Map>>) -> bool {
+    api::take_write_failure();
+    let rejected = api::import_all(dump);
+    assert!(rejected.is_empty(), "{rejected:?}");
+    matches!(
+        api::take_write_failure(),
+        Some(WriteFailure::ReferencePathTooLong | WriteFailure::TooManyReferences)
+    )
+}
+
+#[test]
+fn test_import_checks_and_imports_agree_with_stored_documents() {
+    let extra = || format!("[{}]", reference("users", "x"));
+    let half = MAX_REFERENCES / 2;
+    type Case = (&'static str, usize, Vec<(Vec<u8>, Vec<String>)>, bool);
+    let cases: Vec<Case> = vec![
+        (
+            "merged with a stored document over the limits",
+            MAX_REFERENCES,
+            vec![(
+                ENTITY.to_vec(),
+                vec![body("i1", "owner", &owner_link("o1", "extra", &extra()))],
+            )],
+            true,
+        ),
+        (
+            "merged with a stored document at the limits",
+            MAX_REFERENCES - 1,
+            vec![(
+                ENTITY.to_vec(),
+                vec![body("i1", "owner", &owner_link("o1", "extra", &extra()))],
+            )],
+            false,
+        ),
+        (
+            "merged twice within the import",
+            0,
+            vec![(
+                ENTITY.to_vec(),
+                vec![
+                    body("i1", "owner", &owner_link("o1", "a", &references(half + 1))),
+                    body(
+                        "i2",
+                        "owner",
+                        &owner_link("o1", "b", &references(MAX_REFERENCES - half)),
+                    ),
+                ],
+            )],
+            true,
+        ),
+        (
+            "an entity imported later keeps its stored documents until then",
+            MAX_REFERENCES,
+            vec![
+                (
+                    b"aaa".to_vec(),
+                    vec![body("a1", "owner", &owner_link("o1", "extra", &extra()))],
+                ),
+                (b"owners".to_vec(), vec![body("o1", "name", r#""fresh""#)]),
+            ],
+            true,
+        ),
+        (
+            "an entity imported earlier is replaced first",
+            MAX_REFERENCES,
+            vec![
+                (b"owners".to_vec(), vec![body("o1", "name", r#""fresh""#)]),
+                (
+                    b"zzz".to_vec(),
+                    vec![body("z1", "owner", &owner_link("o1", "extra", &extra()))],
+                ),
+            ],
+            false,
+        ),
+        (
+            "a document written earlier in the same entity",
+            0,
+            vec![(
+                b"owners".to_vec(),
+                vec![
+                    body("o1", "friends", &references(MAX_REFERENCES)),
+                    body("o2", "peer", &owner_link("o1", "extra", &extra())),
+                ],
+            )],
+            true,
+        ),
+        (
+            "a stored document of an entity the import empties",
+            MAX_REFERENCES,
+            vec![(
+                b"owners".to_vec(),
+                vec![body("o2", "peer", &owner_link("o1", "extra", &extra()))],
+            )],
+            false,
+        ),
+        (
+            "documents written into an entity before it is replaced",
+            0,
+            vec![
+                (
+                    b"aaa".to_vec(),
+                    vec![body(
+                        "a1",
+                        "owner",
+                        &owner_link("o1", "friends", &references(MAX_REFERENCES)),
+                    )],
+                ),
+                (
+                    b"owners".to_vec(),
+                    vec![body("o2", "peer", &owner_link("o1", "extra", &extra()))],
+                ),
+            ],
+            false,
+        ),
+        (
+            "two nested entities of one document",
+            0,
+            vec![(
+                ENTITY.to_vec(),
+                vec![format!(
+                    r#"{{"id":"i1","x":{},"y":{}}}"#,
+                    owner_link("o1", "a", &references(half + 1)),
+                    owner_link("o1", "b", &references(MAX_REFERENCES - half))
+                )],
+            )],
+            true,
+        ),
+    ];
+
+    for (name, stored_friends, entities, refused) in cases {
+        let _setup = crate::hook::setup_with(open_config);
+        if stored_friends > 0 {
+            write_owner("o1", stored_friends);
+        }
+        let mut dump: BTreeMap<Vec<u8>, Vec<Map>> = entities
+            .into_iter()
+            .map(|(entity, docs)| (entity, docs.iter().map(|d| map(d)).collect()))
+            .collect();
+
+        let checked = !api::import_reference_rejections(&dump).is_empty();
+        assert_eq!(checked, refused, "{name}: check");
+        assert_eq!(import_refused(&mut dump), refused, "{name}: import");
+    }
+}
+
+#[test]
+fn test_an_import_changed_after_its_checks_logs_the_write_failure() {
+    let _setup = crate::hook::setup_with(open_config);
+    write_owner("o1", MAX_REFERENCES - 1);
+    let item = body(
+        "i1",
+        "owner",
+        &owner_link("o1", "extra", &format!("[{}]", reference("users", "x"))),
+    );
+    let mut dump: BTreeMap<Vec<u8>, Vec<Map>> =
+        BTreeMap::from([(ENTITY.to_vec(), vec![map(&item)])]);
+    assert!(api::import_reference_rejections(&dump).is_empty());
+
+    write_owner("o1", MAX_REFERENCES);
+    let (captured, _restore) = capture_log();
+    assert!(import_refused(&mut dump));
     let text = captured.text();
     assert!(
         text.contains("write failed") && text.contains("op=import"),
         "{text}"
     );
     assert!(text.contains("too many references"), "{text}");
-    assert_eq!(reply.status, 400, "{}", reply.body);
-    assert_eq!(reply.body, TOO_MANY);
-    assert!(stored(ENTITY, "i1").is_none());
-    assert!(
-        stored(b"owners", "o1")
-            .and_then(|o| o.get("extra").cloned())
-            .is_none()
-    );
 }
 
 #[test]

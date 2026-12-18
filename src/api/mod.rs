@@ -45,7 +45,7 @@ pub use query::{
     plan_query, plan_query_guarded, query_filter_is_empty, query_filter_matches_entity,
     stream_query_guarded,
 };
-pub use references::{batch_end, reference_limit};
+pub use references::{batch_end, import_reference_rejections, reference_limit};
 pub use relationship::{extract_sub_entities, merge_with_existing};
 pub use search_raw::{lowered_search_pattern, search_matches_bytes};
 pub use simulation::{

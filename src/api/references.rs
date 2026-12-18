@@ -1,9 +1,14 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+
 use crate::ariane::{
     self, BATCH_REFERENCE_KEYS, decode_map, limited_document_refs, reference_keys,
 };
 use crate::gocompat::json::{self, Map, Value};
+use crate::schema::ValidationError;
+use crate::uuid;
 
-use super::relationship::extract_sub_entities;
+use super::relationship::{extract_sub_entities, merge_with_existing};
+use super::storage::{ImportItem, ImportRejection, new_import_rejection, read_entity_by_id};
 
 fn as_stored(doc: &Map) -> Option<Value> {
     let bytes = json::marshal(doc).ok()?;
@@ -68,4 +73,138 @@ pub fn batch_end(
         end += 1;
     }
     end
+}
+
+type DocKey = (Vec<u8>, Vec<u8>);
+
+fn string_bytes(doc: &Map, key: &str) -> Vec<u8> {
+    match doc.get(key) {
+        Some(Value::String(s)) => s.as_bytes().to_vec(),
+        _ => Vec::new(),
+    }
+}
+
+fn collect_targets(doc: &Map, out: &mut HashSet<DocKey>) {
+    let mut stack: Vec<&Value> = doc.values().collect();
+    while let Some(v) = stack.pop() {
+        match v {
+            Value::Object(m) => {
+                if let Some(Value::String(name)) = m.get("@entity")
+                    && !name.is_empty()
+                {
+                    for key in ["id", "@id"] {
+                        let id = string_bytes(m, key);
+                        if !id.is_empty() {
+                            out.insert((name.as_bytes().to_vec(), id));
+                        }
+                    }
+                }
+                stack.extend(m.values());
+            }
+            Value::Array(items) => stack.extend(items.iter()),
+            Value::DocList(maps) => {
+                for m in maps {
+                    stack.extend(m.values());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct ImportCheck {
+    targets: HashSet<DocKey>,
+    overlay: HashMap<DocKey, Map>,
+    reset: HashSet<Vec<u8>>,
+}
+
+impl ImportCheck {
+    fn stored(&self, pending: &[(DocKey, Map)], key: &DocKey) -> Option<Map> {
+        if let Some((_, doc)) = pending.iter().rev().find(|(k, _)| k == key) {
+            return Some(doc.clone());
+        }
+        if let Some(doc) = self.overlay.get(key) {
+            return Some(doc.clone());
+        }
+        if self.reset.contains(&key.0) {
+            return None;
+        }
+        read_entity_by_id(&key.0, &key.1)
+    }
+
+    fn write(
+        &self,
+        entity: &[u8],
+        mut doc: Map,
+        pending: &mut Vec<(DocKey, Map)>,
+    ) -> Option<ariane::Error> {
+        let has_id = matches!(doc.get("id"), Some(Value::String(s)) if !s.is_empty());
+        if !has_id {
+            doc.insert("id".to_string(), Value::String(uuid::new_v7()));
+        }
+
+        for mut sub in extract_sub_entities(entity, &mut doc) {
+            let name = match sub.remove("@entity").as_ref() {
+                Some(Value::String(s)) => s.as_bytes().to_vec(),
+                _ => Vec::new(),
+            };
+            let key = (name, string_bytes(&sub, "id"));
+            let merged = merge_with_existing(sub, self.stored(pending, &key));
+            if let Some(err) = self.write(&key.0, merged, pending) {
+                return Some(err);
+            }
+        }
+
+        let stored = as_stored(&doc)?;
+        if let Err(limit) = limited_document_refs(Some(&stored)) {
+            return Some(ariane::Error::from(limit));
+        }
+
+        pending.push(((entity.to_vec(), string_bytes(&doc, "id")), doc));
+        None
+    }
+
+    fn keep(&mut self, pending: Vec<(DocKey, Map)>) {
+        for (key, doc) in pending {
+            if self.targets.contains(&key) {
+                self.overlay.insert(key, doc);
+            }
+        }
+    }
+}
+
+pub fn import_reference_rejections<T: ImportItem>(
+    data: &BTreeMap<Vec<u8>, Vec<T>>,
+) -> Vec<ImportRejection> {
+    let mut check = ImportCheck {
+        targets: HashSet::new(),
+        overlay: HashMap::new(),
+        reset: HashSet::new(),
+    };
+    for items in data.values() {
+        for item in items.iter().filter_map(ImportItem::document) {
+            collect_targets(item, &mut check.targets);
+        }
+    }
+
+    let mut rejections = Vec::new();
+    for (entity, items) in data {
+        check.reset.insert(entity.clone());
+        check.overlay.retain(|(name, _), _| name != entity);
+        for (index, item) in items.iter().enumerate() {
+            let Some(item) = item.document() else {
+                continue;
+            };
+            let mut pending = Vec::new();
+            match check.write(entity, item.clone(), &mut pending) {
+                None => check.keep(pending),
+                Some(err) => {
+                    let errs = vec![ValidationError::new("", err.to_string())];
+                    rejections.push(new_import_rejection(entity, index, item, errs));
+                }
+            }
+        }
+    }
+
+    rejections
 }
