@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -574,7 +575,13 @@ impl Engine {
                 .zip(guards.iter_mut())
                 .map(|(ent, g)| (ent, &mut **g))
                 .collect();
-            self.apply_batch(&recs, Some(&docs), false, &mut held, kv_guards.as_mut())
+            let applied = catch_unwind(AssertUnwindSafe(|| {
+                self.apply_batch(&recs, Some(&docs), false, &mut held, kv_guards.as_mut())
+            }));
+            match applied {
+                Ok(replaced) => replaced,
+                Err(payload) => self.stop_after_failed_batch(&recs, payload.as_ref()),
+            }
         };
         unlock(types_guard, guards);
         drop(kv_guards);

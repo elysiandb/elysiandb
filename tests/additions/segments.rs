@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
-use std::io;
+use std::io::{self, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::process::Output;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use elysiandb::ariane::{
@@ -14,6 +15,7 @@ use elysiandb::gocompat::errors::{self, BoxError};
 use elysiandb::gocompat::json::{Map, Value};
 use elysiandb::gocompat::time::Duration as GoDuration;
 use elysiandb::journal::{self, KIND_DOC_MOVE, KIND_DOC_PUT, Location};
+use elysiandb::log::{self, Options as LogOptions};
 
 use crate::tempdir::TempDir;
 
@@ -26,6 +28,14 @@ const RIVALS: usize = 4;
 const RIVAL_UPDATES: usize = 25;
 const SHARED: [&str; 3] = ["shared-0", "shared-1", "shared-2"];
 const BUILD_THREAD: &str = "index-build";
+const CHECKPOINT_THREAD: &str = "held-checkpoint";
+const HELPER: &str = "ELYSIANDB_SEGMENTS_HELPER";
+const FOLDER: &str = "ELYSIANDB_SEGMENTS_FOLDER";
+const FAILED_BATCH: &str = "a batch could not be applied";
+const IN_BATCH: &str = "kept-by-the-replay";
+const AFTER_BATCH: &str = "never-acknowledged";
+const STOPS: &str =
+    "the server stops, the next start replays the log; restore a backup if this failure repeats";
 
 #[derive(Clone)]
 struct PageReadFs {
@@ -33,6 +43,10 @@ struct PageReadFs {
     failing: Arc<AtomicBool>,
     holding: Arc<AtomicBool>,
     held: Arc<AtomicI64>,
+    reads: Arc<AtomicI64>,
+    allowed: Arc<AtomicI64>,
+    holding_writes: Arc<AtomicBool>,
+    held_writes: Arc<AtomicI64>,
 }
 
 impl PageReadFs {
@@ -42,7 +56,28 @@ impl PageReadFs {
             failing: Arc::new(AtomicBool::new(false)),
             holding: Arc::new(AtomicBool::new(false)),
             held: Arc::new(AtomicI64::new(0)),
+            reads: Arc::new(AtomicI64::new(0)),
+            allowed: Arc::new(AtomicI64::new(-1)),
+            holding_writes: Arc::new(AtomicBool::new(false)),
+            held_writes: Arc::new(AtomicI64::new(0)),
         }
+    }
+
+    fn hold_checkpoint_writes(&self, on: bool) {
+        self.holding_writes.store(on, Ordering::SeqCst);
+    }
+
+    fn held_checkpoint_writes(&self) -> i64 {
+        self.held_writes.load(Ordering::SeqCst)
+    }
+
+    fn page_reads(&self) -> i64 {
+        self.reads.load(Ordering::SeqCst)
+    }
+
+    fn fail_reads_after(&self, allowed: i64) {
+        self.reads.store(0, Ordering::SeqCst);
+        self.allowed.store(allowed, Ordering::SeqCst);
     }
 
     fn hold_build_reads(&self, on: bool) {
@@ -80,6 +115,10 @@ impl Fs for PageReadFs {
             failing: self.failing.clone(),
             holding: self.holding.clone(),
             held: self.held.clone(),
+            reads: self.reads.clone(),
+            allowed: self.allowed.clone(),
+            holding_writes: self.holding_writes.clone(),
+            held_writes: self.held_writes.clone(),
         }))
     }
 
@@ -110,6 +149,10 @@ struct PageReadFile {
     failing: Arc<AtomicBool>,
     holding: Arc<AtomicBool>,
     held: Arc<AtomicI64>,
+    reads: Arc<AtomicI64>,
+    allowed: Arc<AtomicI64>,
+    holding_writes: Arc<AtomicBool>,
+    held_writes: Arc<AtomicI64>,
 }
 
 impl File for PageReadFile {
@@ -122,7 +165,12 @@ impl File for PageReadFile {
             }
         }
 
-        if self.page && self.failing.load(Ordering::SeqCst) {
+        let refused = self.page && {
+            let done = self.reads.fetch_add(1, Ordering::SeqCst);
+            let allowed = self.allowed.load(Ordering::SeqCst);
+            self.failing.load(Ordering::SeqCst) || (allowed >= 0 && done >= allowed)
+        };
+        if refused {
             return (0, Some(FsError::bare(io::Error::other("read refused"))));
         }
 
@@ -130,6 +178,18 @@ impl File for PageReadFile {
     }
 
     fn write_at(&self, buf: &[u8], off: u64) -> (usize, Option<FsError>) {
+        if self.page
+            && self.holding_writes.load(Ordering::SeqCst)
+            && thread::current().name() == Some(CHECKPOINT_THREAD)
+        {
+            self.held_writes.fetch_add(1, Ordering::SeqCst);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while self.holding_writes.load(Ordering::SeqCst) && std::time::Instant::now() < deadline
+            {
+                thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+
         self.file.write_at(buf, off)
     }
 
@@ -147,6 +207,40 @@ impl File for PageReadFile {
 
     fn size(&self) -> Result<u64, FsError> {
         self.file.size()
+    }
+}
+
+struct Exited(i32);
+
+fn exit_by_panic(code: i32) -> ! {
+    std::panic::panic_any(Exited(code))
+}
+
+struct ExitHook;
+
+impl ExitHook {
+    fn install() -> ExitHook {
+        log::set_exit_hook(Some(exit_by_panic));
+        ExitHook
+    }
+}
+
+impl Drop for ExitHook {
+    fn drop(&mut self) {
+        log::set_exit_hook(None);
+    }
+}
+
+fn assert_stopped(stopped: std::thread::Result<Result<(), BoxError>>) {
+    match stopped {
+        Err(payload) => match payload.downcast_ref::<Exited>() {
+            Some(Exited(code)) => assert_eq!(*code, 1, "the stop used another exit code"),
+            None => panic!("the batch panicked instead of stopping the process"),
+        },
+        Ok(res) => panic!(
+            "the batch returned instead of stopping the process: {:?}",
+            res.err().map(|e| e.to_string())
+        ),
     }
 }
 
@@ -501,6 +595,7 @@ fn test_a_batch_stopped_by_a_read_error_leaves_the_segment_counts_exact() {
     let last = id_of(DOCS - 1);
     assert_eq!(body_of(&e, ITEMS, &first).as_deref(), Some("first"));
 
+    let hook = ExitHook::install();
     fs.fail_reads(true);
     let stopped = catch_unwind(AssertUnwindSafe(|| -> Result<(), BoxError> {
         e.update(|tx| {
@@ -509,11 +604,20 @@ fn test_a_batch_stopped_by_a_read_error_leaves_the_segment_counts_exact() {
         })
     }));
     fs.fail_reads(false);
+    drop(hook);
+    assert_stopped(stopped);
     assert!(
-        stopped.is_err(),
-        "the batch was not stopped by the read error"
+        e.checkpoints_stopped(),
+        "checkpoints were not stopped by the failed batch"
     );
+    if let Err(err) = e.flush_log() {
+        panic!("the log could not be flushed: {err}");
+    }
+    e.abandon();
+    items.insert(first.clone(), "changed".repeat(20));
+    items.insert(last.clone(), "changed".to_string());
 
+    let e = open(dir.path(), &fs);
     write(
         &e,
         ITEMS,
@@ -570,6 +674,7 @@ fn bulk(e: &Engine, body: &str) {
 
 fn stop_on_cold_read(e: &Engine, fs: &PageReadFs, f: impl Fn(&mut ariane::Tx<'_>)) {
     let cold = id_of(DOCS - 1);
+    let hook = ExitHook::install();
     fs.fail_reads(true);
     let stopped = catch_unwind(AssertUnwindSafe(|| -> Result<(), BoxError> {
         e.update(|tx| {
@@ -578,9 +683,11 @@ fn stop_on_cold_read(e: &Engine, fs: &PageReadFs, f: impl Fn(&mut ariane::Tx<'_>
         })
     }));
     fs.fail_reads(false);
+    drop(hook);
+    assert_stopped(stopped);
     assert!(
-        stopped.is_err(),
-        "the batch was not stopped by the read error"
+        e.checkpoints_stopped(),
+        "checkpoints were not stopped by the failed batch"
     );
 }
 
@@ -815,4 +922,351 @@ fn test_changes_stay_exact_across_a_stopped_reset() {
     changed.sort_unstable();
     assert_eq!(changed, expected);
     close(e);
+}
+
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self.0.lock() {
+            Ok(mut v) => v.extend_from_slice(buf),
+            Err(p) => p.into_inner().extend_from_slice(buf),
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Captured {
+    fn text(&self) -> String {
+        match self.0.lock() {
+            Ok(v) => String::from_utf8_lossy(&v).into_owned(),
+            Err(p) => String::from_utf8_lossy(&p.into_inner()).into_owned(),
+        }
+    }
+}
+
+struct RestoreLog;
+
+impl Drop for RestoreLog {
+    fn drop(&mut self) {
+        log::set_output(None, false);
+        let _ = log::configure(&LogOptions::default());
+    }
+}
+
+fn capture_log() -> (Captured, RestoreLog) {
+    let captured = Captured::default();
+    let _ = log::configure(&LogOptions::default());
+    log::set_output(Some(Box::new(captured.clone())), false);
+    (captured, RestoreLog)
+}
+
+fn helper_folder() -> Option<PathBuf> {
+    std::env::var_os(HELPER)?;
+    match std::env::var_os(FOLDER) {
+        Some(f) => Some(PathBuf::from(f)),
+        None => panic!("the helper has no folder"),
+    }
+}
+
+fn run_helper(name: &str, folder: &Path) -> Output {
+    match std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([name, "--exact", "--test-threads=1", "--nocapture"])
+        .env(HELPER, "1")
+        .env(FOLDER, folder)
+        .env_remove("RUST_BACKTRACE")
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) => panic!("cannot run the helper: {err}"),
+    }
+}
+
+fn folder_state(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        let entries = match std::fs::read_dir(&d) {
+            Ok(entries) => entries,
+            Err(err) => panic!("cannot list {}: {err}", d.display()),
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                todo.push(path);
+                continue;
+            }
+            match std::fs::read(&path) {
+                Ok(b) => {
+                    out.insert(path, b);
+                }
+                Err(err) => panic!("cannot read {}: {err}", path.display()),
+            }
+        }
+    }
+    out
+}
+
+fn manifests(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    folder_state(dir)
+        .into_iter()
+        .filter(|(p, _)| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(MANIFEST_FILE))
+        })
+        .collect()
+}
+
+fn seed(dir: &Path, fs: &PageReadFs, with_others: bool) {
+    let e = open(dir, fs);
+    let mut items: Model = BTreeMap::new();
+    let mut others: Model = BTreeMap::new();
+    let created: Vec<(String, Option<String>)> = (0..DOCS)
+        .map(|i| (id_of(i), Some("first".to_string())))
+        .collect();
+    for chunk in created.chunks(50) {
+        write(&e, ITEMS, &mut items, chunk);
+        if with_others {
+            write(&e, OTHERS, &mut others, chunk);
+        }
+    }
+    checkpoint(&e);
+    close(e);
+}
+
+fn assert_stopped_process(out: &Output) {
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stdout}\n{stderr}");
+    let failed: Vec<&str> = stdout
+        .lines()
+        .filter(|l| l.contains(FAILED_BATCH))
+        .collect();
+    assert_eq!(failed.len(), 1, "{stdout}");
+    assert!(failed[0].contains("level=ERROR"), "{stdout}");
+    assert!(failed[0].contains("lsn="), "{stdout}");
+    assert!(failed[0].contains("records="), "{stdout}");
+    assert!(failed[0].contains("err=\"pagetree: "), "{stdout}");
+    assert!(stdout.contains(STOPS), "{stdout}");
+    assert!(!stdout.contains("acknowledged"), "{stdout}");
+    for secret in [IN_BATCH, AFTER_BATCH, "d0000", "d0001", "d0399"] {
+        assert!(
+            !stdout.contains(secret) && !stderr.contains(secret),
+            "the output shows document data ({secret}): {stdout}\n{stderr}"
+        );
+    }
+}
+
+#[test]
+fn test_a_batch_failing_while_applied_stops_the_process_and_comes_back_whole() {
+    const NAME: &str =
+        "segments::test_a_batch_failing_while_applied_stops_the_process_and_comes_back_whole";
+    let first = id_of(0);
+    let last = id_of(DOCS - 1);
+    if let Some(folder) = helper_folder() {
+        let fs = PageReadFs::new();
+        let e = open(&folder, &fs);
+        fs.fail_reads(true);
+        let res = e.update(|tx| {
+            tx.put(ITEMS, first.as_bytes(), &doc(&first, IN_BATCH))?;
+            tx.put(ITEMS, last.as_bytes(), &doc(&last, IN_BATCH))
+        });
+        println!("the batch was acknowledged: {:?}", res.is_ok());
+        return;
+    }
+
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let fs = PageReadFs::new();
+    seed(dir.path(), &fs, false);
+    let before = manifests(dir.path());
+
+    let out = run_helper(NAME, dir.path());
+    assert_stopped_process(&out);
+    assert_eq!(
+        manifests(dir.path()),
+        before,
+        "a checkpoint was written after the failed batch"
+    );
+
+    let e = open(dir.path(), &fs);
+    assert_eq!(body_of(&e, ITEMS, &first).as_deref(), Some(IN_BATCH));
+    assert_eq!(body_of(&e, ITEMS, &last).as_deref(), Some(IN_BATCH));
+    assert_eq!(e.snapshot(ITEMS).len(), DOCS);
+    close(e);
+}
+
+#[test]
+fn test_no_write_follows_a_reset_that_failed_while_applied() {
+    const NAME: &str = "segments::test_no_write_follows_a_reset_that_failed_while_applied";
+    let cold = id_of(DOCS - 1);
+    let other = id_of(1);
+    if let Some(folder) = helper_folder() {
+        let fs = PageReadFs::new();
+        let e = open(&folder, &fs);
+        fs.fail_reads(true);
+        let res = e.update(|tx| {
+            tx.reset_entity(ITEMS);
+            tx.put(OTHERS, cold.as_bytes(), &doc(&cold, "changed"))
+        });
+        fs.fail_reads(false);
+        println!("the reset was acknowledged: {:?}", res.is_ok());
+        let res = e.update(|tx| tx.put(ITEMS, other.as_bytes(), &doc(&other, AFTER_BATCH)));
+        println!("the next write was acknowledged: {:?}", res.is_ok());
+        return;
+    }
+
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let fs = PageReadFs::new();
+    seed(dir.path(), &fs, true);
+    let before = manifests(dir.path());
+
+    let out = run_helper(NAME, dir.path());
+    assert_stopped_process(&out);
+    assert_eq!(
+        manifests(dir.path()),
+        before,
+        "a checkpoint was written after the failed batch"
+    );
+
+    let e = open(dir.path(), &fs);
+    assert_eq!(e.snapshot(ITEMS).len(), 0);
+    assert_eq!(body_of(&e, ITEMS, &other), None);
+    assert_eq!(body_of(&e, OTHERS, &cold).as_deref(), Some("changed"));
+    close(e);
+}
+
+#[test]
+fn test_a_log_that_cannot_be_replayed_refuses_to_open_and_changes_nothing() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let fs = PageReadFs::new();
+    seed(dir.path(), &fs, false);
+
+    fs.fail_reads_after(-1);
+    let e = open(dir.path(), &fs);
+    let restore_reads = fs.page_reads();
+    let mut items: Model = BTreeMap::new();
+    write(
+        &e,
+        ITEMS,
+        &mut items,
+        &[(id_of(DOCS - 1), Some("logged".to_string()))],
+    );
+    if let Err(err) = e.flush_log() {
+        panic!("the log could not be flushed: {err}");
+    }
+    e.abandon();
+    let before = folder_state(dir.path());
+
+    let (captured, restore_log) = capture_log();
+    fs.fail_reads_after(restore_reads);
+    let opened = catch_unwind(AssertUnwindSafe(|| {
+        let files: Arc<dyn Fs> = Arc::new(fs.clone());
+        ariane::open(Options {
+            folder: dir.path().to_path_buf(),
+            shards: 4,
+            durability: journal::Mode::Sync,
+            segment_size: 4 << 10,
+            fs: Some(files),
+            ..Options::default()
+        })
+    }));
+    fs.fail_reads_after(-1);
+    drop(restore_log);
+    let text = captured.text();
+    match opened {
+        Ok(Err(err)) => {
+            let msg = err.to_string();
+            assert!(
+                msg.starts_with("cannot replay the log: a logged batch could not be applied (lsn "),
+                "{msg}"
+            );
+            assert!(
+                msg.ends_with("; restore a backup if this failure repeats"),
+                "{msg}"
+            );
+        }
+        Ok(Ok(e)) => {
+            e.abandon();
+            panic!("the engine opened while its log could not be replayed");
+        }
+        Err(_) => panic!("opening the engine panicked instead of returning an error"),
+    }
+    let failed: Vec<&str> = text.lines().filter(|l| l.contains(FAILED_BATCH)).collect();
+    assert_eq!(failed.len(), 1, "{text}");
+    assert!(failed[0].contains("level=ERROR"), "{text}");
+    assert!(failed[0].contains("err=\"pagetree: "), "{text}");
+    assert!(!text.contains("logged"), "{text}");
+    assert!(
+        folder_state(dir.path()) == before,
+        "the failed replay changed the data folder"
+    );
+
+    let e = open(dir.path(), &fs);
+    assert_eq!(
+        body_of(&e, ITEMS, &id_of(DOCS - 1)).as_deref(),
+        Some("logged")
+    );
+    close(e);
+}
+
+#[test]
+fn test_a_checkpoint_in_progress_does_not_commit_after_a_failed_batch() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let fs = PageReadFs::new();
+    seed(dir.path(), &fs, true);
+    let e = open(dir.path(), &fs);
+    let mut items: Model = BTreeMap::new();
+    let changed: Vec<(String, Option<String>)> = (0..DOCS / 2)
+        .map(|i| (id_of(i), Some("second".to_string())))
+        .collect();
+    for chunk in changed.chunks(50) {
+        write(&e, ITEMS, &mut items, chunk);
+    }
+    let before = manifests(dir.path());
+
+    fs.hold_checkpoint_writes(true);
+    let held = e.clone();
+    let checkpointer = match thread::Builder::new()
+        .name(CHECKPOINT_THREAD.to_string())
+        .spawn(move || held.checkpoint().map_err(|err| err.to_string()))
+    {
+        Ok(h) => h,
+        Err(err) => panic!("cannot start the checkpoint: {err}"),
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while fs.held_checkpoint_writes() == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the checkpoint never wrote a page"
+        );
+        thread::sleep(std::time::Duration::from_millis(1));
+    }
+
+    stop_on_cold_read(&e, &fs, |_| {});
+    fs.hold_checkpoint_writes(false);
+
+    let done = match checkpointer.join() {
+        Ok(res) => res,
+        Err(_) => panic!("the checkpoint panicked"),
+    };
+    assert!(
+        done.is_err(),
+        "the checkpoint committed after the failed batch"
+    );
+    assert_eq!(
+        manifests(dir.path()),
+        before,
+        "a manifest was written after the failed batch"
+    );
+    e.abandon();
 }
