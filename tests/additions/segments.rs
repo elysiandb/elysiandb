@@ -6,10 +6,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
-use elysiandb::ariane::{self, Engine, LOG_FOLDER, MANIFEST_FILE, Options};
+use elysiandb::ariane::{
+    self, Engine, INDEX_FILTER, INDEX_SEARCH, IndexSpec, LOG_FOLDER, MANIFEST_FILE, Options,
+};
 use elysiandb::durable::{self, DirEntry, File, Fs, FsError, OpenFlags, OsFs};
 use elysiandb::gocompat::errors::{self, BoxError};
 use elysiandb::gocompat::json::{Map, Value};
+use elysiandb::gocompat::time::Duration as GoDuration;
 use elysiandb::journal::{self, KIND_DOC_MOVE, KIND_DOC_PUT, Location};
 
 use crate::tempdir::TempDir;
@@ -125,6 +128,10 @@ impl File for PageReadFile {
 }
 
 fn open(dir: &Path, fs: &PageReadFs) -> Arc<Engine> {
+    open_with(dir, fs, false)
+}
+
+fn open_with(dir: &Path, fs: &PageReadFs, background: bool) -> Arc<Engine> {
     let files: Arc<dyn Fs> = Arc::new(fs.clone());
     let opts = Options {
         folder: dir.to_path_buf(),
@@ -132,6 +139,7 @@ fn open(dir: &Path, fs: &PageReadFs) -> Arc<Engine> {
         durability: journal::Mode::Sync,
         segment_size: 4 << 10,
         fs: Some(files),
+        background,
         ..Options::default()
     };
     match ariane::open(opts) {
@@ -486,5 +494,186 @@ fn test_a_batch_stopped_by_a_read_error_leaves_the_segment_counts_exact() {
     );
     assert_counts(&e, &[ITEMS], "after a stopped batch");
     assert_documents(&e, ITEMS, &items, "after a stopped batch");
+    close(e);
+}
+
+const BULK: usize = 64;
+
+fn cold_others(dir: &Path, fs: &PageReadFs) -> Arc<Engine> {
+    let e = open(dir, fs);
+    let mut others: Model = BTreeMap::new();
+    let created: Vec<(String, Option<String>)> = (0..DOCS)
+        .map(|i| (id_of(i), Some("other".to_string())))
+        .collect();
+    for chunk in created.chunks(50) {
+        write(&e, OTHERS, &mut others, chunk);
+    }
+    checkpoint(&e);
+    close(e);
+
+    open_with(dir, fs, true)
+}
+
+fn wait_index(e: &Engine, entity: &[u8], spec: &IndexSpec) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while e.indexed_snapshot(entity).index(spec).is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the index never became ready"
+        );
+        e.ensure_index(entity, spec);
+        thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+fn bulk(e: &Engine, body: &str) {
+    let res = e.update(|tx| {
+        for i in 0..BULK {
+            let id = id_of(i);
+            tx.put(ITEMS, id.as_bytes(), &doc(&id, body))?;
+        }
+        Ok(())
+    });
+    if let Err(err) = res {
+        panic!("the bulk batch failed: {err}");
+    }
+}
+
+fn stop_on_cold_read(e: &Engine, fs: &PageReadFs, f: impl Fn(&mut ariane::Tx<'_>)) {
+    let cold = id_of(DOCS - 1);
+    fs.fail_reads(true);
+    let stopped = catch_unwind(AssertUnwindSafe(|| -> Result<(), BoxError> {
+        e.update(|tx| {
+            f(tx);
+            tx.put(OTHERS, cold.as_bytes(), &doc(&cold, "changed"))
+        })
+    }));
+    fs.fail_reads(false);
+    assert!(
+        stopped.is_err(),
+        "the batch was not stopped by the read error"
+    );
+}
+
+fn index_entries(e: &Engine, spec: &IndexSpec) -> Vec<(Vec<u8>, u32)> {
+    let snap = e.indexed_snapshot(ITEMS);
+    let view = match snap.index(spec) {
+        Some(v) => v,
+        None => panic!("the index is not ready"),
+    };
+    let mut out = Vec::new();
+    view.scan_range(None, None, |k, seq| {
+        out.push((k.to_vec(), seq));
+        true
+    });
+    out
+}
+
+fn assert_index_matches_a_rebuild(e: &Engine, spec: &IndexSpec) {
+    let live = index_entries(e, spec);
+    let dropped = e.drop_idle_indexes(GoDuration(-GoDuration::MINUTE.0));
+    assert!(dropped >= 1, "the index was not released for the rebuild");
+    wait_index(e, ITEMS, spec);
+    let rebuilt = index_entries(e, spec);
+    assert!(
+        live == rebuilt,
+        "the index differs from a rebuild ({} vs {} entries)",
+        live.len(),
+        rebuilt.len()
+    );
+}
+
+#[test]
+fn test_a_stopped_reset_keeps_the_pending_index_work_of_the_entity() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let fs = PageReadFs::new();
+    let e = cold_others(dir.path(), &fs);
+
+    let spec = IndexSpec::new(INDEX_FILTER, "body");
+    bulk(&e, "first");
+    wait_index(&e, ITEMS, &spec);
+    bulk(&e, "second");
+    assert!(
+        e.index_backlog_bytes() > 0,
+        "the bulk batch left no pending index work"
+    );
+
+    stop_on_cold_read(&e, &fs, |tx| tx.reset_entity(ITEMS));
+
+    assert_eq!(body_of(&e, ITEMS, &id_of(0)).as_deref(), Some("second"));
+    assert_index_matches_a_rebuild(&e, &spec);
+    close(e);
+}
+
+#[test]
+fn test_a_stopped_batch_keeps_the_pending_search_work_of_the_entity() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let fs = PageReadFs::new();
+    let e = cold_others(dir.path(), &fs);
+
+    let spec = IndexSpec::new(INDEX_SEARCH, b"".as_slice());
+    bulk(&e, "seed");
+    wait_index(&e, ITEMS, &spec);
+    let rounds = (2 * BULK + 1024) / BULK;
+    for round in 0..rounds - 1 {
+        bulk(&e, &format!("round{round:02}"));
+    }
+    bulk(&e, "lastround");
+    assert!(
+        e.index_backlog_bytes() > 0,
+        "the bulk batch left no pending index work"
+    );
+
+    let first = id_of(0);
+    stop_on_cold_read(&e, &fs, |tx| {
+        let _ = tx.put(ITEMS, first.as_bytes(), &doc(&first, "stopped"));
+    });
+
+    let found = match e.search_candidates(ITEMS, b"lastround") {
+        Some(set) => set.count(),
+        None => panic!("the search index is not usable"),
+    };
+    assert_eq!(found, BULK, "the search index lost pending work");
+
+    let res = e.update(|tx| tx.put(ITEMS, first.as_bytes(), &doc(&first, "after")));
+    if let Err(err) = res {
+        panic!("the batch failed: {err}");
+    }
+    assert!(
+        e.indexed_snapshot(ITEMS).index_dormant(&spec),
+        "the search index did not count the updates made before the stopped batch"
+    );
+    close(e);
+}
+
+#[test]
+fn test_a_reset_drops_the_pending_index_work_of_the_entity() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let fs = PageReadFs::new();
+    let e = open_with(dir.path(), &fs, true);
+
+    let spec = IndexSpec::new(INDEX_FILTER, "body");
+    bulk(&e, "first");
+    wait_index(&e, ITEMS, &spec);
+    bulk(&e, "second");
+    assert!(
+        e.index_backlog_bytes() > 0,
+        "the bulk batch left no pending index work"
+    );
+
+    let res = e.update(|tx| {
+        tx.reset_entity(ITEMS);
+        let id = id_of(BULK);
+        tx.put(ITEMS, id.as_bytes(), &doc(&id, "third"))
+    });
+    if let Err(err) = res {
+        panic!("the reset failed: {err}");
+    }
+
+    assert_eq!(body_of(&e, ITEMS, &id_of(0)), None);
+    assert_index_matches_a_rebuild(&e, &spec);
     close(e);
 }
