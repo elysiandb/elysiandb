@@ -471,7 +471,7 @@ pub fn unique_document_refs(doc: Option<&Value>) -> Vec<RefPath> {
 
 pub const MAX_REFERENCE_PATH: usize = 256;
 pub const MAX_REFERENCES: usize = 4096;
-pub const MAX_TX_REFERENCES: usize = 50_000;
+pub const BATCH_REFERENCE_KEYS: usize = 50_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefLimit {

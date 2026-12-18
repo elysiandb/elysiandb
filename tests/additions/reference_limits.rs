@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use elysiandb::api::{self, MigrationError, MigrationQuery, WriteFailure};
 use elysiandb::ariane::{
-    self, Engine, INDEX_REFS, IndexSpec, MAX_REFERENCE_PATH, MAX_REFERENCES, MAX_TX_REFERENCES,
+    self, BATCH_REFERENCE_KEYS, Engine, INDEX_REFS, IndexSpec, MAX_REFERENCE_PATH, MAX_REFERENCES,
     Options, RefLimit, decode_map, document_refs, extract_keys, limited_document_refs,
     unique_document_refs,
 };
@@ -319,11 +319,11 @@ fn write_all(
 }
 
 #[test]
-fn test_a_limited_engine_accepts_a_transaction_over_the_transaction_reference_limit() {
+fn test_a_limited_engine_accepts_a_transaction_larger_than_a_batch() {
     let _serial = crate::serial();
     let dir = TempDir::new();
     let e = open_engine(dir.path(), true);
-    let count = MAX_TX_REFERENCES / MAX_REFERENCES + 1;
+    let count = BATCH_REFERENCE_KEYS / MAX_REFERENCES + 1;
     let docs: Vec<(String, Map)> = (0..count)
         .map(|i| {
             let id = format!("b{i}");
@@ -360,18 +360,21 @@ fn peak_during<T>(f: impl FnOnce() -> T) -> (T, i64) {
 }
 
 #[test]
-fn test_batches_close_before_the_transaction_reference_limit() {
-    let fits = MAX_TX_REFERENCES / MAX_REFERENCES;
+fn test_batches_close_before_the_batch_reference_keys() {
+    let fits = BATCH_REFERENCE_KEYS / MAX_REFERENCES;
     let full = |_| MAX_REFERENCES;
     assert_eq!(api::batch_end(0, 100, 1000, full), fits);
     assert_eq!(api::batch_end(fits, 100, 1000, full), 2 * fits);
     assert_eq!(api::batch_end(0, 100, 5, full), 5);
     assert_eq!(api::batch_end(0, 3, 1000, full), 3);
     assert_eq!(api::batch_end(0, 100, 1000, |_| 0), 100);
-    assert_eq!(api::batch_end(7, 100, 1000, |_| MAX_TX_REFERENCES + 1), 8);
+    assert_eq!(
+        api::batch_end(7, 100, 1000, |_| BATCH_REFERENCE_KEYS + 1),
+        8
+    );
     assert_eq!(api::batch_end(4, 4, 1000, full), 4);
 
-    let keys = [1, MAX_TX_REFERENCES - 1, 1, MAX_TX_REFERENCES];
+    let keys = [1, BATCH_REFERENCE_KEYS - 1, 1, BATCH_REFERENCE_KEYS];
     assert_eq!(api::batch_end(0, keys.len(), 1000, |i| keys[i]), 2);
     assert_eq!(api::batch_end(2, keys.len(), 1000, |i| keys[i]), 3);
     assert_eq!(api::batch_end(3, keys.len(), 1000, |i| keys[i]), 4);
@@ -663,7 +666,7 @@ fn test_refuses_a_nested_entity_over_the_reference_limits() {
 }
 
 #[test]
-fn test_refuses_a_transaction_over_the_reference_limits() {
+fn test_refuses_a_transaction_holding_a_document_over_the_reference_limits() {
     let _setup = crate::hook::setup_with(open_config);
     write_plain("t0");
 
@@ -728,10 +731,10 @@ fn test_import_refuses_documents_over_the_reference_limits_and_imports_nothing()
 }
 
 #[test]
-fn test_accepts_a_list_of_documents_over_the_transaction_reference_limit() {
+fn test_accepts_a_list_of_documents_larger_than_a_batch() {
     let _setup = crate::hook::setup_with(open_config);
-    let count = MAX_TX_REFERENCES / MAX_REFERENCES + 1;
-    assert!(count * MAX_REFERENCES > MAX_TX_REFERENCES);
+    let count = BATCH_REFERENCE_KEYS / MAX_REFERENCES + 1;
+    assert!(count * MAX_REFERENCES > BATCH_REFERENCE_KEYS);
     let docs: Vec<String> = (0..count)
         .map(|i| many(&format!("q{i}"), MAX_REFERENCES))
         .collect();
@@ -1005,10 +1008,10 @@ fn test_migration_checks_every_document_before_writing() {
 }
 
 #[test]
-fn test_writes_imports_and_restores_accept_a_document_over_the_transaction_reference_limit() {
+fn test_writes_imports_and_restores_accept_documents_larger_than_a_batch() {
     let _setup = crate::hook::setup_with(open_config);
-    let count = MAX_TX_REFERENCES / MAX_REFERENCES + 1;
-    assert!(count * MAX_REFERENCES + count > MAX_TX_REFERENCES);
+    let count = BATCH_REFERENCE_KEYS / MAX_REFERENCES + 1;
+    assert!(count * MAX_REFERENCES + count > BATCH_REFERENCE_KEYS);
     let owners: Vec<String> = (0..count)
         .map(|i| {
             format!(

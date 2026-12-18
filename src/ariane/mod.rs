@@ -50,9 +50,9 @@ pub use engine::{
 };
 pub use entity::{Slot, decode_doc, decode_map, decode_slot_value, encode_slot};
 pub use indexkey::{
-    INDEX_BITMAP, INDEX_COMPOSITE, INDEX_FILTER, INDEX_REFS, INDEX_SEARCH, INDEX_SORT, IndexKind,
-    IndexSpec, KEY_BOOL, KEY_DATE, KEY_ELEMENT, KEY_LOWER, KEY_NUMBER, KEY_PRESENT, KEY_RAW,
-    MAX_REFERENCE_PATH, MAX_REFERENCES, MAX_TX_REFERENCES, RefLimit, RefPath, SORT_RANK_BOOL,
+    BATCH_REFERENCE_KEYS, INDEX_BITMAP, INDEX_COMPOSITE, INDEX_FILTER, INDEX_REFS, INDEX_SEARCH,
+    INDEX_SORT, IndexKind, IndexSpec, KEY_BOOL, KEY_DATE, KEY_ELEMENT, KEY_LOWER, KEY_NUMBER,
+    KEY_PRESENT, KEY_RAW, MAX_REFERENCE_PATH, MAX_REFERENCES, RefLimit, RefPath, SORT_RANK_BOOL,
     SORT_RANK_MISSING, SORT_RANK_NUMBER, SORT_RANK_OTHER, SORT_RANK_STRING, SORT_RANK_TIME,
     SortInput, append_escaped, append_number, append_terminated, append_time, document_refs,
     element_string, entry_key, extract_keys, filter_keys, is_reference, key_payload, key_seq,

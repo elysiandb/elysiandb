@@ -1,4 +1,6 @@
-use crate::ariane::{self, MAX_TX_REFERENCES, decode_map, limited_document_refs, reference_keys};
+use crate::ariane::{
+    self, BATCH_REFERENCE_KEYS, decode_map, limited_document_refs, reference_keys,
+};
 use crate::gocompat::json::{self, Map, Value};
 
 use super::relationship::extract_sub_entities;
@@ -55,7 +57,7 @@ pub fn batch_end(
     let mut end = start;
     while end < len && end - start < max_docs {
         let keys = keys_of(end);
-        if end > start && total + keys > MAX_TX_REFERENCES {
+        if end > start && total + keys > BATCH_REFERENCE_KEYS {
             break;
         }
         total += keys;
