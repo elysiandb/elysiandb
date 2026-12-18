@@ -1,14 +1,18 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::ariane::{
     self, BATCH_REFERENCE_KEYS, decode_map, limited_document_refs, reference_keys,
 };
 use crate::gocompat::json::{self, Map, Value};
-use crate::schema::ValidationError;
+use crate::schema::{self, ValidationError};
 use crate::uuid;
 
 use super::relationship::{extract_sub_entities, merge_with_existing};
-use super::storage::{ImportItem, ImportRejection, new_import_rejection, read_entity_by_id};
+use super::storage::{
+    ImportItem, ImportRejection, new_import_rejection, read_entity_by_id, schema_enabled,
+    schema_strict,
+};
 
 fn as_stored(doc: &Map) -> Option<Value> {
     let bytes = json::marshal(doc).ok()?;
@@ -28,11 +32,7 @@ fn stored_documents(entity: &[u8], doc: &Map) -> Vec<Value> {
 }
 
 pub fn reference_limit(entity: &[u8], doc: &Map) -> Option<ariane::Error> {
-    stored_documents(entity, doc).iter().find_map(|d| {
-        limited_document_refs(Some(d))
-            .err()
-            .map(ariane::Error::from)
-    })
+    first_limit(entity, doc)
 }
 
 pub fn map_reference_keys(doc: &mut Map) -> usize {
@@ -77,6 +77,16 @@ pub fn batch_end(
 
 type DocKey = (Vec<u8>, Vec<u8>);
 
+const SCHEMAS: &[u8] = schema::SCHEMA_ENTITY.as_bytes();
+
+fn first_limit(entity: &[u8], doc: &Map) -> Option<ariane::Error> {
+    stored_documents(entity, doc).iter().find_map(|d| {
+        limited_document_refs(Some(d))
+            .err()
+            .map(ariane::Error::from)
+    })
+}
+
 fn string_bytes(doc: &Map, key: &str) -> Vec<u8> {
     match doc.get(key) {
         Some(Value::String(s)) => s.as_bytes().to_vec(),
@@ -119,8 +129,8 @@ struct ImportCheck {
 }
 
 impl ImportCheck {
-    fn stored(&self, pending: &[(DocKey, Map)], key: &DocKey) -> Option<Map> {
-        if let Some((_, doc)) = pending.iter().rev().find(|(k, _)| k == key) {
+    fn stored(&self, pending: &HashMap<DocKey, Map>, key: &DocKey) -> Option<Map> {
+        if let Some(doc) = pending.get(key) {
             return Some(doc.clone());
         }
         if let Some(doc) = self.overlay.get(key) {
@@ -132,12 +142,57 @@ impl ImportCheck {
         read_entity_by_id(&key.0, &key.1)
     }
 
+    fn schema_of(&self, pending: &HashMap<DocKey, Map>, entity: &[u8]) -> Option<Map> {
+        self.stored(pending, &(SCHEMAS.to_vec(), entity.to_vec()))
+    }
+
+    fn breaks_schema(&self, pending: &HashMap<DocKey, Map>, entity: &[u8], doc: &Map) -> bool {
+        if !schema_enabled() || entity == SCHEMAS {
+            return false;
+        }
+        let Some(current) = self.schema_of(pending, entity) else {
+            return false;
+        };
+        if !schema::is_manual_schema(entity, Some(&current)) {
+            return false;
+        }
+        !schema::validate_entity_shared(entity, doc, &Arc::new(current)).is_empty()
+    }
+
+    fn update_schema(
+        &self,
+        entity: &[u8],
+        doc: &Map,
+        pending: &mut HashMap<DocKey, Map>,
+    ) -> Option<ariane::Error> {
+        if !schema_enabled() || entity == SCHEMAS {
+            return None;
+        }
+        let current = self.schema_of(pending, entity);
+        if schema_strict()
+            && current
+                .as_ref()
+                .is_some_and(|c| schema::is_manual_schema(entity, Some(c)))
+        {
+            return None;
+        }
+        let merged = schema::merge_analyzed_schema(entity, current.as_ref(), doc);
+        if current.as_ref() == Some(&merged) {
+            return None;
+        }
+        self.write(SCHEMAS, merged, pending)
+    }
+
     fn write(
         &self,
         entity: &[u8],
         mut doc: Map,
-        pending: &mut Vec<(DocKey, Map)>,
+        pending: &mut HashMap<DocKey, Map>,
     ) -> Option<ariane::Error> {
+        if self.breaks_schema(pending, entity, &doc) {
+            return first_limit(entity, &doc);
+        }
+
         let has_id = matches!(doc.get("id"), Some(Value::String(s)) if !s.is_empty());
         if !has_id {
             doc.insert("id".to_string(), Value::String(uuid::new_v7()));
@@ -160,13 +215,15 @@ impl ImportCheck {
             return Some(ariane::Error::from(limit));
         }
 
-        pending.push(((entity.to_vec(), string_bytes(&doc, "id")), doc));
-        None
+        let key = (entity.to_vec(), string_bytes(&doc, "id"));
+        let err = self.update_schema(entity, &doc, pending);
+        pending.insert(key, doc);
+        err
     }
 
-    fn keep(&mut self, pending: Vec<(DocKey, Map)>) {
+    fn keep(&mut self, pending: HashMap<DocKey, Map>) {
         for (key, doc) in pending {
-            if self.targets.contains(&key) {
+            if key.0 == SCHEMAS || self.targets.contains(&key) {
                 self.overlay.insert(key, doc);
             }
         }
@@ -195,7 +252,7 @@ pub fn import_reference_rejections<T: ImportItem>(
             let Some(item) = item.document() else {
                 continue;
             };
-            let mut pending = Vec::new();
+            let mut pending = HashMap::new();
             match check.write(entity, item.clone(), &mut pending) {
                 None => check.keep(pending),
                 Some(err) => {

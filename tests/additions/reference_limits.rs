@@ -1227,6 +1227,8 @@ fn import_refused(dump: &mut BTreeMap<Vec<u8>, Vec<Map>>) -> bool {
     )
 }
 
+const SCHEMA_CASE: &str = "a nested entity that breaks a manual schema, then another one";
+
 #[test]
 fn test_import_checks_and_imports_agree_with_stored_documents() {
     let extra = || format!("[{}]", reference("users", "x"));
@@ -1344,10 +1346,74 @@ fn test_import_checks_and_imports_agree_with_stored_documents() {
             )],
             true,
         ),
+        (
+            "a nested entity without an id",
+            0,
+            vec![(
+                ENTITY.to_vec(),
+                vec![body(
+                    "i1",
+                    "owner",
+                    &format!(
+                        r#"{{"@entity":"owners","friends":{}}}"#,
+                        references(MAX_REFERENCES)
+                    ),
+                )],
+            )],
+            false,
+        ),
+        (
+            "a nested entity without an id over the limits",
+            0,
+            vec![(
+                ENTITY.to_vec(),
+                vec![body(
+                    "i1",
+                    "owner",
+                    &format!(
+                        r#"{{"@entity":"owners","friends":{}}}"#,
+                        references(MAX_REFERENCES + 1)
+                    ),
+                )],
+            )],
+            true,
+        ),
+        (
+            "a nested entity named by @id",
+            MAX_REFERENCES,
+            vec![(
+                ENTITY.to_vec(),
+                vec![body(
+                    "i1",
+                    "owner",
+                    &format!(r#"{{"@entity":"owners","@id":"o1","extra":{}}}"#, extra()),
+                )],
+            )],
+            true,
+        ),
+        (
+            SCHEMA_CASE,
+            0,
+            vec![(
+                ENTITY.to_vec(),
+                vec![format!(
+                    r#"{{"id":"i1","x":{{"@entity":"owners","id":"o1","name":5,"a":{}}},"y":{}}}"#,
+                    references(half + 1),
+                    owner_link("o1", "b", &references(MAX_REFERENCES - half))
+                )],
+            )],
+            false,
+        ),
     ];
 
     for (name, stored_friends, entities, refused) in cases {
-        let _setup = crate::hook::setup_with(open_config);
+        let _setup = crate::hook::setup_with(|cfg| {
+            open_config(cfg);
+            cfg.api.schema.enabled = name == SCHEMA_CASE;
+        });
+        if name == SCHEMA_CASE {
+            api::update_entity_schema(b"owners", &map(r#"{"name":"string"}"#));
+        }
         if stored_friends > 0 {
             write_owner("o1", stored_friends);
         }
