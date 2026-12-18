@@ -1338,3 +1338,84 @@ fn test_a_panic_under_a_fatal_guard_still_ends_the_process() {
     assert_eq!(out.status.code(), Some(2), "{:?}", out.status);
     assert_eq!(text(&out.stderr), "fatal error: guarded failure\n");
 }
+
+fn send_in_pieces(ts: &TestServer, raw: &[u8], cuts: &[usize]) -> (String, bool) {
+    let mut c = ts.connect();
+    let _ = c.set_nodelay(true);
+    let mut from = 0;
+    for &to in cuts.iter().chain(std::iter::once(&raw.len())) {
+        if to <= from {
+            continue;
+        }
+        let _ = c.write_all(&raw[from..to]);
+        from = to;
+        std::thread::sleep(Duration::from_micros(300));
+    }
+    let (out, closed) = read_response(
+        &mut c,
+        Until::Quiet(Duration::from_millis(400), Duration::from_secs(10)),
+    );
+    (mask_date(&out), closed)
+}
+
+fn piece_plans(raw: &[u8]) -> Vec<Vec<usize>> {
+    let every: Vec<usize> = (1..raw.len()).collect();
+    let around_line_ends: Vec<usize> = raw
+        .iter()
+        .enumerate()
+        .filter(|&(_, &b)| b == b'\r' || b == b'\n')
+        .flat_map(|(i, _)| [i, i + 1])
+        .collect();
+    let odd: Vec<usize> = (1..raw.len()).step_by(7).collect();
+    vec![Vec::new(), every, around_line_ends, odd]
+}
+
+#[test]
+fn test_requests_sent_in_pieces_get_the_same_bytes_as_sent_whole() {
+    let _g = serial();
+    let _logs = LogCapture::start();
+    let ts = server();
+    let pipeline = [
+        b"GET /plain HTTP/1.1\r\nHost: h\r\n\r\n".as_slice(),
+        b"\r\nPOST /c HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\n\r\nabc",
+        b"POST /c HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2;e=1\r\nde\r\n0\r\nX-T: 1\r\nX-U: 2\r\n\r\n",
+        b"POST /c HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nz\r\n0\r\n\r\n",
+        b"GET /c HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n",
+    ]
+    .concat();
+    let served = |status: &str, body: &str, close: bool| {
+        format!(
+            "HTTP/1.1 {status}\r\nServer: ElysianDB\r\nDate: <DATE>\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n{}\r\n{body}",
+            body.len(),
+            if close { "Connection: close\r\n" } else { "" }
+        )
+    };
+    let bad = served("400 Bad Request", "bad request", true);
+    let cases: Vec<(Vec<u8>, String)> = vec![
+        (
+            pipeline,
+            [
+                served("200 OK", "hello", false),
+                served("200 OK", "POST /c|/c|/c|h|abc", false),
+                served("200 OK", "POST /c|/c|/c|h|abcde", false),
+                served("200 OK", "POST /c|/c|/c|h|z", false),
+                served("200 OK", "GET /c|/c|/c|h|", true),
+            ]
+            .concat(),
+        ),
+        (b"BAD\r\n".to_vec(), bad.clone()),
+        (b"GET / HTTP/1.x\r\n".to_vec(), bad.clone()),
+        (b"GET / HTTP/1.1\r\nHost: h\r\nBad Header\r\n\r\n".to_vec(), bad.clone()),
+        (
+            b"POST /c HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nz\r\n0\r\n X: 1\r\n\r\n".to_vec(),
+            bad.clone(),
+        ),
+    ];
+    for (raw, want) in &cases {
+        for cuts in piece_plans(raw) {
+            let (got, closed) = send_in_pieces(&ts, raw, &cuts);
+            assert_eq!(&got, want, "{} {cuts:?}", text(raw));
+            assert!(closed, "{} {cuts:?}", text(raw));
+        }
+    }
+}

@@ -17,7 +17,7 @@ use super::conn::{
 use super::ctx::{RequestCtx, next_conn_id};
 use super::date::server_date;
 use super::header::{ParseError, RequestHeader};
-use super::intake::{Chunks, Stage, Verdict, with_scratch};
+use super::intake::{Chunks, Heading, Stage, Verdict, with_scratch};
 use super::listener::{Wait, WakePipe, configure_accepted, wait_readable};
 use super::poller::{Host, Interest, Parked, Poller};
 use super::received::{MAX_RECEIVED_BYTES, Received, ReceivedHold};
@@ -304,7 +304,7 @@ impl ConnState {
 
     fn outgrows_first(&self) -> bool {
         match self.stage {
-            Stage::Idle | Stage::Head => self.leftover.len() >= RECEIVE_FIRST,
+            Stage::Idle | Stage::Head(_) => self.leftover.len() >= RECEIVE_FIRST,
             Stage::Fixed { total } => total > RECEIVE_FIRST,
             Stage::Chunked(_) => self.interim.is_some() || self.leftover.len() >= RECEIVE_FIRST,
             Stage::Ready => false,
@@ -792,7 +792,7 @@ impl ServerInner {
         } else if !self.cfg.idle_timeout.is_zero() && st.request_num > 0 {
             st.inner.set_read_deadline(None);
         }
-        st.stage = Stage::Head;
+        st.stage = Stage::Head(Heading::default());
         st.reserved = false;
         st.hooked = false;
         st.whole = false;
@@ -847,7 +847,7 @@ impl ServerInner {
                 return waiting;
             }
             let limit = match st.stage {
-                Stage::Idle | Stage::Head => self.read_buffer_size(),
+                Stage::Idle | Stage::Head(_) => self.read_buffer_size(),
                 Stage::Fixed { total } => total,
                 Stage::Chunked(c) => c.limit,
                 Stage::Ready => return Filled::Go,
@@ -858,7 +858,7 @@ impl ServerInner {
                 st.stage = Stage::Ready;
                 return Filled::Go;
             }
-            let heading = matches!(st.stage, Stage::Idle | Stage::Head);
+            let heading = matches!(st.stage, Stage::Idle | Stage::Head(_));
             let first = RECEIVE_FIRST.saturating_sub(st.leftover.len());
             let spare = st.leftover.capacity().saturating_sub(st.leftover.len());
             let step = if !heading && !short {
@@ -927,7 +927,7 @@ impl ServerInner {
     fn frame(&self, st: &mut ConnState) -> Verdict {
         loop {
             let verdict = match st.stage {
-                Stage::Idle | Stage::Head => match self.frame_head(st) {
+                Stage::Idle | Stage::Head(_) => match self.frame_head(st) {
                     Some(v) => v,
                     None => continue,
                 },
@@ -956,6 +956,19 @@ impl ServerInner {
     fn frame_head(&self, st: &mut ConnState) -> Option<Verdict> {
         let size = self.read_buffer_size();
         let seen = st.leftover.len().min(size);
+        let mut heading = match st.stage {
+            Stage::Head(h) => h,
+            _ => Heading::default(),
+        };
+        let skip = seen < size && !heading.may_end(&st.leftover[..seen]);
+        st.stage = Stage::Head(heading);
+        if skip {
+            return Some(Verdict::More);
+        }
+        #[cfg(test)]
+        if let Stage::Head(h) = &mut st.stage {
+            h.parsed += 1;
+        }
         with_scratch(|h| {
             let head = match h.parse(&st.leftover[..seen]) {
                 Ok(n) => n,
