@@ -3,7 +3,7 @@ use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::thread;
 
 use elysiandb::ariane::{
@@ -25,11 +25,14 @@ const ROUNDS: usize = 6;
 const RIVALS: usize = 4;
 const RIVAL_UPDATES: usize = 25;
 const SHARED: [&str; 3] = ["shared-0", "shared-1", "shared-2"];
+const BUILD_THREAD: &str = "index-build";
 
 #[derive(Clone)]
 struct PageReadFs {
     inner: Arc<dyn Fs>,
     failing: Arc<AtomicBool>,
+    holding: Arc<AtomicBool>,
+    held: Arc<AtomicI64>,
 }
 
 impl PageReadFs {
@@ -37,7 +40,17 @@ impl PageReadFs {
         PageReadFs {
             inner: Arc::new(OsFs),
             failing: Arc::new(AtomicBool::new(false)),
+            holding: Arc::new(AtomicBool::new(false)),
+            held: Arc::new(AtomicI64::new(0)),
         }
+    }
+
+    fn hold_build_reads(&self, on: bool) {
+        self.holding.store(on, Ordering::SeqCst);
+    }
+
+    fn held_build_reads(&self) -> i64 {
+        self.held.load(Ordering::SeqCst)
     }
 
     fn fail_reads(&self, on: bool) {
@@ -61,13 +74,12 @@ impl Fs for PageReadFs {
         mode: u32,
     ) -> Result<Arc<dyn File>, FsError> {
         let file = self.inner.open_file(path, flags, mode)?;
-        if !is_page_segment(path) {
-            return Ok(file);
-        }
-
         Ok(Arc::new(PageReadFile {
             file,
+            page: is_page_segment(path),
             failing: self.failing.clone(),
+            holding: self.holding.clone(),
+            held: self.held.clone(),
         }))
     }
 
@@ -94,12 +106,23 @@ impl Fs for PageReadFs {
 
 struct PageReadFile {
     file: Arc<dyn File>,
+    page: bool,
     failing: Arc<AtomicBool>,
+    holding: Arc<AtomicBool>,
+    held: Arc<AtomicI64>,
 }
 
 impl File for PageReadFile {
     fn read_at(&self, buf: &mut [u8], off: u64) -> (usize, Option<FsError>) {
-        if self.failing.load(Ordering::SeqCst) {
+        if self.holding.load(Ordering::SeqCst) && thread::current().name() == Some(BUILD_THREAD) {
+            self.held.fetch_add(1, Ordering::SeqCst);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while self.holding.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+
+        if self.page && self.failing.load(Ordering::SeqCst) {
             return (0, Some(FsError::bare(io::Error::other("read refused"))));
         }
 
@@ -132,8 +155,13 @@ fn open(dir: &Path, fs: &PageReadFs) -> Arc<Engine> {
 }
 
 fn open_with(dir: &Path, fs: &PageReadFs, background: bool) -> Arc<Engine> {
+    open_options(dir, fs, background, 0)
+}
+
+fn open_options(dir: &Path, fs: &PageReadFs, background: bool, cache_bytes: i64) -> Arc<Engine> {
     let files: Arc<dyn Fs> = Arc::new(fs.clone());
     let opts = Options {
+        cache_bytes,
         folder: dir.to_path_buf(),
         shards: 4,
         durability: journal::Mode::Sync,
@@ -498,6 +526,7 @@ fn test_a_batch_stopped_by_a_read_error_leaves_the_segment_counts_exact() {
 }
 
 const BULK: usize = 64;
+const BUILD_DOCS: usize = 1200;
 
 fn cold_others(dir: &Path, fs: &PageReadFs) -> Arc<Engine> {
     let e = open(dir, fs);
@@ -675,5 +704,115 @@ fn test_a_reset_drops_the_pending_index_work_of_the_entity() {
 
     assert_eq!(body_of(&e, ITEMS, &id_of(0)), None);
     assert_index_matches_a_rebuild(&e, &spec);
+    close(e);
+}
+
+fn index_ready_within(e: &Engine, spec: &IndexSpec, limit: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        if e.indexed_snapshot(ITEMS).index(spec).is_some() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn test_an_index_build_in_progress_finishes_after_a_stopped_reset() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let fs = PageReadFs::new();
+    let e = open(dir.path(), &fs);
+    let mut items: Model = BTreeMap::new();
+    let mut others: Model = BTreeMap::new();
+    let created: Vec<(String, Option<String>)> = (0..BUILD_DOCS)
+        .map(|i| (id_of(i), Some(format!("body {i}"))))
+        .collect();
+    for chunk in created.chunks(100) {
+        write(&e, ITEMS, &mut items, chunk);
+        write(&e, OTHERS, &mut others, chunk);
+    }
+    checkpoint(&e);
+    close(e);
+
+    let e = open_options(dir.path(), &fs, true, 64 << 20);
+    let spec = IndexSpec::new(INDEX_FILTER, "body");
+    fs.hold_build_reads(true);
+    assert!(
+        !e.ensure_index(ITEMS, &spec),
+        "the index was built inline instead of in the background"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while fs.held_build_reads() == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the index build never started"
+        );
+        thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(
+        e.indexed_snapshot(ITEMS).index(&spec).is_none(),
+        "the index is ready while its build is held"
+    );
+
+    stop_on_cold_read(&e, &fs, |tx| tx.reset_entity(ITEMS));
+    fs.hold_build_reads(false);
+
+    assert!(
+        index_ready_within(&e, &spec, std::time::Duration::from_secs(20)),
+        "the index build never finished after the stopped batch"
+    );
+    assert_eq!(body_of(&e, ITEMS, &id_of(0)).as_deref(), Some("body 0"));
+    assert_index_matches_a_rebuild(&e, &spec);
+    close(e);
+}
+
+#[test]
+fn test_changes_stay_exact_across_a_stopped_reset() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let fs = PageReadFs::new();
+    let e = cold_others(dir.path(), &fs);
+
+    bulk(&e, "first");
+    let before = e.snapshot(ITEMS).version();
+    let one = id_of(1);
+    let two = id_of(2);
+    let res = e.update(|tx| tx.put(ITEMS, one.as_bytes(), &doc(&one, "changed")));
+    if let Err(err) = res {
+        panic!("the batch failed: {err}");
+    }
+    let snap = e.snapshot(ITEMS);
+    let seq_one = match snap.get(one.as_bytes()) {
+        Some(d) => d.seq(),
+        None => panic!("document {one} is missing"),
+    };
+    assert_eq!(snap.changed_since(before), Some(vec![seq_one]));
+
+    stop_on_cold_read(&e, &fs, |tx| tx.reset_entity(ITEMS));
+
+    let res = e.update(|tx| tx.put(ITEMS, two.as_bytes(), &doc(&two, "changed")));
+    if let Err(err) = res {
+        panic!("the batch failed: {err}");
+    }
+
+    let snap = e.snapshot(ITEMS);
+    let mut expected: Vec<u32> = [&one, &two]
+        .iter()
+        .map(|id| match snap.get(id.as_bytes()) {
+            Some(d) => d.seq(),
+            None => panic!("document {id} is missing"),
+        })
+        .collect();
+    expected.sort_unstable();
+    let mut changed = match snap.changed_since(before) {
+        Some(seqs) => seqs,
+        None => panic!("the changes since the first batch were forgotten"),
+    };
+    changed.sort_unstable();
+    assert_eq!(changed, expected);
     close(e);
 }
