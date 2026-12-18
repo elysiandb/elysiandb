@@ -1,13 +1,14 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use elysiandb::ariane::{self, Engine, Options};
 use elysiandb::durable::Fs;
 use elysiandb::gocompat::json::{Map, Value};
 use elysiandb::journal;
+use elysiandb::log;
 
 use super::memfs_test::{MemFs, new_mem_fs};
 use super::tempdir::TempDir;
@@ -156,7 +157,28 @@ pub fn check_ledger(label: &str, e: &Engine, l: &Ledger) {
     }
 }
 
+struct Stopped;
+
+fn stop_by_panic(_: i32) -> ! {
+    std::panic::panic_any(Stopped)
+}
+
+struct StopHook;
+
+impl Drop for StopHook {
+    fn drop(&mut self) {
+        log::set_exit_hook(None);
+    }
+}
+
+static STOP_HOOK_SERIAL: Mutex<()> = Mutex::new(());
+
 pub fn run_until_down(fs: &MemFs, e: &Engine, work: impl FnOnce() + Send) {
+    let _serial = STOP_HOOK_SERIAL
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    log::set_exit_hook(Some(stop_by_panic));
+    let _hook = StopHook;
     let finished = AtomicBool::new(false);
     std::thread::scope(|sc| {
         let h = sc.spawn(|| {
@@ -189,6 +211,9 @@ pub fn tolerate_down_disk(fs: &MemFs, res: std::thread::Result<()>) {
 }
 
 fn from_a_down_disk(payload: &(dyn std::any::Any + Send)) -> bool {
+    if payload.is::<Stopped>() {
+        return true;
+    }
     let text = payload
         .downcast_ref::<String>()
         .map(String::as_str)
