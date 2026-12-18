@@ -55,7 +55,7 @@ pub use indexkey::{
     SORT_RANK_STRING, SORT_RANK_TIME, SortInput, append_escaped, append_number, append_terminated,
     append_time, document_refs, element_string, entry_key, extract_keys, filter_keys, is_reference,
     key_payload, key_seq, parse_index_name, ref_key, ref_keys, ref_prefix, seq_key, sort_input,
-    sort_key, sort_value_key, sort_value_key_of, unique_keys,
+    sort_key, sort_value_key, sort_value_key_of, unique_document_refs, unique_keys,
 };
 pub use indexmeta::{IndexState, ORIGIN_ADVISOR, ORIGIN_HOOK, ORIGIN_QUERY, index_kind_name};
 pub use kv::lower_key;

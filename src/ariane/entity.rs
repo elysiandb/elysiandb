@@ -17,8 +17,8 @@ use super::changes::{ChangeLog, FieldStamps, PendingStamp, Watched};
 use super::composite::apply_composite_change;
 use super::engine::Engine;
 use super::indexkey::{
-    INDEX_BITMAP, INDEX_COMPOSITE, INDEX_SEARCH, IndexSpec, RefPath, diff_sorted, document_refs,
-    extract_keys, seq_key, unique_keys,
+    INDEX_BITMAP, INDEX_COMPOSITE, INDEX_SEARCH, IndexSpec, RefPath, diff_sorted, extract_keys,
+    seq_key, unique_document_refs, unique_keys,
 };
 use super::indexmeta::IndexMeta;
 use super::trigram::{STALE_SEARCH_SLACK, diff_grams, search_grams, update_postings};
@@ -466,7 +466,7 @@ impl<'a> Draft<'a> {
 
         let refs: Arc<[RefPath]> = match refs {
             Some(r) => r,
-            None => Arc::from(document_refs(doc.as_deref())),
+            None => Arc::from(unique_document_refs(doc.as_deref())),
         };
         for rf in refs.iter() {
             if !self.has_ref(rf) {
