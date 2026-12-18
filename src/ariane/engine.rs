@@ -36,7 +36,6 @@ pub enum Error {
     EntityFull,
     ReferencePathTooLong,
     TooManyReferences,
-    TooManyRequestReferences,
 }
 
 impl fmt::Display for Error {
@@ -51,7 +50,6 @@ impl fmt::Display for Error {
             Error::EntityFull => "entity cannot hold more documents",
             Error::ReferencePathTooLong => "reference path too long",
             Error::TooManyReferences => "too many references",
-            Error::TooManyRequestReferences => "too many references in request",
         })
     }
 }
@@ -66,7 +64,6 @@ pub const ERR_WRITE_FAILED: Error = Error::WriteFailed;
 pub const ERR_ENTITY_FULL: Error = Error::EntityFull;
 pub const ERR_REFERENCE_PATH_TOO_LONG: Error = Error::ReferencePathTooLong;
 pub const ERR_TOO_MANY_REFERENCES: Error = Error::TooManyReferences;
-pub const ERR_TOO_MANY_REQUEST_REFERENCES: Error = Error::TooManyRequestReferences;
 
 impl From<RefLimit> for Error {
     fn from(limit: RefLimit) -> Error {

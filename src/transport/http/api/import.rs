@@ -3,7 +3,6 @@ use std::time::Instant;
 
 use crate::acl;
 use crate::api::{self, ImportRejection, NULL_DOCUMENT_PANIC};
-use crate::ariane;
 use crate::engine;
 use crate::gocompat::json::{self, Map, RawMessage};
 use crate::hook;
@@ -86,7 +85,7 @@ pub fn import_controller(ctx: &mut RequestCtx) {
     }
 
     let start = Instant::now();
-    let rejected = ariane::per_document_limits(|| engine::import_all(&mut dump));
+    let rejected = engine::import_all(&mut dump);
     for entity in dump.keys() {
         purge_cache::<Vec<u8>>(entity, &[]);
     }

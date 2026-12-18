@@ -1,7 +1,6 @@
 use std::time::Instant;
 
 use crate::api::{self, MigrationError};
-use crate::ariane;
 use crate::engine;
 use crate::httpd::{RequestCtx, STATUS_BAD_REQUEST, STATUS_NOT_FOUND, STATUS_OK};
 use crate::kv;
@@ -42,8 +41,7 @@ pub fn migrate_controller(ctx: &mut RequestCtx) {
     }
 
     let start = Instant::now();
-    let (updated, result) =
-        ariane::per_document_limits(|| api::execute_migrations_count(&migration_queries));
+    let (updated, result) = api::execute_migrations_count(&migration_queries);
     if let Err(err) = result {
         if let MigrationError::NotAnObject(cause) = &err {
             std::panic::panic_any(cause.to_string());

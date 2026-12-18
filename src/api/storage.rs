@@ -137,7 +137,6 @@ pub enum WriteFailure {
     Unencodable,
     ReferencePathTooLong,
     TooManyReferences,
-    TooManyRequestReferences,
 }
 
 thread_local! {
@@ -181,21 +180,13 @@ fn failure_of(err: &BoxError) -> Option<WriteFailure> {
         return Some(WriteFailure::TooManyReferences);
     }
 
-    if ariane::is_error(err.as_ref(), ariane::ERR_TOO_MANY_REQUEST_REFERENCES) {
-        return Some(WriteFailure::TooManyRequestReferences);
-    }
-
     None
 }
 
 fn refuses_references(err: &BoxError) -> bool {
     matches!(
         failure_of(err),
-        Some(
-            WriteFailure::ReferencePathTooLong
-                | WriteFailure::TooManyReferences
-                | WriteFailure::TooManyRequestReferences
-        )
+        Some(WriteFailure::ReferencePathTooLong | WriteFailure::TooManyReferences)
     )
 }
 

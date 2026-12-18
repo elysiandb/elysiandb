@@ -480,13 +480,6 @@ pub enum RefLimit {
 }
 
 pub fn limited_document_refs(doc: Option<&Value>) -> Result<Vec<RefPath>, RefLimit> {
-    bounded_document_refs(doc, MAX_REFERENCES).map(|(refs, _)| refs)
-}
-
-pub(crate) fn bounded_document_refs(
-    doc: Option<&Value>,
-    max_keys: usize,
-) -> Result<(Vec<RefPath>, usize), RefLimit> {
     let mut out = Vec::new();
     let mut listed: HashSet<(u32, &[u8])> = HashSet::new();
     let mut keys: HashSet<(u32, &[u8], &[u8])> = HashSet::new();
@@ -496,7 +489,7 @@ pub(crate) fn bounded_document_refs(
             exceeded = Some(RefLimit::PathTooLong);
             return ControlFlow::Break(());
         }
-        if keys.insert((node, target, id)) && keys.len() > max_keys {
+        if keys.insert((node, target, id)) && keys.len() > MAX_REFERENCES {
             exceeded = Some(RefLimit::TooMany);
             return ControlFlow::Break(());
         }
@@ -511,7 +504,7 @@ pub(crate) fn bounded_document_refs(
 
     match exceeded {
         Some(limit) => Err(limit),
-        None => Ok((out, keys.len())),
+        None => Ok(out),
     }
 }
 

@@ -1,30 +1,31 @@
-use crate::ariane::{self, MAX_TX_REFERENCES, limited_document_refs, reference_keys};
-use crate::gocompat::json::{Map, Value};
+use crate::ariane::{self, MAX_TX_REFERENCES, decode_map, limited_document_refs, reference_keys};
+use crate::gocompat::json::{self, Map, Value};
 
 use super::relationship::extract_sub_entities;
 
-fn stored_limit(doc: Map) -> Option<ariane::Error> {
-    let doc = Value::Object(doc);
-    limited_document_refs(Some(&doc))
-        .err()
-        .map(ariane::Error::from)
+fn as_stored(doc: &Map) -> Option<Value> {
+    let bytes = json::marshal(doc).ok()?;
+    decode_map(&bytes).ok().flatten().map(Value::Object)
 }
 
-fn stored_documents(entity: &[u8], doc: &Map) -> Vec<Map> {
+fn stored_documents(entity: &[u8], doc: &Map) -> Vec<Value> {
     let mut parent = doc.clone();
     let subs = extract_sub_entities(entity, &mut parent);
-    let mut docs = vec![parent];
+    let mut docs = Vec::with_capacity(subs.len() + 1);
+    docs.extend(as_stored(&parent));
     for mut sub in subs {
         sub.remove("@entity");
-        docs.push(sub);
+        docs.extend(as_stored(&sub));
     }
     docs
 }
 
 pub fn reference_limit(entity: &[u8], doc: &Map) -> Option<ariane::Error> {
-    stored_documents(entity, doc)
-        .into_iter()
-        .find_map(stored_limit)
+    stored_documents(entity, doc).iter().find_map(|d| {
+        limited_document_refs(Some(d))
+            .err()
+            .map(ariane::Error::from)
+    })
 }
 
 pub fn map_reference_keys(doc: &mut Map) -> usize {
@@ -38,8 +39,8 @@ pub fn map_reference_keys(doc: &mut Map) -> usize {
 
 pub fn reference_count(entity: &[u8], doc: &Map) -> usize {
     stored_documents(entity, doc)
-        .iter_mut()
-        .map(map_reference_keys)
+        .iter()
+        .map(|d| reference_keys(Some(d)))
         .sum()
 }
 

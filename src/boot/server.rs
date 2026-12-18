@@ -132,9 +132,6 @@ fn send_write_failure(ctx: &mut RequestCtx, failure: WriteFailure) {
         WriteFailure::Unencodable => (STATUS_INTERNAL_SERVER_ERROR, "cannot encode the document"),
         WriteFailure::ReferencePathTooLong => (STATUS_BAD_REQUEST, "reference path too long"),
         WriteFailure::TooManyReferences => (STATUS_BAD_REQUEST, "too many references"),
-        WriteFailure::TooManyRequestReferences => {
-            (STATUS_BAD_REQUEST, "too many references in request")
-        }
     };
 
     ctx.response.reset();

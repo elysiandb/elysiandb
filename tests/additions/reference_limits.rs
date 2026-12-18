@@ -27,7 +27,6 @@ use crate::tempdir::TempDir;
 const ENTITY: &[u8] = b"items";
 const TOO_MANY: &str = r#"{"error":"too many references"}"#;
 const TOO_LONG: &str = r#"{"error":"reference path too long"}"#;
-const TOO_MANY_IN_REQUEST: &str = r#"{"error":"too many references in request"}"#;
 
 fn reference(target: &str, id: &str) -> String {
     format!(r#"{{"@entity":"{target}","id":"{id}"}}"#)
@@ -320,50 +319,24 @@ fn write_all(
 }
 
 #[test]
-fn test_a_limited_engine_refuses_a_transaction_over_the_reference_limits() {
+fn test_a_limited_engine_accepts_a_transaction_over_the_transaction_reference_limit() {
     let _serial = crate::serial();
     let dir = TempDir::new();
     let e = open_engine(dir.path(), true);
-    let fits = MAX_TX_REFERENCES / MAX_REFERENCES;
-    let docs = |prefix: &str, count: usize| -> Vec<(String, Map)> {
-        (0..count)
-            .map(|i| {
-                let id = format!("{prefix}{i}");
-                let doc = map(&many(&id, MAX_REFERENCES));
-                (id, doc)
-            })
-            .collect()
-    };
+    let count = MAX_TX_REFERENCES / MAX_REFERENCES + 1;
+    let docs: Vec<(String, Map)> = (0..count)
+        .map(|i| {
+            let id = format!("b{i}");
+            let doc = map(&many(&id, MAX_REFERENCES));
+            (id, doc)
+        })
+        .collect();
 
-    if let Err(err) = write_all(&e, &docs("a", fits)) {
-        panic!("a transaction within the limits was refused: {err}");
-    }
-
-    let over = docs("b", fits + 1);
-    match write_all(&e, &over) {
-        Ok(()) => panic!("the transaction was written"),
-        Err(err) => assert!(
-            ariane::is_error(err.as_ref(), ariane::ERR_TOO_MANY_REQUEST_REFERENCES),
-            "{err}"
-        ),
-    }
-    assert!(e.snapshot(ENTITY).get(b"b0").is_none());
-
-    if let Err(err) = ariane::per_document_limits(|| write_all(&e, &over)) {
+    if let Err(err) = write_all(&e, &docs) {
         panic!("the transaction was refused: {err}");
     }
-    assert!(e.snapshot(ENTITY).get(b"b0").is_some());
-
-    let too_many = docs("c", 1)
-        .into_iter()
-        .map(|(id, _)| (id.clone(), map(&many(&id, MAX_REFERENCES + 1))))
-        .collect::<Vec<_>>();
-    match ariane::per_document_limits(|| write_all(&e, &too_many)) {
-        Ok(()) => panic!("the transaction took a document over the limits"),
-        Err(err) => assert!(
-            ariane::is_error(err.as_ref(), ariane::ERR_TOO_MANY_REFERENCES),
-            "{err}"
-        ),
+    for (id, _) in &docs {
+        assert!(e.snapshot(ENTITY).get(id.as_bytes()).is_some(), "{id}");
     }
 
     close_engine(e);
@@ -384,63 +357,6 @@ fn peak_during<T>(f: impl FnOnce() -> T) -> (T, i64) {
         out
     });
     (out, peak.load(Ordering::Relaxed) - base)
-}
-
-fn distinct_targets(id: &str, key_len: usize, count: usize) -> Map {
-    let items: Vec<String> = (0..count)
-        .map(|i| reference(&format!("t{i}"), "1"))
-        .collect();
-    map(&body(
-        id,
-        &"k".repeat(key_len),
-        &format!("[{}]", items.join(",")),
-    ))
-}
-
-fn batch_refusal_peak(e: &Engine, docs: usize) -> i64 {
-    let mut batch: Vec<Option<Map>> = (0..docs)
-        .map(|i| {
-            Some(distinct_targets(
-                &format!("b{i}"),
-                MAX_REFERENCE_PATH,
-                MAX_REFERENCES,
-            ))
-        })
-        .collect();
-    let (res, peak) = peak_during(|| {
-        e.update(|tx| {
-            for (i, doc) in batch.iter_mut().enumerate() {
-                tx.put_bytes(ENTITY, format!("b{i}").as_bytes(), Vec::new(), doc.take())?;
-            }
-            Ok(())
-        })
-    });
-    match res {
-        Ok(()) => panic!("the batch was written"),
-        Err(err) => assert!(
-            ariane::is_error(err.as_ref(), ariane::ERR_TOO_MANY_REQUEST_REFERENCES),
-            "{err}"
-        ),
-    }
-    peak
-}
-
-#[test]
-fn test_a_refused_batch_uses_memory_in_proportion_to_the_transaction_limit() {
-    let _serial = crate::serial();
-    let dir = TempDir::new();
-    let e = open_engine(dir.path(), true);
-    let over = MAX_TX_REFERENCES / MAX_REFERENCES + 1;
-
-    let control = batch_refusal_peak(&e, over);
-    let measured = batch_refusal_peak(&e, 4 * over);
-    assert!(
-        measured <= control + control / 2 + (1 << 20),
-        "{measured} bytes against {control} bytes for the shortest refused batch"
-    );
-    assert!(e.snapshot(ENTITY).get(b"b0").is_none());
-
-    close_engine(e);
 }
 
 #[test]
@@ -481,7 +397,7 @@ fn refusal_peak(e: &Engine, raw: &[u8]) -> i64 {
 }
 
 #[test]
-fn test_a_refused_document_uses_memory_in_proportion_to_its_size() {
+fn test_a_document_stops_at_its_first_reference_over_the_limits() {
     let _serial = crate::serial();
     let dir = TempDir::new();
     let e = open_engine(dir.path(), true);
@@ -644,12 +560,16 @@ struct Reply {
 }
 
 fn send(method: &str, path: &str, body: &str) -> Reply {
+    send_bytes(method, path, "application/json", body.as_bytes())
+}
+
+fn send_bytes(method: &str, path: &str, content_type: &str, body: &[u8]) -> Reply {
     let h = boot::new_http_handler(boot::new_router());
     let mut req = Request::new();
     req.header.set_method(method);
     req.set_request_uri(path);
-    req.header.set_content_type("application/json");
-    req.set_body(body.as_bytes());
+    req.header.set_content_type(content_type);
+    req.set_body(body);
     let mut ctx = RequestCtx::new();
     ctx.init(&req, None);
     h(&mut ctx);
@@ -808,18 +728,20 @@ fn test_import_refuses_documents_over_the_reference_limits_and_imports_nothing()
 }
 
 #[test]
-fn test_refuses_a_request_over_the_reference_limits_and_imports_it() {
+fn test_accepts_a_list_of_documents_over_the_transaction_reference_limit() {
     let _setup = crate::hook::setup_with(open_config);
     let count = MAX_TX_REFERENCES / MAX_REFERENCES + 1;
+    assert!(count * MAX_REFERENCES > MAX_TX_REFERENCES);
     let docs: Vec<String> = (0..count)
         .map(|i| many(&format!("q{i}"), MAX_REFERENCES))
         .collect();
     let list = format!("[{}]", docs.join(","));
 
     let reply = send("POST", "/api/items", &list);
-    assert_eq!(reply.status, 400, "{}", reply.body);
-    assert_eq!(reply.body, TOO_MANY_IN_REQUEST);
-    assert!(stored(ENTITY, "q0").is_none());
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    for i in 0..count {
+        assert!(stored(ENTITY, &format!("q{i}")).is_some(), "q{i}");
+    }
 
     let reply = send("POST", "/api/import", &format!(r#"{{"items":{list}}}"#));
     assert_eq!(reply.status, 200, "{}", reply.body);
@@ -831,7 +753,7 @@ fn test_refuses_a_request_over_the_reference_limits_and_imports_it() {
 fn refused_on_write(entity: &[u8], text: &str) -> bool {
     api::take_write_failure();
     let mut doc = map(text);
-    assert!(ariane::per_document_limits(|| api::write_entity(entity, &mut doc)).is_empty());
+    assert!(api::write_entity(entity, &mut doc).is_empty());
     matches!(
         api::take_write_failure(),
         Some(WriteFailure::ReferencePathTooLong | WriteFailure::TooManyReferences)
@@ -996,6 +918,13 @@ fn test_restore_refuses_an_archive_over_the_reference_limits_and_keeps_the_data(
     };
     assert!(err.to_string().contains("too many references"), "{err}");
 
+    let reply = send_bytes("POST", "/api/restore", "application/gzip", &data);
+    assert_eq!(reply.status, 400, "{}", reply.body);
+    assert!(reply.body.contains("too many references"), "{}", reply.body);
+    for hidden in ["users", "r1", "u0", "@entity"] {
+        assert!(!reply.body.contains(hidden), "{hidden}: {}", reply.body);
+    }
+
     let err = match backup::restore(Cursor::new(data)) {
         Ok(_) => panic!("the restore was accepted"),
         Err(err) => err,
@@ -1073,4 +1002,46 @@ fn test_migration_checks_every_document_before_writing() {
         );
     }
     assert_eq!(stored(ENTITY, "g3"), Some(full));
+}
+
+#[test]
+fn test_writes_imports_and_restores_accept_a_document_over_the_transaction_reference_limit() {
+    let _setup = crate::hook::setup_with(open_config);
+    let count = MAX_TX_REFERENCES / MAX_REFERENCES + 1;
+    assert!(count * MAX_REFERENCES + count > MAX_TX_REFERENCES);
+    let owners: Vec<String> = (0..count)
+        .map(|i| {
+            format!(
+                r#"{{"@entity":"owners","id":"o{i}","friends":{}}}"#,
+                references(MAX_REFERENCES)
+            )
+        })
+        .collect();
+    let parent = body("w1", "owners", &format!("[{}]", owners.join(",")));
+
+    let reply = send("POST", "/api/items", &parent);
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert!(stored(ENTITY, "w1").is_some());
+
+    let reply = send("POST", "/api/import", &format!(r#"{{"items":[{parent}]}}"#));
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert!(stored(ENTITY, "w1").is_some());
+    for i in 0..count {
+        assert!(stored(b"owners", &format!("o{i}")).is_some(), "o{i}");
+    }
+
+    let mut data = Vec::new();
+    if let Err(err) = backup::create(&mut data, elysiandb::gocompat::time::Time::now()) {
+        panic!("cannot create the archive: {err}");
+    }
+    write_plain("after");
+
+    let reply = send_bytes("POST", "/api/restore", "application/gzip", &data);
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert!(!backup::restore_was_interrupted());
+    assert!(stored(ENTITY, "after").is_none());
+    assert!(stored(ENTITY, "w1").is_some());
+    for i in 0..count {
+        assert!(stored(b"owners", &format!("o{i}")).is_some(), "o{i}");
+    }
 }

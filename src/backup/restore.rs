@@ -276,7 +276,7 @@ pub fn apply<R: Read + Send>(src: R, manifest: &Manifest) -> Result<Report, BoxE
 
     security::write_key(&key)?;
 
-    match ariane::per_document_limits(|| replace_data(&mut archive, manifest)) {
+    match replace_data(&mut archive, manifest) {
         Ok(report) => {
             clear_restoring();
             Ok(report)
