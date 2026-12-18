@@ -485,7 +485,9 @@ pub fn limited_document_refs(doc: Option<&Value>) -> Result<Vec<RefPath>, RefLim
     let mut keys: HashSet<(u32, &[u8], &[u8])> = HashSet::new();
     let mut exceeded = None;
     walk_refs(doc, |path, node, target, id| {
-        if path.len() > MAX_REFERENCE_PATH {
+        if path.len() > MAX_REFERENCE_PATH
+            || path.len() + path.iter().filter(|&&b| b == 0).count() > MAX_REFERENCE_PATH
+        {
             exceeded = Some(RefLimit::PathTooLong);
             return ControlFlow::Break(());
         }

@@ -5,7 +5,7 @@ use crate::gocompat::errors::BoxError;
 use crate::gocompat::json::{self, Map, Value};
 use crate::sync::{Condvar, Mutex};
 
-use super::references::{batch_end, map_reference_keys};
+use super::references::{batch_end, map_reference_keys, stored_reference_keys};
 use super::storage::{add_entity_type, db, update};
 
 const RESTORE_BATCH: usize = 1000;
@@ -64,12 +64,19 @@ pub fn restore_entities(
             return Ok(());
         }
 
-        let err = update(|tx| {
-            for data in batch.iter() {
-                tx.put(entity, id_of(data), data)?;
-            }
-            Ok(())
-        });
+        let keys: Vec<usize> = batch.iter().map(stored_reference_keys).collect();
+        let mut start = 0;
+        let mut err = Ok(());
+        while start < batch.len() && err.is_ok() {
+            let end = batch_end(start, batch.len(), batch.len(), |i| keys[i]);
+            err = update(|tx| {
+                for data in &batch[start..end] {
+                    tx.put(entity, id_of(data), data)?;
+                }
+                Ok(())
+            });
+            start = end;
+        }
 
         *count += batch.len();
         batch.clear();

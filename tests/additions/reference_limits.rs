@@ -1,7 +1,8 @@
-use std::io::{Cursor, Read, Write};
+use std::collections::BTreeMap;
+use std::io::{self, Cursor, Read, Write};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,6 +19,8 @@ use elysiandb::globals;
 use elysiandb::gocompat::json::{Map, Value};
 use elysiandb::httpd::{Request, RequestCtx};
 use elysiandb::journal;
+use elysiandb::legacy;
+use elysiandb::log;
 use elysiandb::memory;
 use elysiandb::schema::SCHEMA_ENTITY;
 use elysiandb::storage;
@@ -1046,5 +1049,181 @@ fn test_writes_imports_and_restores_accept_documents_larger_than_a_batch() {
     assert!(stored(ENTITY, "w1").is_some());
     for i in 0..count {
         assert!(stored(b"owners", &format!("o{i}")).is_some(), "o{i}");
+    }
+}
+
+#[test]
+fn test_a_reference_path_counts_each_nul_byte_twice() {
+    let nuls = |count: usize| body("d", &"\\u0000".repeat(count), &reference("users", "u0"));
+    assert_eq!(limit_of(&nuls(MAX_REFERENCE_PATH / 2)), Ok(()));
+    assert_eq!(
+        limit_of(&nuls(MAX_REFERENCE_PATH / 2 + 1)),
+        Err(RefLimit::PathTooLong)
+    );
+}
+
+#[test]
+fn test_restored_documents_larger_than_a_batch_are_written() {
+    let _setup = crate::hook::setup_with(open_config);
+    let count = BATCH_REFERENCE_KEYS / MAX_REFERENCES + 1;
+    let mut docs: Vec<Map> = (0..count)
+        .map(|i| map(&many(&format!("p{i}"), MAX_REFERENCES)))
+        .collect();
+    docs.reverse();
+
+    let (written, result) = api::restore_entities(b"plans", &mut || Ok(docs.pop()));
+    if let Err(err) = result {
+        panic!("the documents were refused: {err}");
+    }
+    assert_eq!(written, count);
+    for i in 0..count {
+        assert!(stored(b"plans", &format!("p{i}")).is_some(), "p{i}");
+    }
+}
+
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self.0.lock() {
+            Ok(mut v) => v.extend_from_slice(buf),
+            Err(p) => p.into_inner().extend_from_slice(buf),
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Captured {
+    fn text(&self) -> String {
+        match self.0.lock() {
+            Ok(v) => String::from_utf8_lossy(&v).into_owned(),
+            Err(p) => String::from_utf8_lossy(&p.into_inner()).into_owned(),
+        }
+    }
+}
+
+struct RestoreLog;
+
+impl Drop for RestoreLog {
+    fn drop(&mut self) {
+        log::set_output(None, false);
+        let _ = log::configure(&log::Options::default());
+    }
+}
+
+fn capture_log() -> (Captured, RestoreLog) {
+    let captured = Captured::default();
+    let _ = log::configure(&log::Options::default());
+    log::set_output(Some(Box::new(captured.clone())), false);
+    (captured, RestoreLog)
+}
+
+#[test]
+fn test_an_import_refused_after_merging_logs_the_write_failure() {
+    let _setup = crate::hook::setup_with(open_config);
+    let owner = body("o1", "friends", &references(MAX_REFERENCES));
+    let mut owner = map(&owner);
+    assert!(api::write_entity(b"owners", &mut owner).is_empty());
+    assert_eq!(api::take_write_failure(), None);
+
+    let item = body(
+        "i1",
+        "owner",
+        &format!(
+            r#"{{"@entity":"owners","id":"o1","extra":[{}]}}"#,
+            reference("users", "x")
+        ),
+    );
+    assert!(api::reference_limit(ENTITY, &map(&item)).is_none());
+
+    let (captured, _restore) = capture_log();
+    let reply = send("POST", "/api/import", &format!(r#"{{"items":[{item}]}}"#));
+    let text = captured.text();
+    assert!(
+        text.contains("write failed") && text.contains("op=import"),
+        "{text}"
+    );
+    assert!(text.contains("too many references"), "{text}");
+    assert_eq!(reply.status, 400, "{}", reply.body);
+    assert_eq!(reply.body, TOO_MANY);
+    assert!(stored(ENTITY, "i1").is_none());
+    assert!(
+        stored(b"owners", "o1")
+            .and_then(|o| o.get("extra").cloned())
+            .is_none()
+    );
+}
+
+#[test]
+fn test_refusals_keep_the_server_ready() {
+    let _setup = crate::hook::setup_with(open_config);
+    let before = send("GET", "/ready", "");
+    assert_eq!(before.status, 200, "{}", before.body);
+
+    for (path, text) in [
+        ("/api/items", many("m1", MAX_REFERENCES + 1)),
+        ("/api/items", long("l1", MAX_REFERENCE_PATH + 1)),
+    ] {
+        let reply = send("POST", path, &text);
+        assert_eq!(reply.status, 400, "{}", reply.body);
+    }
+
+    let after = send("GET", "/ready", "");
+    assert_eq!(after.status, 200, "{}", after.body);
+    assert_eq!(after.body, before.body);
+}
+
+#[test]
+fn test_migrating_an_old_folder_keeps_documents_over_the_reference_limits() {
+    let _serial = crate::serial();
+    let _ = storage::close();
+    let dir = TempDir::new();
+    let docs = [
+        ("many", map(&many("many", MAX_REFERENCES + 1))),
+        ("long", map(&long("long", MAX_REFERENCE_PATH + 1))),
+    ];
+    let data = legacy::Data {
+        kv: BTreeMap::new(),
+        expirations: BTreeMap::new(),
+        types: vec![ENTITY.to_vec()],
+        entities: BTreeMap::from([(
+            ENTITY.to_vec(),
+            docs.iter()
+                .map(|(id, doc)| legacy::Document {
+                    id: id.as_bytes().to_vec(),
+                    doc: Some(doc.clone()),
+                })
+                .collect(),
+        )]),
+        replayed: 0,
+    };
+    if let Err(err) = legacy::write(dir.path(), &data) {
+        panic!("cannot write the old folder: {err}");
+    }
+
+    let mut cfg = Config::default();
+    cfg.store.folder = dir.path().to_string_lossy().into_owned();
+    cfg.store.shards = 2;
+    globals::set_config(Some(Arc::new(cfg)));
+    storage::load_db();
+
+    let Some(e) = storage::engine() else {
+        panic!("the storage is not open");
+    };
+    match e.migration() {
+        Some(report) if report.documents == docs.len() => {}
+        other => panic!("unexpected migration report {other:?}"),
+    }
+    for (id, doc) in &docs {
+        assert_eq!(stored(ENTITY, id).as_ref(), Some(doc), "{id}");
+    }
+    drop(e);
+    if let Err(err) = storage::close() {
+        panic!("cannot close the store: {err}");
     }
 }

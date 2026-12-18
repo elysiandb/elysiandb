@@ -39,6 +39,10 @@ pub fn map_reference_keys(doc: &mut Map) -> usize {
     keys
 }
 
+pub fn stored_reference_keys(doc: &Map) -> usize {
+    as_stored(doc).map_or(0, |d| reference_keys(Some(&d)))
+}
+
 pub fn reference_count(entity: &[u8], doc: &Map) -> usize {
     stored_documents(entity, doc)
         .iter()

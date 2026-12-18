@@ -214,7 +214,7 @@ pub(crate) fn log_write_error(op: &str, entity: &[u8], err: Result<(), BoxError>
     }
 
     note_write_failure(&err);
-    if refuses_references(&err) {
+    if refuses_references(&err) && op != "import" {
         return;
     }
 
