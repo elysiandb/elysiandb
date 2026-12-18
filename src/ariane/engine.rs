@@ -20,7 +20,7 @@ use crate::sync::{Condvar, Mutex, MutexGuard, RwLock, Ticker, WaitGroup, spawn};
 use super::cache::ValueCache;
 use super::checkpoint::{CheckpointState, CkptState};
 use super::entity::{Draft, Entity, EntityState, Index, Prepared, Root, Slot, decode_slot_value};
-use super::indexkey::{IndexSpec, RefPath, key_seq, seq_key};
+use super::indexkey::{IndexSpec, RefLimit, RefPath, key_seq, seq_key};
 use super::kv::{KvStore, ShardGuards};
 use super::migrate::MigrationReport;
 use super::release::value_cache_limit;
@@ -34,6 +34,9 @@ pub enum Error {
     WriteFailed,
     Aborted,
     EntityFull,
+    ReferencePathTooLong,
+    TooManyReferences,
+    TooManyRequestReferences,
 }
 
 impl fmt::Display for Error {
@@ -46,6 +49,9 @@ impl fmt::Display for Error {
             Error::WriteFailed => "storage write failed",
             Error::Aborted => "datastore: aborted",
             Error::EntityFull => "entity cannot hold more documents",
+            Error::ReferencePathTooLong => "reference path too long",
+            Error::TooManyReferences => "too many references",
+            Error::TooManyRequestReferences => "too many references in request",
         })
     }
 }
@@ -58,6 +64,18 @@ pub const ERR_CONFLICT: Error = Error::Conflict;
 pub const ERR_DISK_FULL: Error = Error::DiskFull;
 pub const ERR_WRITE_FAILED: Error = Error::WriteFailed;
 pub const ERR_ENTITY_FULL: Error = Error::EntityFull;
+pub const ERR_REFERENCE_PATH_TOO_LONG: Error = Error::ReferencePathTooLong;
+pub const ERR_TOO_MANY_REFERENCES: Error = Error::TooManyReferences;
+pub const ERR_TOO_MANY_REQUEST_REFERENCES: Error = Error::TooManyRequestReferences;
+
+impl From<RefLimit> for Error {
+    fn from(limit: RefLimit) -> Error {
+        match limit {
+            RefLimit::PathTooLong => Error::ReferencePathTooLong,
+            RefLimit::TooMany => Error::TooManyReferences,
+        }
+    }
+}
 
 pub fn is_error(err: &(dyn std::error::Error + 'static), target: Error) -> bool {
     errors::is(err, &target)
@@ -113,6 +131,7 @@ pub struct Options {
     pub min_free_bytes: i64,
     pub free_space: Option<FreeSpaceProbe>,
     pub retired_file_grace: Duration,
+    pub unlimited_references: bool,
 }
 
 static ENGINE_INSTANCES: AtomicU64 = AtomicU64::new(0);

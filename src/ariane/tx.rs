@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -13,7 +14,9 @@ use crate::sync::MutexGuard;
 
 use super::engine::{ENGINE_LOG, Engine, Error, WRITE_FAILURES};
 use super::entity::{DocRef, Entity, EntityState, Prepared, decode_doc, decode_map};
-use super::indexkey::{RefPath, unique_document_refs};
+use super::indexkey::{
+    MAX_REFERENCES, MAX_TX_REFERENCES, RefPath, bounded_document_refs, unique_document_refs,
+};
 use super::warm::{Warm, WarmDoc};
 
 const OPTIMISTIC_ATTEMPTS: usize = 8;
@@ -50,6 +53,23 @@ pub struct Tx<'e> {
     decoded: HashMap<Vec<u8>, Decoded>,
     failure: Option<BoxError>,
     ensured: BTreeSet<Vec<u8>>,
+    ref_keys: usize,
+}
+
+thread_local! {
+    static PER_DOCUMENT: Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn per_document_limits<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PER_DOCUMENT.with(|b| b.set(self.0));
+        }
+    }
+
+    let _restore = Restore(PER_DOCUMENT.with(|b| b.replace(true)));
+    f()
 }
 
 fn doc_key(entity: &[u8], id: &[u8]) -> Vec<u8> {
@@ -104,6 +124,7 @@ impl Engine {
             decoded: HashMap::new(),
             failure: None,
             ensured: BTreeSet::new(),
+            ref_keys: 0,
         }
     }
 
@@ -695,9 +716,27 @@ impl<'e> Tx<'e> {
     }
 
     fn put_value(&mut self, entity: &[u8], id: &[u8], value: Vec<u8>, doc: DocRef) {
-        let refs = doc
-            .as_deref()
-            .map(|d| Arc::from(unique_document_refs(Some(d))));
+        let refs = match doc.as_deref() {
+            Some(_) if !self.e.opts.unlimited_references && self.failure.is_some() => return,
+            Some(d) if !self.e.opts.unlimited_references => {
+                match bounded_document_refs(Some(d), MAX_REFERENCES) {
+                    Ok((refs, keys)) => {
+                        self.ref_keys += keys;
+                        if self.ref_keys > MAX_TX_REFERENCES && !PER_DOCUMENT.with(Cell::get) {
+                            self.fail(Box::new(Error::TooManyRequestReferences));
+                            return;
+                        }
+                        Some(Arc::from(refs))
+                    }
+                    Err(limit) => {
+                        self.fail(Box::new(Error::from(limit)));
+                        return;
+                    }
+                }
+            }
+            Some(d) => Some(Arc::from(unique_document_refs(Some(d)))),
+            None => None,
+        };
         let bytes = Some(Arc::from(value.as_slice()));
         self.record(TxOp {
             kind: journal::KIND_DOC_PUT,

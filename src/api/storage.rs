@@ -21,6 +21,7 @@ use super::filter::filters_match_entity;
 use super::guard::{self, Guard, GuardError};
 use super::include::{apply_includes_with, extract_auto_includes, merge_includes};
 use super::plan::{ListQuery, plan};
+use super::references::{batch_end, reference_count};
 use super::relationship::{extract_sub_entities, merge_with_existing};
 
 pub const CORE_ENTITY_TYPE_PREFIX: &str = "_elysiandb_core_";
@@ -134,6 +135,9 @@ pub enum WriteFailure {
     Closed,
     EntityFull,
     Unencodable,
+    ReferencePathTooLong,
+    TooManyReferences,
+    TooManyRequestReferences,
 }
 
 thread_local! {
@@ -169,7 +173,30 @@ fn failure_of(err: &BoxError) -> Option<WriteFailure> {
         return Some(WriteFailure::EntityFull);
     }
 
+    if ariane::is_error(err.as_ref(), ariane::ERR_REFERENCE_PATH_TOO_LONG) {
+        return Some(WriteFailure::ReferencePathTooLong);
+    }
+
+    if ariane::is_error(err.as_ref(), ariane::ERR_TOO_MANY_REFERENCES) {
+        return Some(WriteFailure::TooManyReferences);
+    }
+
+    if ariane::is_error(err.as_ref(), ariane::ERR_TOO_MANY_REQUEST_REFERENCES) {
+        return Some(WriteFailure::TooManyRequestReferences);
+    }
+
     None
+}
+
+fn refuses_references(err: &BoxError) -> bool {
+    matches!(
+        failure_of(err),
+        Some(
+            WriteFailure::ReferencePathTooLong
+                | WriteFailure::TooManyReferences
+                | WriteFailure::TooManyRequestReferences
+        )
+    )
 }
 
 pub fn note_write_failure(err: &BoxError) -> bool {
@@ -196,6 +223,9 @@ pub(crate) fn log_write_error(op: &str, entity: &[u8], err: Result<(), BoxError>
     }
 
     note_write_failure(&err);
+    if refuses_references(&err) {
+        return;
+    }
 
     API_LOG.error(
         "write failed",
@@ -928,7 +958,11 @@ pub fn import_all<T: ImportItem>(data: &mut BTreeMap<Vec<u8>, Vec<T>>) -> Vec<Im
 
         let mut start = 0;
         while start < items.len() {
-            let end = (start + IMPORT_BATCH).min(items.len());
+            let end = batch_end(start, items.len(), IMPORT_BATCH, |i| {
+                items[i]
+                    .document()
+                    .map_or(0, |doc| reference_count(entity, doc))
+            });
             let mut batch: Vec<ImportRejection> = Vec::new();
             let err = update(|tx| {
                 batch = Vec::new();
@@ -954,7 +988,7 @@ pub fn import_all<T: ImportItem>(data: &mut BTreeMap<Vec<u8>, Vec<T>>) -> Vec<Im
             });
             log_write_error("import", entity, err);
             rejections.append(&mut batch);
-            start += IMPORT_BATCH;
+            start = end;
         }
 
         log::debug(

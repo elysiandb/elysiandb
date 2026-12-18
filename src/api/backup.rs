@@ -5,6 +5,7 @@ use crate::gocompat::errors::BoxError;
 use crate::gocompat::json::{self, Map, Value};
 use crate::sync::{Condvar, Mutex};
 
+use super::references::{batch_end, map_reference_keys};
 use super::storage::{add_entity_type, db, update};
 
 const RESTORE_BATCH: usize = 1000;
@@ -106,6 +107,7 @@ struct RawDocument {
     raw: Vec<u8>,
     value: Vec<u8>,
     doc: Option<Map>,
+    keys: usize,
 }
 
 struct Slots {
@@ -132,8 +134,9 @@ type Work = mpsc::Receiver<Result<Vec<RawDocument>, BoxError>>;
 
 fn decode_batch(mut docs: Vec<RawDocument>) -> Result<Vec<RawDocument>, BoxError> {
     for d in docs.iter_mut() {
-        let doc = decode_map(&d.raw).map_err(|e| Box::new(e) as BoxError)?;
+        let mut doc = decode_map(&d.raw).map_err(|e| Box::new(e) as BoxError)?;
         d.value = json::marshal(&doc)?;
+        d.keys = doc.as_mut().map_or(0, map_reference_keys);
         d.doc = doc;
         d.raw = Vec::new();
     }
@@ -193,6 +196,7 @@ pub fn restore_raw_entities(entity: &[u8], next: RawNext<'_>) -> (usize, Result<
                                 raw,
                                 value: Vec::new(),
                                 doc: None,
+                                keys: 0,
                             });
                             if batch.len() >= RAW_BATCH_DOCUMENTS || size >= RAW_BATCH_BYTES {
                                 send(&mut batch, &mut size);
@@ -218,14 +222,20 @@ pub fn restore_raw_entities(entity: &[u8], next: RawNext<'_>) -> (usize, Result<
                 .unwrap_or_else(|_| Err(crate::gocompat::errors::new("the decoder stopped")));
             let err = match res {
                 Ok(docs) if write_err.is_none() => {
-                    let written = update(|tx| {
-                        for d in &docs {
-                            tx.put_bytes(entity, &d.id, d.value.clone(), d.doc.clone())?;
+                    let mut start = 0;
+                    let mut written = Ok(());
+                    while start < docs.len() && written.is_ok() {
+                        let end = batch_end(start, docs.len(), docs.len(), |i| docs[i].keys);
+                        written = update(|tx| {
+                            for d in &docs[start..end] {
+                                tx.put_bytes(entity, &d.id, d.value.clone(), d.doc.clone())?;
+                            }
+                            Ok(())
+                        });
+                        if written.is_ok() {
+                            count += end - start;
                         }
-                        Ok(())
-                    });
-                    if written.is_ok() {
-                        count += docs.len();
+                        start = end;
                     }
                     written.err()
                 }

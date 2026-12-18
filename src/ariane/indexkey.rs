@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 
 use crate::docpath::{self, SortValue};
 use crate::gocompat::fmt::{self as gofmt, Arg};
@@ -373,7 +374,10 @@ struct Frame<'a> {
     node: u32,
 }
 
-fn walk_refs<'a>(doc: Option<&'a Value>, mut found: impl FnMut(&[u8], u32, &'a [u8], &'a [u8])) {
+fn walk_refs<'a>(
+    doc: Option<&'a Value>,
+    mut found: impl FnMut(&[u8], u32, &'a [u8], &'a [u8]) -> ControlFlow<()>,
+) {
     let Some(doc) = doc else {
         return;
     };
@@ -389,7 +393,9 @@ fn walk_refs<'a>(doc: Option<&'a Value>, mut found: impl FnMut(&[u8], u32, &'a [
                     if !path.is_empty()
                         && let Some((target, id)) = is_reference(m)
                     {
-                        found(&path, node, target, id);
+                        if found(&path, node, target, id).is_break() {
+                            return;
+                        }
                     } else {
                         stack.push(Frame {
                             children: Children::Object(m.iter()),
@@ -443,6 +449,7 @@ pub fn document_refs(doc: Option<&Value>) -> Vec<RefPath> {
             path: path.to_vec(),
             target: target.to_vec(),
         });
+        ControlFlow::Continue(())
     });
     out
 }
@@ -457,14 +464,73 @@ pub fn unique_document_refs(doc: Option<&Value>) -> Vec<RefPath> {
                 target: target.to_vec(),
             });
         }
+        ControlFlow::Continue(())
     });
     out
+}
+
+pub const MAX_REFERENCE_PATH: usize = 256;
+pub const MAX_REFERENCES: usize = 4096;
+pub const MAX_TX_REFERENCES: usize = 50_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefLimit {
+    PathTooLong,
+    TooMany,
+}
+
+pub fn limited_document_refs(doc: Option<&Value>) -> Result<Vec<RefPath>, RefLimit> {
+    bounded_document_refs(doc, MAX_REFERENCES).map(|(refs, _)| refs)
+}
+
+pub(crate) fn bounded_document_refs(
+    doc: Option<&Value>,
+    max_keys: usize,
+) -> Result<(Vec<RefPath>, usize), RefLimit> {
+    let mut out = Vec::new();
+    let mut listed: HashSet<(u32, &[u8])> = HashSet::new();
+    let mut keys: HashSet<(u32, &[u8], &[u8])> = HashSet::new();
+    let mut exceeded = None;
+    walk_refs(doc, |path, node, target, id| {
+        if path.len() > MAX_REFERENCE_PATH {
+            exceeded = Some(RefLimit::PathTooLong);
+            return ControlFlow::Break(());
+        }
+        if keys.insert((node, target, id)) && keys.len() > max_keys {
+            exceeded = Some(RefLimit::TooMany);
+            return ControlFlow::Break(());
+        }
+        if listed.insert((node, target)) {
+            out.push(RefPath {
+                path: path.to_vec(),
+                target: target.to_vec(),
+            });
+        }
+        ControlFlow::Continue(())
+    });
+
+    match exceeded {
+        Some(limit) => Err(limit),
+        None => Ok((out, keys.len())),
+    }
+}
+
+pub fn reference_keys(doc: Option<&Value>) -> usize {
+    let mut keys: HashSet<(u32, &[u8], &[u8])> = HashSet::new();
+    walk_refs(doc, |_, node, target, id| {
+        if keys.insert((node, target, id)) && keys.len() > MAX_REFERENCES {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    });
+    keys.len()
 }
 
 pub fn ref_keys(doc: Option<&Value>) -> Vec<Vec<u8>> {
     let mut keys = Vec::new();
     walk_refs(doc, |path, _, target, id| {
-        keys.push(ref_key(path, target, id))
+        keys.push(ref_key(path, target, id));
+        ControlFlow::Continue(())
     });
     keys
 }
@@ -476,6 +542,7 @@ fn unique_ref_keys(doc: Option<&Value>) -> Vec<Vec<u8>> {
         if seen.insert((node, target, id)) {
             keys.push(ref_key(path, target, id));
         }
+        ControlFlow::Continue(())
     });
     keys
 }

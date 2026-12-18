@@ -9,6 +9,7 @@ use crate::acl;
 use crate::api;
 use crate::archive::gzip;
 use crate::archive::tar::{self, TYPE_REG};
+use crate::ariane::{self, decode_map, limited_document_refs};
 use crate::cache;
 use crate::configuration::Config;
 use crate::crypto::sha256::{self, Digest};
@@ -32,7 +33,7 @@ use super::archive::{
     MANIFEST_PATH, Manifest, entity_path, hex, invalid_archive, json_text, quote, schema_path,
     text, value_text,
 };
-use super::create::{create_temp, simple_document_id};
+use super::create::{contains, create_temp, simple_document_id};
 
 const MAX_MANIFEST_SIZE: u64 = 64 << 20;
 const MAX_KEY_SIZE: u64 = 64 << 10;
@@ -54,7 +55,7 @@ struct ArchiveReader<R: Read> {
 }
 
 pub fn restore<R: Read + Seek + Send>(mut src: R) -> Result<Report, BoxError> {
-    let manifest = verify(&mut src)?;
+    let manifest = verify_restore(&mut src)?;
 
     src.seek(SeekFrom::Start(0))?;
 
@@ -62,6 +63,14 @@ pub fn restore<R: Read + Seek + Send>(mut src: R) -> Result<Report, BoxError> {
 }
 
 pub fn verify<R: Read>(src: R) -> Result<Manifest, BoxError> {
+    verify_archive(src, false)
+}
+
+pub fn verify_restore<R: Read>(src: R) -> Result<Manifest, BoxError> {
+    verify_archive(src, true)
+}
+
+fn verify_archive<R: Read>(src: R, limited: bool) -> Result<Manifest, BoxError> {
     let mut archive = open_archive(src)?;
 
     let manifest = archive.read_manifest()?;
@@ -75,6 +84,7 @@ pub fn verify<R: Read>(src: R) -> Result<Manifest, BoxError> {
             &path,
             expected,
             &manifest.checker_for(&path),
+            limited,
         )?;
     }
 
@@ -182,13 +192,21 @@ impl Manifest {
     }
 }
 
-fn run_check<R: Read>(check: &Check<'_>, r: R, path: &str) -> Result<(), BoxError> {
+fn run_check<R: Read>(check: &Check<'_>, r: R, path: &str, limited: bool) -> Result<(), BoxError> {
     match check {
         Check::Key => read_key(r).map(|_| ()),
         Check::Keys(expected) => expect_count(path, *expected, KvReader::new(r, path).count()),
-        Check::Schema(entity) => read_schema(r, path, entity).map(|_| ()),
+        Check::Schema(entity) => {
+            let schema = read_schema(r, path, entity)?;
+            if limited && let Some(err) = map_reference_limit(schema) {
+                return Err(invalid_archive(format!("{path}: {err}")));
+            }
+            Ok(())
+        }
         Check::Documents(expected) => {
-            expect_count(path, *expected, DocumentReader::new(r, path, true).count())
+            let mut documents = DocumentReader::new(r, path, true);
+            documents.limited = limited;
+            expect_count(path, *expected, documents.count())
         }
         Check::Unexpected => Err(invalid_archive(format!("unexpected file {path}"))),
     }
@@ -225,13 +243,14 @@ fn verify_entry<R: Read>(
     path: &str,
     expected_sum: &str,
     check: &Check<'_>,
+    limited: bool,
 ) -> Result<(), BoxError> {
     let mut tee = Tee {
         r,
         hash: Digest::new(),
     };
 
-    let check_err = run_check(check, &mut tee, path);
+    let check_err = run_check(check, &mut tee, path, limited);
     if let Err(err) = io::copy(&mut tee, &mut io::sink()) {
         return Err(invalid_archive(format!("{path} cannot be read: {err}")));
     }
@@ -257,7 +276,7 @@ pub fn apply<R: Read + Send>(src: R, manifest: &Manifest) -> Result<Report, BoxE
 
     security::write_key(&key)?;
 
-    match replace_data(&mut archive, manifest) {
+    match ariane::per_document_limits(|| replace_data(&mut archive, manifest)) {
         Ok(report) => {
             clear_restoring();
             Ok(report)
@@ -573,11 +592,34 @@ const ID_HASH_SIZE: usize = 16;
 
 type RawDocument = (Vec<u8>, Vec<u8>);
 
+fn may_hold_references(raw: &[u8]) -> bool {
+    contains(raw, b"@entity") || contains(raw, b"\\u")
+}
+
+fn map_reference_limit(doc: Map) -> Option<ariane::Error> {
+    let doc = Value::Object(doc);
+    limited_document_refs(Some(&doc))
+        .err()
+        .map(ariane::Error::from)
+}
+
+fn reference_limit(raw: &[u8]) -> Option<ariane::Error> {
+    if !may_hold_references(raw) {
+        return None;
+    }
+
+    let Ok(Some(doc)) = decode_map(raw) else {
+        return None;
+    };
+    map_reference_limit(doc)
+}
+
 struct DocumentReader<R> {
     decoder: Decoder<R>,
     path: String,
     line: i64,
     ids: Option<HashSet<[u8; ID_HASH_SIZE]>>,
+    limited: bool,
 }
 
 impl<R: Read> DocumentReader<R> {
@@ -587,6 +629,7 @@ impl<R: Read> DocumentReader<R> {
             path: path.to_string(),
             line: 0,
             ids: checked.then(HashSet::new),
+            limited: false,
         }
     }
 
@@ -645,6 +688,15 @@ impl<R: Read> DocumentReader<R> {
                     quote(&id)
                 )));
             }
+        }
+
+        if self.limited
+            && let Some(err) = reference_limit(&raw)
+        {
+            return Err(invalid_archive(format!(
+                "{}, document {}: {err}",
+                self.path, self.line
+            )));
         }
 
         Ok(Some((id, raw)))

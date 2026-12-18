@@ -43,19 +43,23 @@ pub use composite::{
 };
 pub use dirty::{BRAKE_FULL_PERCENT, BRAKE_LIMIT, BRAKE_PER_OP, write_brake};
 pub use engine::{
-    Doc, ERR_CLOSED, ERR_CONFLICT, ERR_DISK_FULL, ERR_ENTITY_FULL, ERR_LOCKED, ERR_WRITE_FAILED,
-    Engine, Error, FreeSpaceProbe, IndexView, KvExpiredHook, LOCK_FILE, LOG_FOLDER, MANIFEST_FILE,
-    NotAnObject, Options, SmoothingCounters, Snapshot, StopToken, is_error, open, prefix_end,
+    Doc, ERR_CLOSED, ERR_CONFLICT, ERR_DISK_FULL, ERR_ENTITY_FULL, ERR_LOCKED,
+    ERR_REFERENCE_PATH_TOO_LONG, ERR_TOO_MANY_REFERENCES, ERR_TOO_MANY_REQUEST_REFERENCES,
+    ERR_WRITE_FAILED, Engine, Error, FreeSpaceProbe, IndexView, KvExpiredHook, LOCK_FILE,
+    LOG_FOLDER, MANIFEST_FILE, NotAnObject, Options, SmoothingCounters, Snapshot, StopToken,
+    is_error, open, prefix_end,
 };
 pub use entity::{Slot, decode_doc, decode_map, decode_slot_value, encode_slot};
 pub use indexkey::{
     INDEX_BITMAP, INDEX_COMPOSITE, INDEX_FILTER, INDEX_REFS, INDEX_SEARCH, INDEX_SORT, IndexKind,
     IndexSpec, KEY_BOOL, KEY_DATE, KEY_ELEMENT, KEY_LOWER, KEY_NUMBER, KEY_PRESENT, KEY_RAW,
-    RefPath, SORT_RANK_BOOL, SORT_RANK_MISSING, SORT_RANK_NUMBER, SORT_RANK_OTHER,
-    SORT_RANK_STRING, SORT_RANK_TIME, SortInput, append_escaped, append_number, append_terminated,
-    append_time, document_refs, element_string, entry_key, extract_keys, filter_keys, is_reference,
-    key_payload, key_seq, parse_index_name, ref_key, ref_keys, ref_prefix, seq_key, sort_input,
-    sort_key, sort_value_key, sort_value_key_of, unique_document_refs, unique_keys,
+    MAX_REFERENCE_PATH, MAX_REFERENCES, MAX_TX_REFERENCES, RefLimit, RefPath, SORT_RANK_BOOL,
+    SORT_RANK_MISSING, SORT_RANK_NUMBER, SORT_RANK_OTHER, SORT_RANK_STRING, SORT_RANK_TIME,
+    SortInput, append_escaped, append_number, append_terminated, append_time, document_refs,
+    element_string, entry_key, extract_keys, filter_keys, is_reference, key_payload, key_seq,
+    limited_document_refs, parse_index_name, ref_key, ref_keys, ref_prefix, reference_keys,
+    seq_key, sort_input, sort_key, sort_value_key, sort_value_key_of, unique_document_refs,
+    unique_keys,
 };
 pub use indexmeta::{IndexState, ORIGIN_ADVISOR, ORIGIN_HOOK, ORIGIN_QUERY, index_kind_name};
 pub use kv::lower_key;
@@ -69,4 +73,4 @@ pub use trigram::{
     pattern_trigrams, posting_add, posting_each, posting_key, posting_remove, search_grams,
     search_spec,
 };
-pub use tx::{Tx, TxBytes};
+pub use tx::{Tx, TxBytes, per_document_limits};
