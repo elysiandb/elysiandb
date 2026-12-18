@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread;
+use std::thread::{self, ThreadId};
 
 use elysiandb::ariane::{
     self, Engine, INDEX_FILTER, INDEX_SEARCH, IndexSpec, LOG_FOLDER, MANIFEST_FILE, Options,
@@ -45,7 +45,7 @@ struct PageReadFs {
     held: Arc<AtomicI64>,
     reads: Arc<AtomicI64>,
     allowed: Arc<AtomicI64>,
-    holding_writes: Arc<AtomicBool>,
+    holding_writes: Arc<Mutex<Option<ThreadId>>>,
     held_writes: Arc<AtomicI64>,
 }
 
@@ -58,13 +58,17 @@ impl PageReadFs {
             held: Arc::new(AtomicI64::new(0)),
             reads: Arc::new(AtomicI64::new(0)),
             allowed: Arc::new(AtomicI64::new(-1)),
-            holding_writes: Arc::new(AtomicBool::new(false)),
+            holding_writes: Arc::new(Mutex::new(None)),
             held_writes: Arc::new(AtomicI64::new(0)),
         }
     }
 
     fn hold_checkpoint_writes(&self, on: bool) {
-        self.holding_writes.store(on, Ordering::SeqCst);
+        let free = on.then(|| thread::current().id());
+        match self.holding_writes.lock() {
+            Ok(mut g) => *g = free,
+            Err(p) => *p.into_inner() = free,
+        }
     }
 
     fn held_checkpoint_writes(&self) -> i64 {
@@ -151,8 +155,18 @@ struct PageReadFile {
     held: Arc<AtomicI64>,
     reads: Arc<AtomicI64>,
     allowed: Arc<AtomicI64>,
-    holding_writes: Arc<AtomicBool>,
+    holding_writes: Arc<Mutex<Option<ThreadId>>>,
     held_writes: Arc<AtomicI64>,
+}
+
+impl PageReadFile {
+    fn writes_held(&self) -> bool {
+        let free = match self.holding_writes.lock() {
+            Ok(g) => *g,
+            Err(p) => *p.into_inner(),
+        };
+        free.is_some_and(|id| id != thread::current().id())
+    }
 }
 
 impl File for PageReadFile {
@@ -178,14 +192,10 @@ impl File for PageReadFile {
     }
 
     fn write_at(&self, buf: &[u8], off: u64) -> (usize, Option<FsError>) {
-        if self.page
-            && self.holding_writes.load(Ordering::SeqCst)
-            && thread::current().name() == Some(CHECKPOINT_THREAD)
-        {
+        if self.page && self.writes_held() {
             self.held_writes.fetch_add(1, Ordering::SeqCst);
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-            while self.holding_writes.load(Ordering::SeqCst) && std::time::Instant::now() < deadline
-            {
+            while self.writes_held() && std::time::Instant::now() < deadline {
                 thread::sleep(std::time::Duration::from_millis(1));
             }
         }
