@@ -469,6 +469,17 @@ pub fn ref_keys(doc: Option<&Value>) -> Vec<Vec<u8>> {
     keys
 }
 
+fn unique_ref_keys(doc: Option<&Value>) -> Vec<Vec<u8>> {
+    let mut keys = Vec::new();
+    let mut seen: HashSet<(u32, &[u8], &[u8])> = HashSet::new();
+    walk_refs(doc, |path, node, target, id| {
+        if seen.insert((node, target, id)) {
+            keys.push(ref_key(path, target, id));
+        }
+    });
+    keys
+}
+
 pub fn ref_key(path: &[u8], target: &[u8], id: &[u8]) -> Vec<u8> {
     let mut b = Vec::new();
     append_terminated(&mut b, path);
@@ -493,7 +504,7 @@ pub fn extract_keys(spec: &IndexSpec, doc: Option<&Value>) -> Vec<Vec<u8>> {
     match spec.kind {
         INDEX_FILTER | INDEX_BITMAP => filter_keys(doc, &spec.field),
         INDEX_SORT => vec![sort_key(doc, &spec.field)],
-        INDEX_REFS => ref_keys(doc),
+        INDEX_REFS => unique_ref_keys(doc),
         _ => Vec::new(),
     }
 }

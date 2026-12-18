@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::thread;
 
 use elysiandb::ariane::{
-    self, Engine, INDEX_REFS, IndexSpec, Options, RefPath, decode_map, document_refs, is_reference,
-    ref_key, ref_keys, unique_document_refs,
+    self, Engine, INDEX_REFS, IndexSpec, Options, RefPath, decode_map, document_refs, extract_keys,
+    is_reference, ref_key, ref_keys, unique_document_refs, unique_keys,
 };
 use elysiandb::gocompat::json::{Map, Value};
 use elysiandb::journal;
@@ -410,4 +410,38 @@ fn test_published_reference_paths_match_a_plain_walk() {
     if let Err(err) = e.close() {
         panic!("cannot close the engine: {err}");
     }
+}
+
+#[test]
+fn test_reference_index_keys_match_a_plain_walk_on_varied_documents() {
+    let spec = IndexSpec::new(INDEX_REFS, b"".as_slice());
+    let mut rng = Rng(13);
+    let mut keys = 0usize;
+    for round in 0..4000 {
+        let doc = random_document(&mut rng, round % 2 == 1);
+        let plain: Vec<Vec<u8>> = plain_walk(&doc)
+            .iter()
+            .map(|(p, t, i)| ref_key(p, t, i))
+            .collect();
+        let extracted = extract_keys(&spec, Some(&doc));
+        assert!(extracted.len() <= plain.len(), "round {round}");
+        let expected = unique_keys(plain);
+        keys += expected.len();
+        assert_eq!(unique_keys(extracted), expected, "round {round}");
+    }
+    assert!(
+        keys > 1000,
+        "the documents held too few references ({keys})"
+    );
+}
+
+#[test]
+fn test_building_the_reference_index_over_repeated_references_uses_bounded_memory() {
+    let _serial = crate::serial();
+    let control = index_peak(&wide_references_body(1));
+    assert_in_proportion(
+        "repeated references",
+        index_peak(&wide_references_body(LONG_KEY)),
+        control,
+    );
 }
