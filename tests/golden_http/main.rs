@@ -345,9 +345,9 @@ fn test_server_level_cases_replay_the_go_corpus() {
 #[test]
 fn test_normalizer_matches_the_generator_rules() {
     let mut n = normalize::Normalizer::new("/data/x", "/tmp");
-    let raw = b"HTTP/1.1 200 OK\r\nServer: ElysianDB\r\nDate: Mon, 23 Nov 2026 12:38:06 GMT\r\nContent-Type: application/json\r\nContent-Length: 157\r\nX-Request-Id: 0a1b2c3d-1z\r\nX-Elysian-Version: golden\r\nSet-Cookie: edb_session=deadbeef; path=/\r\n\r\n{\"id\":\"123e4567-e89b-12d3-a456-426614174000\",\"tx\":\"20261123133203.346387000\",\"at\":\"2026-11-23T12:38:06.123+01:00\",\"p\":\"/data/x/f\",\"version\":\"1.2\"}";
+    let raw = b"HTTP/1.1 200 OK\r\nServer: ElysianDB\r\nDate: Mon, 23 Nov 2026 12:38:06 GMT\r\nContent-Type: application/json\r\nContent-Length: 177\r\nX-Request-Id: 0a1b2c3d-1z\r\nX-Elysian-Version: golden\r\nSet-Cookie: edb_session=deadbeef; path=/\r\n\r\n{\"id\":\"123e4567-e89b-12d3-a456-426614174000\",\"transaction_id\":\"0123456789abcdef0123456789abcdef\",\"at\":\"2026-11-23T12:38:06.123+01:00\",\"p\":\"/data/x/f\",\"version\":\"1.2\"}";
     let got = n.normalize(raw, false, "exact");
-    let want = "HTTP/1.1 200 OK\r\nServer: ElysianDB\r\nDate: <DATE>\r\nContent-Type: application/json\r\nContent-Length: <LEN>\r\nX-Request-Id: <RID>\r\nX-Elysian-Version: <VER>\r\nSet-Cookie: edb_session=<SID>; path=/\r\n\r\n{\"id\":\"<UUID:1>\",\"tx\":\"<TXID:1>\",\"at\":\"<TIME>\",\"p\":\"<DATA>/f\",\"version\":\"<VER>\"}";
+    let want = "HTTP/1.1 200 OK\r\nServer: ElysianDB\r\nDate: <DATE>\r\nContent-Type: application/json\r\nContent-Length: <LEN>\r\nX-Request-Id: <RID>\r\nX-Elysian-Version: <VER>\r\nSet-Cookie: edb_session=<SID>; path=/\r\n\r\n{\"id\":\"<UUID:1>\",\"transaction_id\":\"<TXID:1>\",\"at\":\"<TIME>\",\"p\":\"<DATA>/f\",\"version\":\"<VER>\"}";
     assert_eq!(String::from_utf8_lossy(&got), want);
 
     let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\n{\"a\r\n4\r\n\":1}\r\n0\r\n\r\n";
