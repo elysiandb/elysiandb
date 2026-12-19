@@ -25,6 +25,7 @@ fn configure(folder: &Path) {
     let mut cfg = Config::default();
     cfg.store.folder = folder.to_string_lossy().into_owned();
     cfg.store.shards = 4;
+    cfg.store.durability = "write".to_string();
     globals::set_config(Some(Arc::new(cfg)));
 }
 

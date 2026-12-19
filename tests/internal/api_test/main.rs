@@ -62,6 +62,7 @@ pub fn init_test_store() -> TestStore {
         store: StoreConfig {
             folder: dir.path().to_string_lossy().into_owned(),
             shards: 8,
+            durability: "write".to_string(),
             ..StoreConfig::default()
         },
         stats: StatsConfig { enabled: false },
