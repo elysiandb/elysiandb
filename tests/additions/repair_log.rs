@@ -33,6 +33,7 @@ struct PagesFs {
     reads: Arc<AtomicI64>,
     allowed: Arc<AtomicI64>,
     kill: Arc<AtomicBool>,
+    manifest_unreadable: Arc<AtomicBool>,
 }
 
 impl PagesFs {
@@ -46,6 +47,7 @@ impl PagesFs {
             reads: Arc::new(AtomicI64::new(0)),
             allowed: Arc::new(AtomicI64::new(-1)),
             kill: Arc::new(AtomicBool::new(false)),
+            manifest_unreadable: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -82,6 +84,7 @@ impl Fs for PagesFs {
         Ok(Arc::new(PagesFile {
             file,
             page: is_page_segment(path),
+            manifest: path.file_name().is_some_and(|n| n == ariane::MANIFEST_FILE),
             fs: self.clone(),
         }))
     }
@@ -110,6 +113,7 @@ impl Fs for PagesFs {
 struct PagesFile {
     file: Arc<dyn File>,
     page: bool,
+    manifest: bool,
     fs: PagesFs,
 }
 
@@ -121,6 +125,12 @@ fn kill_self() {
 
 impl File for PagesFile {
     fn read_at(&self, buf: &mut [u8], off: u64) -> (usize, Option<FsError>) {
+        if self.manifest && self.fs.manifest_unreadable.load(Ordering::SeqCst) {
+            return (
+                0,
+                Some(FsError::bare(io::Error::other("manifest read refused"))),
+            );
+        }
         if self.page {
             let done = self.fs.reads.fetch_add(1, Ordering::SeqCst);
             let allowed = self.fs.allowed.load(Ordering::SeqCst);
@@ -1468,37 +1478,51 @@ fn test_repair_refuses_after_falling_back_to_the_previous_checkpoint() {
     let last = batches(dir.path(), &fs);
     let target = [(last[0].0, last[0].1)];
     let manifest = manifest_backup(dir.path());
-    if let Err(err) = std::fs::write(dir.path().join(ariane::MANIFEST_FILE), b"{}") {
-        panic!("{err}");
+    let path = dir.path().join(ariane::MANIFEST_FILE);
+
+    for case in ["invalid", "missing", "unreadable"] {
+        match case {
+            "invalid" => {
+                if let Err(err) = std::fs::write(&path, b"{}") {
+                    panic!("{err}");
+                }
+            }
+            "missing" => {
+                if let Err(err) = std::fs::remove_file(&path) {
+                    panic!("{err}");
+                }
+            }
+            _ => fs.manifest_unreadable.store(true, Ordering::SeqCst),
+        }
+        let before = folder_state(dir.path());
+
+        let (code, text) = check(dir.path(), &fs);
+        assert_eq!(code, cmd::EXIT_DONE, "{case}: {text}");
+        assert!(
+            text.contains("The last checkpoint cannot be read: the start replays the log from the previous one."),
+            "{case}: {text}"
+        );
+
+        let (code, text) = skip(dir.path(), &fs, &target, &answers(&target));
+        assert_eq!(code, cmd::EXIT_REFUSED, "{case}: {text}");
+        assert!(
+            text.contains(
+                "The last checkpoint cannot be read and the replay starts from the previous one"
+            ),
+            "{case}: {text}"
+        );
+        assert!(!text.contains("Type "), "{case}: {text}");
+        assert!(
+            folder_state(dir.path()) == before,
+            "{case}: a refused repair changed the data folder"
+        );
+
+        fs.manifest_unreadable.store(false, Ordering::SeqCst);
+        if let Err(err) = std::fs::write(&path, &manifest) {
+            panic!("{err}");
+        }
     }
-    let before = folder_state(dir.path());
 
-    let (code, text) = check(dir.path(), &fs);
-    assert_eq!(code, cmd::EXIT_DONE, "{text}");
-    assert!(
-        text.contains(
-            "The last checkpoint cannot be read: the start replays the log from the previous one."
-        ),
-        "{text}"
-    );
-
-    let (code, text) = skip(dir.path(), &fs, &target, &answers(&target));
-    assert_eq!(code, cmd::EXIT_REFUSED, "{text}");
-    assert!(
-        text.contains(
-            "The last checkpoint cannot be read and the replay starts from the previous one"
-        ),
-        "{text}"
-    );
-    assert!(!text.contains("Type "), "{text}");
-    assert!(
-        folder_state(dir.path()) == before,
-        "a refused repair changed the data folder"
-    );
-
-    if let Err(err) = std::fs::write(dir.path().join(ariane::MANIFEST_FILE), manifest) {
-        panic!("{err}");
-    }
     let (code, text) = skip(dir.path(), &fs, &target, &answers(&target));
     assert_eq!(code, cmd::EXIT_DONE, "{text}");
 }
