@@ -88,7 +88,7 @@ pub fn run_restore<S: AsRef<[u8]>>(args: &[S], input: &mut dyn Read) -> Result<R
     let path = Path::new(OsStr::from_bytes(file));
     let mut f = File::open(path).map_err(|e| FsError::new("open", path, e))?;
 
-    let manifest = backup::verify(&mut f)?;
+    let manifest = backup::verify_restore(&mut f)?;
 
     if !force && !confirm_restore(input) {
         return Err(Box::new(ERR_RESTORE_ABORTED));

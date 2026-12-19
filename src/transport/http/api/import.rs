@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use crate::acl;
-use crate::api::NULL_DOCUMENT_PANIC;
+use crate::api::{self, NULL_DOCUMENT_PANIC};
 use crate::engine;
 use crate::gocompat::json::{self, Map, RawMessage};
 use crate::hook;
@@ -54,7 +54,8 @@ pub fn import_controller(ctx: &mut RequestCtx) {
         }
     }
 
-    let rejected = engine::validate_import(&dump);
+    let mut rejected = engine::validate_import(&dump);
+    rejected.extend(api::import_reference_rejections(&dump));
     if !rejected.is_empty() {
         send_import_response(
             ctx,
