@@ -552,3 +552,133 @@ fn transaction_commit_purges_cache() {
         );
     }
 }
+
+fn grant_tags(username: &str, permissions: &[Permission]) {
+    let mut perms = acl::new_permissions();
+    for p in permissions {
+        perms[*p as usize] = true;
+    }
+    let a = Acl {
+        username: username.as_bytes().to_vec(),
+        entity: b"tags".to_vec(),
+        permissions: perms,
+    };
+    api::write_entity(acl::ACL_ENTITY.as_bytes(), &mut a.to_data_map());
+}
+
+fn setup_nested() -> Store {
+    let store = setup_ownership();
+
+    for (id, owner) in [("t-alice", "alice"), ("t-bob", "bob")] {
+        api::write_entity(
+            b"tags",
+            &mut doc(&format!(
+                r#"{{"id":"{id}","name":"{owner}","{}":"{owner}"}}"#,
+                acl::USERNAME_FIELD
+            )),
+        );
+    }
+
+    grant_tags("alice", &[Permission::Create, Permission::OwningUpdate]);
+    grant_tags("bob", &[]);
+
+    store
+}
+
+fn stored_tag(id: &str) -> Option<Map> {
+    api::read_entity_by_id(b"tags", id.as_bytes())
+}
+
+fn assert_tag(id: &str, owner: &str, name: &str) {
+    let stored = stored_tag(id).unwrap_or_default();
+    if text_field(&stored, acl::USERNAME_FIELD).as_deref() != Some(owner)
+        || text_field(&stored, "name").as_deref() != Some(name)
+    {
+        panic!("unexpected tag {id}: {stored:?}");
+    }
+}
+
+#[test]
+fn transaction_nested_document_needs_access() {
+    let _s = setup_nested();
+
+    let tx_id = begin();
+
+    let ctx = tx_write_note(
+        "alice",
+        &tx_id,
+        r#"{"id":"2","tag":{"@entity":"tags","id":"t-bob","name":"changed"}}"#,
+    );
+    if status(&ctx) != STATUS_FORBIDDEN {
+        panic!("expected 403, got {}", status(&ctx));
+    }
+
+    let ctx = tx_update_note(
+        "alice",
+        &tx_id,
+        "1",
+        r#"{"title":"v2","tag":{"@entity":"tags","id":"t-bob","name":"changed"}}"#,
+    );
+    if status(&ctx) != STATUS_FORBIDDEN {
+        panic!("expected 403, got {}", status(&ctx));
+    }
+
+    let ctx = tx_write_note(
+        "bob",
+        &tx_id,
+        r#"{"id":"3","tag":{"@entity":"tags","id":"t-new","name":"x"}}"#,
+    );
+    if status(&ctx) != STATUS_FORBIDDEN {
+        panic!("expected 403, got {}", status(&ctx));
+    }
+
+    commit(&tx_id);
+
+    if api::read_entity_by_id(b"notes", b"2").is_some()
+        || api::read_entity_by_id(b"notes", b"3").is_some()
+        || stored_tag("t-new").is_some()
+    {
+        panic!("a refused operation was written");
+    }
+    if text_field(&stored_note("1"), "title").as_deref() != Some("alice") {
+        panic!("note was modified: {:?}", stored_note("1"));
+    }
+    assert_tag("t-bob", "bob", "bob");
+}
+
+#[test]
+fn transaction_server_keeps_owner_of_nested_document() {
+    let _s = setup_nested();
+
+    let tx_id = begin();
+
+    let ctx = tx_write_note(
+        "alice",
+        &tx_id,
+        &format!(
+            r#"{{"id":"2","tag":{{"@entity":"tags","id":"t-new","name":"x","{}":"bob"}}}}"#,
+            acl::USERNAME_FIELD
+        ),
+    );
+    if status(&ctx) != 200 {
+        panic!("expected 200, got {}", status(&ctx));
+    }
+
+    let ctx = tx_update_note(
+        "alice",
+        &tx_id,
+        "1",
+        &format!(
+            r#"{{"tag":{{"@entity":"tags","id":"t-alice","name":"v2","{}":"bob"}}}}"#,
+            acl::USERNAME_FIELD
+        ),
+    );
+    if status(&ctx) != 200 {
+        panic!("expected 200, got {}", status(&ctx));
+    }
+
+    commit(&tx_id);
+
+    assert_tag("t-new", "alice", "x");
+    assert_tag("t-alice", "alice", "v2");
+}

@@ -60,6 +60,8 @@ pub use storage::{
     is_core_entity_type, list_entities, list_entities_guarded, list_entity_types,
     list_public_entity_types, new_import_rejection, note_write_failure, paginate,
     read_entity_by_id, read_entity_bytes_by_id, take_write_failure, update_entity_by_id,
-    update_entity_schema, update_list_of_entities, validate_import, write_entity,
-    write_entity_bytes, write_list_of_entities, write_list_of_entities_bytes,
+    update_entity_by_id_as, update_entity_schema, update_list_of_entities,
+    update_list_of_entities_as, validate_import, write_entity, write_entity_bytes,
+    write_entity_bytes_as, write_list_of_entities, write_list_of_entities_bytes,
+    write_list_of_entities_bytes_as,
 };
