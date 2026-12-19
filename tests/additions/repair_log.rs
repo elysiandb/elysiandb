@@ -1295,3 +1295,65 @@ fn test_a_repair_cut_at_any_step_leaves_the_folder_before_or_after() {
     }
     assert!(cuts > 0, "no cut left the folder as it was");
 }
+
+#[test]
+fn test_other_commands_keep_the_configuration_line_with_the_worker_variable() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let folder = dir.path().join("data");
+    let config = write_config(dir.path(), &folder);
+
+    let out = match Command::new(env!("CARGO_BIN_EXE_elysiandb"))
+        .arg("--config")
+        .arg(&config)
+        .arg("help")
+        .env("ELYSIANDB_REPAIR_LOG_CHECK", "1")
+        .stdin(Stdio::null())
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) => panic!("cannot run the binary: {err}"),
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(text.matches("configuration loaded").count(), 1, "{text}");
+
+    let mut server = match Command::new(env!("CARGO_BIN_EXE_elysiandb"))
+        .arg("--config")
+        .arg(&config)
+        .arg("server")
+        .env("ELYSIANDB_REPAIR_LOG_CHECK", "1")
+        .env("ELYSIANDB_ADMIN_PASSWORD", "repair-log-test-password")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) => panic!("cannot run the server: {err}"),
+    };
+    let stdout = server
+        .stdout
+        .take()
+        .unwrap_or_else(|| panic!("the server has no output"));
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let mut reader = io::BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match io::BufRead::read_line(&mut reader, &mut line) {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {
+                    if line.contains("configuration loaded") {
+                        let _ = tx.send(());
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    let seen = rx.recv_timeout(std::time::Duration::from_secs(60)).is_ok();
+    let _ = server.kill();
+    let _ = server.wait();
+    assert!(seen, "the server did not log its configuration");
+}

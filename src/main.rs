@@ -154,11 +154,15 @@ fn run() {
     }
 
     globals::set_config(Some(Arc::new(cfg)));
-    if !cmd::is_check_worker() {
+    let args = flags.args().to_vec();
+    let check_worker = args
+        .first()
+        .is_some_and(|a| a == cmd::REPAIR_LOG_COMMAND.as_bytes())
+        && cmd::is_check_worker();
+    if !check_worker {
         boot::log_configuration(&config_filename);
     }
 
-    let args = flags.args().to_vec();
     cmd::set_flag_args(args.clone());
     if cmd::opens_storage(&args) {
         boot::refuse_after_interrupted_restore();
