@@ -34,6 +34,7 @@ struct PagesFs {
     allowed: Arc<AtomicI64>,
     kill: Arc<AtomicBool>,
     manifest_unreadable: Arc<AtomicBool>,
+    log_syncs_before_failure: Arc<AtomicI64>,
 }
 
 impl PagesFs {
@@ -48,6 +49,7 @@ impl PagesFs {
             allowed: Arc::new(AtomicI64::new(-1)),
             kill: Arc::new(AtomicBool::new(false)),
             manifest_unreadable: Arc::new(AtomicBool::new(false)),
+            log_syncs_before_failure: Arc::new(AtomicI64::new(-1)),
         }
     }
 
@@ -106,6 +108,21 @@ impl Fs for PagesFs {
     }
 
     fn sync_dir(&self, path: &Path) -> Result<(), FsError> {
+        if path.file_name().is_some_and(|n| n == LOG_FOLDER) {
+            let left = self.log_syncs_before_failure.load(Ordering::SeqCst);
+            if left == 0 {
+                self.log_syncs_before_failure.store(-1, Ordering::SeqCst);
+                return Err(FsError::new(
+                    "sync",
+                    path,
+                    io::Error::from_raw_os_error(libc::EIO),
+                ));
+            }
+            if left > 0 {
+                self.log_syncs_before_failure
+                    .store(left - 1, Ordering::SeqCst);
+            }
+        }
         self.inner.sync_dir(path)
     }
 }
@@ -1759,6 +1776,61 @@ fn test_repair_handles_entity_creation_and_removal() {
         let e = open(dir.path(), &fs);
         assert!(e.type_exists(gone));
         assert_eq!(body_in(&e, gone, "g0").as_deref(), Some("first"));
+        close(e);
+    }
+}
+
+#[test]
+fn test_a_repair_stopped_by_a_folder_sync_error_completes_when_run_again() {
+    let _serial = crate::serial();
+    for (syncs_before, recorded) in [(1i64, true), (0i64, false)] {
+        let dir = TempDir::new();
+        let fs = PagesFs::new();
+        let restore_reads = seed_around(dir.path(), &fs, 1);
+        let failing = batches(dir.path(), &fs)[1];
+        let target = [(failing.0, failing.1)];
+        let log = dir.path().join(LOG_FOLDER);
+        let list = log.join(journal::SKIPPED_FILE);
+        let copy = log.join(journal::copy_name(failing.0, failing.1));
+
+        fs.fail_reads_after(restore_reads);
+        fs.log_syncs_before_failure
+            .store(syncs_before, Ordering::SeqCst);
+        let (code, text) = skip(dir.path(), &fs, &target, &answers(&target));
+        fs.log_syncs_before_failure.store(-1, Ordering::SeqCst);
+        assert_eq!(code, cmd::EXIT_ERROR, "{syncs_before}: {text}");
+        assert!(
+            text.contains("The repair failed: "),
+            "{syncs_before}: {text}"
+        );
+        assert!(copy.exists(), "{syncs_before}: the copy is missing");
+        assert_eq!(list.exists(), recorded, "{syncs_before}");
+
+        fs.fail_reads_after(restore_reads);
+        let (code, text) = skip(dir.path(), &fs, &target, &answers(&target));
+        assert_eq!(code, cmd::EXIT_DONE, "{syncs_before}: {text}");
+        if recorded {
+            assert!(
+                text.contains(&format!(
+                    "Batch lsn {} to {} is already skipped.",
+                    failing.0, failing.1
+                )),
+                "{text}"
+            );
+        } else {
+            assert!(
+                text.contains(&format!("Batch lsn {} to {} skipped", failing.0, failing.1)),
+                "{text}"
+            );
+        }
+        let entries = journal::read_skipped(&OsFs, &log).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(entries.len(), 1, "{syncs_before}");
+
+        fs.fail_reads_after(restore_reads);
+        let e = open(dir.path(), &fs);
+        fs.fail_reads_after(-1);
+        assert_eq!(body_of(&e, &id_of(DOCS - 1)).as_deref(), Some("first"));
+        assert_eq!(body_in(&e, LATER, "l2").as_deref(), Some("kept-later"));
         close(e);
     }
 }
