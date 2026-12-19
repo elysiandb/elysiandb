@@ -526,12 +526,12 @@ pub fn put_key_value_with_expiration(
     store_key_value(key, value, expires_at, expires_at <= 0)
 }
 
-pub struct KeyWrite {
+pub(crate) struct KeyWrite {
     engine: Arc<Engine>,
     ticket: journal::Ticket,
 }
 
-pub fn put_key_value_deferred(
+pub(crate) fn put_key_value_deferred(
     key: &[u8],
     value: &[u8],
     expires_at: i64,
@@ -539,7 +539,7 @@ pub fn put_key_value_deferred(
     stage_key_value(key, value, expires_at, expires_at <= 0)
 }
 
-pub fn wait_key_value(w: &KeyWrite) -> Result<(), BoxError> {
+pub(crate) fn wait_key_value(w: &KeyWrite) -> Result<(), BoxError> {
     w.engine.wait_durable(&w.ticket)
 }
 
