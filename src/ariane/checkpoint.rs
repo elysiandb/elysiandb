@@ -541,6 +541,10 @@ impl SegmentCache {
     }
 }
 
+fn reason(name: &str, err: &dyn fmt::Display) -> String {
+    format!("{}: {}", name, err)
+}
+
 impl Engine {
     pub(crate) fn check_manifest(&self, m: &Manifest) -> Result<(), BoxError> {
         if m.format != MANIFEST_FORMAT_PAGES {
@@ -570,12 +574,13 @@ impl Engine {
     }
 
     pub(crate) fn choose_manifest(&self) -> Result<Chosen, BoxError> {
-        let stored = self.ckpt.lock().manifests.stored()?;
+        let scanned = self.ckpt.lock().manifests.scan()?;
+        let stored = scanned.stored;
 
         let mut chosen: Option<Arc<Manifest>> = None;
         let mut previous: Option<Arc<Manifest>> = None;
         let mut reasons: Vec<String> = Vec::new();
-        for (i, sm) in stored.iter().enumerate() {
+        for sm in &stored {
             let mut parsed = parse_manifest(&sm.data);
             if chosen.is_none()
                 && let Ok(m) = &parsed
@@ -587,7 +592,7 @@ impl Engine {
             let m = match parsed {
                 Ok(m) => m,
                 Err(err) => {
-                    reasons.push(format!("{}: {}", sm.name, err));
+                    reasons.push(reason(sm.name, &err));
                     continue;
                 }
             };
@@ -596,10 +601,17 @@ impl Engine {
                 None => {
                     chosen = Some(Arc::new(m));
                     self.ckpt.lock().manifests.adopt(&sm.data);
-                    if i > 0 {
+                    if sm.name == durable::PREVIOUS_MANIFEST
+                        && let Some(why) = scanned
+                            .skipped
+                            .iter()
+                            .find(|(name, _)| *name == durable::MANIFEST_FILE)
+                            .map(|(name, err)| reason(name, err))
+                            .or_else(|| reasons.first().cloned())
+                    {
                         ENGINE_LOG.warn(
                             "the last checkpoint is unreadable, the previous one is used",
-                            crate::kv!["reason" => reasons[0].as_str()],
+                            crate::kv!["reason" => why.as_str()],
                         );
                     }
                 }
