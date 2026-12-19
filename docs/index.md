@@ -746,7 +746,7 @@ When the log is synced before the answer, concurrent writers share one sync, whi
 
 Every batch of the log has a checksum and its position, every page has a checksum, and `MANIFEST` is written whole under a new name with the previous one kept in `MANIFEST.prev`. So:
 
-* a torn or truncated end of log is dropped at the next start and logged at `WARN`: those writes were never acknowledged, unless `store.durability: write` is set;
+* a torn or truncated end of log is dropped at the next start and logged at `WARN`: those writes were never acknowledged, unless `store.durability: write` is set, or `store.crashRecovery.enabled` is off without `store.durability: fsync`;
 * damage before the end of the log stops the replay there, since what follows may depend on it: the rest of the segment is kept in `<segment>.tail.damaged`, the following segments are renamed `<segment>.damaged`, an `ERROR` is logged and the server starts with what comes before. Keep these files for analysis, and restore a backup if the lost writes matter;
 * a partly written page or an interrupted checkpoint is never read as valid: the start falls back on the previous complete checkpoint, or on the log.
 
