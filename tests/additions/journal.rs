@@ -1097,6 +1097,15 @@ fn journal_bounds_the_bytes_it_holds() {
 }
 
 fn storage_on(fs: &FaultyFs, recovers: bool) -> (crate::hook::Setup, PreviousHooks) {
+    storage_with(fs, recovers, "write")
+}
+
+fn storage_with(
+    fs: &FaultyFs,
+    recovers: bool,
+    durability: &str,
+) -> (crate::hook::Setup, PreviousHooks) {
+    let durability = durability.to_string();
     let previous = storage::hooks();
     let setup = crate::hook::setup_with(|cfg| {
         let mut hooks = previous.clone();
@@ -1106,7 +1115,7 @@ fn storage_on(fs: &FaultyFs, recovers: bool) -> (crate::hook::Setup, PreviousHoo
         cfg.api.schema.enabled = false;
         cfg.security.authentication.enabled = false;
         cfg.store.crash_recovery.enabled = Some(recovers);
-        cfg.store.durability = "write".to_string();
+        cfg.store.durability = durability;
     });
     (setup, PreviousHooks(previous))
 }
@@ -1154,6 +1163,37 @@ fn shutdown_reports_a_log_error_without_flushing() {
     let res = shut_down(Duration::from_secs(8));
     fs.st.failing.store(false, Ordering::SeqCst);
     assert_ne!(res, Ok(true), "expected the shutdown to report an error");
+}
+
+#[test]
+fn shutdown_with_synced_writes_has_nothing_to_flush_while_the_log_sync_hangs() {
+    let fs = FaultyFs::new();
+    let (_setup, _hooks) = storage_with(&fs, true, "");
+    storage::put_key_value(b"k", b"v").unwrap_or_else(|err| panic!("{err}"));
+
+    fs.st.sync_hold.store(true, Ordering::SeqCst);
+    let res = shut_down(Duration::from_millis(300));
+    fs.st.sync_release.store(true, Ordering::SeqCst);
+    assert_eq!(res, Ok(true), "a synced write left something to flush");
+    assert_logged(&log_folder(), &["k"]);
+}
+
+#[test]
+fn shutdown_during_a_log_error_keeps_every_synced_write() {
+    let fs = FaultyFs::new();
+    let (_setup, _hooks) = storage_with(&fs, true, "");
+    storage::put_key_value(b"k", b"v").unwrap_or_else(|err| panic!("{err}"));
+
+    fs.st.failing.store(true, Ordering::SeqCst);
+    let refused = storage::put_key_value(b"refused", b"v");
+    let res = shut_down(Duration::from_secs(8));
+    fs.st.failing.store(false, Ordering::SeqCst);
+    assert!(
+        refused.is_err(),
+        "a write was confirmed during the log error"
+    );
+    assert!(res.is_err(), "the shutdown hid the log error: {res:?}");
+    assert_logged(&log_folder(), &["k"]);
 }
 
 #[test]
