@@ -22,6 +22,7 @@ pub(crate) enum Stage {
 pub(crate) enum SizeLine {
     #[default]
     Digits,
+    Space,
     Extension,
     Feed,
     Data {
@@ -135,7 +136,7 @@ impl Chunks {
                         if self.digits == 0 {
                             return Verdict::Go;
                         }
-                        self.line = SizeLine::Extension;
+                        self.line = SizeLine::Space;
                         continue;
                     }
                     if self.digits >= MAX_HEX_INT_CHARS {
@@ -146,6 +147,24 @@ impl Chunks {
                     i += 1;
                     self.at = i;
                 }
+                SizeLine::Space => match self.byte(buf, i) {
+                    None => return Verdict::More,
+                    Some(b' ' | b'\t') => {
+                        i += 1;
+                        self.at = i;
+                    }
+                    Some(b';') => {
+                        i += 1;
+                        self.at = i;
+                        self.line = SizeLine::Extension;
+                    }
+                    Some(b'\r') => {
+                        i += 1;
+                        self.at = i;
+                        self.line = SizeLine::Feed;
+                    }
+                    Some(_) => return Verdict::Go,
+                },
                 SizeLine::Extension => match self.byte(buf, i) {
                     None => return Verdict::More,
                     Some(b'\r') => {
@@ -311,12 +330,18 @@ mod tests {
                 digits += 1;
                 i += 1;
             }
+            let mut extension = false;
             loop {
                 match buf.get(i) {
                     None => return Verdict::More,
                     Some(b'\r') => break,
                     Some(b'\n') => return Verdict::Go,
-                    Some(_) => i += 1,
+                    Some(&c) if extension || c == b' ' || c == b'\t' => i += 1,
+                    Some(b';') => {
+                        extension = true;
+                        i += 1;
+                    }
+                    Some(_) => return Verdict::Go,
                 }
             }
             i += 1;
@@ -409,6 +434,19 @@ mod tests {
             ),
             (message(b"5\r\nhello\r\n3\r\nab"), big, Verdict::More),
             (message(b"5;a=b"), big, Verdict::More),
+            (message(b"5 \t"), big, Verdict::More),
+            (message(b"5 ;a"), big, Verdict::More),
+            (
+                message(b"5 \r\nhello\r\n5\t;a=\"x y\"\r\nhello\r\n0 ;z\r\n\r\n"),
+                big,
+                Verdict::Go,
+            ),
+            (message(b"5xyz"), big, Verdict::Go),
+            (message(b"5-1"), big, Verdict::Go),
+            (message(b"5\0"), big, Verdict::Go),
+            (message(b"5 x"), big, Verdict::Go),
+            (message(b"0x5"), big, Verdict::Go),
+            (message(b"5\r\nhello\r\n0xyz"), big, Verdict::Go),
             (message(b"5\r\nhelloXX0\r\n\r\n"), big, Verdict::Go),
             (message(b"5;a\nhello\r\n0\r\n\r\n"), big, Verdict::Go),
             (message(b"\r\n"), big, Verdict::Go),

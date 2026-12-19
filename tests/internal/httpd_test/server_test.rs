@@ -1528,3 +1528,41 @@ fn test_chunked_trailer_lines_are_read_as_sent() {
     assert_eq!(got, BAD_REQUEST);
     assert!(closed);
 }
+
+fn chunked_post(size_line: &str, rest: &str, then: &[u8]) -> Vec<u8> {
+    [
+        format!(
+            "POST /c HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n{size_line}\r\n{rest}"
+        )
+        .as_bytes(),
+        then,
+    ]
+    .concat()
+}
+
+#[test]
+fn test_a_chunk_size_followed_by_other_text_is_refused() {
+    let _g = serial();
+    let _logs = LogCapture::start();
+    let ts = server();
+    for line in ["5xyz", "5-1", "5\0", "5 x", "5 5", "0x5", "5;a\nb"] {
+        let raw = chunked_post(line, "hello\r\n0\r\n\r\n", NEXT);
+        let (got, closed) = served_then_closed(&ts, &raw);
+        assert_eq!(got, BAD_REQUEST, "{line:?}");
+        assert!(closed, "{line:?}");
+    }
+    let raw = chunked_post("5", "hello\r\n0xyz\r\n\r\n", NEXT);
+    let (got, closed) = served_then_closed(&ts, &raw);
+    assert_eq!(got, BAD_REQUEST);
+    assert!(closed);
+
+    let served = [hello_answer("").as_str(), LAST_ANSWER].concat();
+    for line in ["5", "5 ", "5 ;a=b", "5\t;a", "5;a=\"x y\"", "5 ; a"] {
+        for last in ["0", "0 ", "0;z", "0 \t; z"] {
+            let raw = chunked_post(line, &format!("hello\r\n{last}\r\n\r\n"), LAST);
+            let (got, closed) = served_then_closed(&ts, &raw);
+            assert_eq!(got, served, "{line:?} {last:?}");
+            assert!(closed, "{line:?} {last:?}");
+        }
+    }
+}
