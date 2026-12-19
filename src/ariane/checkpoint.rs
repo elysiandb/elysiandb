@@ -601,9 +601,11 @@ impl Engine {
                             "the last checkpoint is unreadable, the previous one is used",
                             crate::kv!["reason" => reasons[0].as_str()],
                         );
-                        if let Some(h) = &self.opts.on_replay_batch {
-                            h(super::engine::ReplayEvent::PreviousCheckpoint);
-                        }
+                    }
+                    if sm.name == durable::PREVIOUS_MANIFEST
+                        && let Some(h) = &self.opts.on_replay_batch
+                    {
+                        h(super::engine::ReplayEvent::PreviousCheckpoint);
                     }
                 }
                 Some(c) => {
