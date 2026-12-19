@@ -701,6 +701,10 @@ fn decide_and_write(
         return EXIT_REFUSED;
     }
     if targets.is_empty() {
+        if let Err(err) = base.sync_dir(log_dir) {
+            out(format!("{RED}The repair failed: {err}{RESET}\n").as_bytes());
+            return EXIT_ERROR;
+        }
         return EXIT_DONE;
     }
 

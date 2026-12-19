@@ -35,6 +35,7 @@ struct PagesFs {
     kill: Arc<AtomicBool>,
     manifest_unreadable: Arc<AtomicBool>,
     log_syncs_before_failure: Arc<AtomicI64>,
+    log_syncs: Arc<AtomicI64>,
 }
 
 impl PagesFs {
@@ -50,6 +51,7 @@ impl PagesFs {
             kill: Arc::new(AtomicBool::new(false)),
             manifest_unreadable: Arc::new(AtomicBool::new(false)),
             log_syncs_before_failure: Arc::new(AtomicI64::new(-1)),
+            log_syncs: Arc::new(AtomicI64::new(0)),
         }
     }
 
@@ -109,6 +111,7 @@ impl Fs for PagesFs {
 
     fn sync_dir(&self, path: &Path) -> Result<(), FsError> {
         if path.file_name().is_some_and(|n| n == LOG_FOLDER) {
+            self.log_syncs.fetch_add(1, Ordering::SeqCst);
             let left = self.log_syncs_before_failure.load(Ordering::SeqCst);
             if left == 0 {
                 self.log_syncs_before_failure.store(-1, Ordering::SeqCst);
@@ -1806,9 +1809,24 @@ fn test_a_repair_stopped_by_a_folder_sync_error_completes_when_run_again() {
         assert!(copy.exists(), "{syncs_before}: the copy is missing");
         assert_eq!(list.exists(), recorded, "{syncs_before}");
 
+        if recorded {
+            fs.fail_reads_after(restore_reads);
+            fs.log_syncs_before_failure.store(0, Ordering::SeqCst);
+            let (code, text) = skip(dir.path(), &fs, &target, &answers(&target));
+            fs.log_syncs_before_failure.store(-1, Ordering::SeqCst);
+            assert_eq!(code, cmd::EXIT_ERROR, "{text}");
+            assert!(text.contains("is already skipped."), "{text}");
+            assert!(text.contains("The repair failed: "), "{text}");
+        }
+
         fs.fail_reads_after(restore_reads);
+        let syncs = fs.log_syncs.load(Ordering::SeqCst);
         let (code, text) = skip(dir.path(), &fs, &target, &answers(&target));
         assert_eq!(code, cmd::EXIT_DONE, "{syncs_before}: {text}");
+        assert!(
+            fs.log_syncs.load(Ordering::SeqCst) > syncs,
+            "{syncs_before}: the run again did not sync the log folder"
+        );
         if recorded {
             assert!(
                 text.contains(&format!(
