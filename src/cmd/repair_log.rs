@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::ffi::OsStrExt;
@@ -261,6 +261,19 @@ struct Target {
     entities: String,
 }
 
+struct Watch {
+    range: (u64, u64),
+    action: &'static str,
+    reset_open: bool,
+    catalog_open: bool,
+}
+
+struct Conflict {
+    entity: String,
+    range: (u64, u64),
+    action: &'static str,
+}
+
 #[derive(Default)]
 struct Seen {
     failure: Option<Failure>,
@@ -268,6 +281,83 @@ struct Seen {
     targets: Vec<Target>,
     partial: Option<((u64, u64), (u64, u64))>,
     kept: Vec<SkippedBatch>,
+    previous_checkpoint: bool,
+    watches: BTreeMap<Vec<u8>, Watch>,
+    cleared: Option<(u64, u64)>,
+    reset_since_clear: BTreeSet<Vec<u8>>,
+    conflict: Option<Conflict>,
+}
+
+impl Seen {
+    fn watch_target(&mut self, recs: &[Record], range: (u64, u64)) {
+        for r in recs {
+            let (reset, action) = match r.kind {
+                journal::KIND_ENTITY_RESET => (true, "resets"),
+                journal::KIND_ENTITY_CREATE => (false, "creates"),
+                journal::KIND_ENTITY_DROP => (false, "drops"),
+                journal::KIND_CLEAR_ALL => {
+                    self.cleared = Some(range);
+                    self.reset_since_clear.clear();
+                    continue;
+                }
+                _ => continue,
+            };
+            let w = self.watches.entry(r.entity.clone()).or_insert(Watch {
+                range,
+                action,
+                reset_open: false,
+                catalog_open: false,
+            });
+            if reset {
+                w.reset_open = true;
+            } else {
+                w.catalog_open = true;
+            }
+        }
+    }
+
+    fn check_later(&mut self, recs: &[Record]) {
+        for r in recs {
+            match r.kind {
+                journal::KIND_ENTITY_RESET => {
+                    if let Some(w) = self.watches.get_mut(&r.entity) {
+                        w.reset_open = false;
+                    }
+                    if self.cleared.is_some() {
+                        self.reset_since_clear.insert(r.entity.clone());
+                    }
+                }
+                journal::KIND_ENTITY_CREATE | journal::KIND_ENTITY_DROP => {
+                    if let Some(w) = self.watches.get_mut(&r.entity) {
+                        w.catalog_open = false;
+                    }
+                }
+                journal::KIND_DOC_PUT | journal::KIND_DOC_DELETE | journal::KIND_DOC_MOVE => {
+                    if self.conflict.is_some() {
+                        continue;
+                    }
+                    if let Some(w) = self.watches.get(&r.entity)
+                        && (w.reset_open || w.catalog_open)
+                    {
+                        self.conflict = Some(Conflict {
+                            entity: printable(&r.entity),
+                            range: w.range,
+                            action: w.action,
+                        });
+                    } else if let Some(range) = self.cleared
+                        && !self.reset_since_clear.contains(&r.entity)
+                    {
+                        self.conflict = Some(Conflict {
+                            entity: printable(&r.entity),
+                            range,
+                            action: "clears",
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 struct DryReplay {
@@ -360,11 +450,13 @@ fn dry_replay(
             ReplayEvent::Batch { at, recs } => {
                 let range = lsn_range(recs);
                 if ranges.contains(&range) {
-                    hook_seen.lock().targets.push(Target {
+                    let mut seen = hook_seen.lock();
+                    seen.targets.push(Target {
                         batch: SkippedBatch::of(at, recs),
                         records: recs.len(),
                         entities: entity_names(recs),
                     });
+                    seen.watch_target(recs, range);
                     return ReplayStep::Skip;
                 }
                 if let Some(wanted) = ranges
@@ -376,6 +468,9 @@ fn dry_replay(
                         seen.partial = Some((*wanted, range));
                     }
                     return ReplayStep::Skip;
+                }
+                if !ranges.is_empty() {
+                    hook_seen.lock().check_later(recs);
                 }
                 if announcing {
                     hook_out(&announce(at, recs));
@@ -406,6 +501,9 @@ fn dry_replay(
             }
             ReplayEvent::Skipped { at, recs } => {
                 hook_seen.lock().kept.push(SkippedBatch::of(at, recs));
+            }
+            ReplayEvent::PreviousCheckpoint => {
+                hook_seen.lock().previous_checkpoint = true;
             }
             ReplayEvent::Done { stats } => {
                 if announcing {
@@ -489,6 +587,9 @@ pub fn check_worker(opts: ariane::Options, out: Sink) -> i32 {
         return EXIT_ERROR;
     };
 
+    if r.seen.previous_checkpoint {
+        out(b"The last checkpoint cannot be read: the start replays the log from the previous one.\n");
+    }
     out(format!(
         "The log replays cleanly: {} batches, {} records, last lsn {}.\n",
         stats.batches, stats.records, stats.last_lsn
@@ -544,6 +645,14 @@ fn decide_and_write(
         return code;
     }
 
+    if r.seen.previous_checkpoint {
+        out(format!(
+            "{RED}The last checkpoint cannot be read and the replay starts from the previous one; batches are not skipped in this state. Restore a backup instead.{RESET}\n"
+        )
+        .as_bytes());
+        return EXIT_REFUSED;
+    }
+
     if let Some(((first, last), (batch_first, batch_last))) = r.seen.partial {
         out(format!(
             "{RED}No batch spans exactly lsn {first} to {last}: it overlaps the batch lsn {batch_first} to {batch_last}.{RESET}\n"
@@ -565,6 +674,15 @@ fn decide_and_write(
     if let Err(err) = &r.opened {
         out(format!("{RED}The repair failed: {err}{RESET}\n").as_bytes());
         return EXIT_ERROR;
+    }
+
+    if let Some(c) = &r.seen.conflict {
+        out(format!(
+            "{RED}Later records write to entity {} after batch lsn {} to {} {} it; skipping the batch would drop or change them. Restore a backup instead.{RESET}\n",
+            c.entity, c.range.0, c.range.1, c.action
+        )
+        .as_bytes());
+        return EXIT_REFUSED;
     }
 
     if r.seen.stats.is_none() {

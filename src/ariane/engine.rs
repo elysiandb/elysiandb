@@ -128,6 +128,7 @@ pub enum ReplayEvent<'a> {
     Done {
         stats: &'a journal::ReplayStats,
     },
+    PreviousCheckpoint,
 }
 
 #[derive(Clone, Default)]
