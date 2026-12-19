@@ -133,6 +133,9 @@ fn test_the_durability_follows_the_configuration() {
         ("  durability: Write\n", Some(Mode::Write)),
         ("  durability: fsync\n", Some(Mode::Sync)),
         ("  durability: FSYNC\n", Some(Mode::Sync)),
+        ("  durability: \" fsync \"\n", Some(Mode::Sync)),
+        ("  durability: \" write \"\n", Some(Mode::Write)),
+        ("  durability: \" default \"\n", None),
     ];
     for (crash, on) in recovery {
         for (value, chosen) in values {
