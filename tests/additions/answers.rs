@@ -303,3 +303,39 @@ fn test_a_closed_log_is_classified_as_a_shutdown_and_other_log_errors_are_not() 
     assert!(!api::note_write_failure(&corrupt));
     assert_eq!(api::take_write_failure(), None);
 }
+
+fn failing_write(err: fn() -> BoxError) -> Reply {
+    let next: Handler = Arc::new(move |_ctx: &mut RequestCtx| {
+        assert!(api::note_write_failure(&err()));
+    });
+
+    post_to(
+        &boot::refuse_writes_without_disk(next),
+        "/api/shelves",
+        "{}",
+    )
+}
+
+#[test]
+fn test_a_write_too_large_answers_insufficient_storage() {
+    let _setup = crate::hook::setup_with(open_config);
+    api::take_write_failure();
+
+    let raw: fn() -> BoxError = || Box::new(journal::Error::TooLarge(usize::MAX));
+    let wrapped: fn() -> BoxError =
+        || errors::wrap("commit: ", Box::new(journal::Error::TooLarge(usize::MAX)));
+
+    for (case, err) in [("raw", raw), ("wrapped", wrapped)] {
+        assert!(api::note_write_failure(&err()), "{case}");
+        assert_eq!(
+            api::take_write_failure(),
+            Some(WriteFailure::TooLarge),
+            "{case}"
+        );
+
+        let reply = failing_write(err);
+        assert_eq!(reply.status, 507, "{case}: {}", reply.body);
+        assert_eq!(reply.body, r#"{"error":"write too large"}"#, "{case}");
+        assert_eq!(reply.retry_after, "", "{case}");
+    }
+}
