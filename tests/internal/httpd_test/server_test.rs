@@ -1499,3 +1499,32 @@ fn test_a_chunked_http10_request_closes_after_its_response() {
     );
     assert!(closed);
 }
+
+const BAD_REQUEST: &str = "HTTP/1.1 400 Bad Request\r\nServer: ElysianDB\r\nDate: <DATE>\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad request";
+
+const LAST: &[u8] = b"GET /c HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n";
+
+const LAST_ANSWER: &str = "HTTP/1.1 200 OK\r\nServer: ElysianDB\r\nDate: <DATE>\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 15\r\nConnection: close\r\n\r\nGET /c|/c|/c|h|";
+
+#[test]
+fn test_chunked_trailer_lines_are_read_as_sent() {
+    let _g = serial();
+    let _logs = LogCapture::start();
+    let ts = server();
+    let head =
+        b"POST /c HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n";
+    let served = [hello_answer("").as_str(), LAST_ANSWER].concat();
+    for trailers in [b"0ab: 1\r\n\r\n".as_slice(), b"0x-a: 1\r\nX-U: 2\r\n\r\n"] {
+        let raw = [head.as_slice(), trailers, LAST].concat();
+        for cuts in [Vec::new(), vec![head.len() + 1]] {
+            let (got, closed) = send_in_pieces(&ts, &raw, &cuts);
+            assert_eq!(got, served, "{} {cuts:?}", text(trailers));
+            assert!(closed, "{} {cuts:?}", text(trailers));
+        }
+    }
+
+    let raw = [head.as_slice(), b"0\r\n\r\n", NEXT].concat();
+    let (got, closed) = served_then_closed(&ts, &raw);
+    assert_eq!(got, BAD_REQUEST);
+    assert!(closed);
+}

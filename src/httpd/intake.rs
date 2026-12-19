@@ -224,17 +224,10 @@ impl Chunks {
     }
 
     fn trailer_may_end(&mut self, seen: &[u8]) -> bool {
-        let mut start = 0;
-        if seen[0] == b'0' {
-            if seen.len() < 3 {
-                return true;
-            }
-            start = 3;
-        }
-        if seen[start..].starts_with(b"\r\n") {
+        if seen.starts_with(b"\r\n") {
             return true;
         }
-        let from = start.max(self.trail.saturating_sub(3));
+        let from = self.trail.saturating_sub(3);
         self.trail = seen.len();
         #[cfg(test)]
         {
@@ -629,6 +622,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn trailer_names_are_read_as_sent() {
+        let read = |section: &[u8], name: &str| {
+            with_scratch(|h| {
+                h.parse_trailer_section(section)
+                    .map(|n| (n, h.peek(name).to_vec()))
+            })
+        };
+        assert_eq!(read(b"0x-a: 1\r\n\r\n", "0x-a"), Ok((11, b"1".to_vec())));
+        assert_eq!(
+            read(b"0ab: 2\r\nX-U: 3\r\n\r\n", "0ab"),
+            Ok((18, b"2".to_vec()))
+        );
+        assert_eq!(read(b"0", "0"), Err(TrailerError::NeedMore));
+        assert_eq!(read(b"0\r\n\r\n", "0"), Err(TrailerError::Invalid));
     }
 
     #[test]

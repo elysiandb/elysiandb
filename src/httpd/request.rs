@@ -416,7 +416,7 @@ impl Request {
                     return Ok(());
                 }
                 Err(_) if read_eof => return Err(TrailerOutcome::Eof),
-                Err(TrailerError::Eof | TrailerError::Invalid) => {
+                Err(TrailerError::Invalid) => {
                     return Err(TrailerOutcome::Fail(RequestError::bad(
                         REASON_INVALID_CHUNKED_BODY,
                     )));

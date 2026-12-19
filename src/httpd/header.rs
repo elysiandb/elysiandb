@@ -1012,13 +1012,6 @@ impl RequestHeader {
     }
 
     pub(crate) fn parse_trailer_section(&mut self, src: &[u8]) -> Result<usize, TrailerError> {
-        let mut src = src;
-        if src.first() == Some(&b'0') {
-            if src.len() < 3 {
-                return Err(TrailerError::Eof);
-            }
-            src = &src[3..];
-        }
         let mut s = HeaderScanner::new(src);
         while let Some((mut key, value)) = s.next() {
             if key.is_empty() {
@@ -1053,7 +1046,6 @@ impl RequestHeader {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TrailerError {
     NeedMore,
-    Eof,
     Invalid,
 }
 
