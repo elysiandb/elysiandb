@@ -565,6 +565,9 @@ impl PageStore {
 
         if let Err(err) = self.fs.sync_dir(&self.dir) {
             let _ = f.close();
+            if self.fs.remove(&path).is_err() {
+                self.write.lock().cur_id = id;
+            }
             return Err(Failure::write(err));
         }
 
