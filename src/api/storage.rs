@@ -790,7 +790,12 @@ pub fn update_entity_by_id(entity: &[u8], id: &[u8], updated: &Map) -> Option<Ma
     result
 }
 
-fn update_entity_by_id_tx(tx: &mut Tx<'_>, entity: &[u8], id: &[u8], updated: &Map) -> Option<Map> {
+pub(crate) fn update_entity_by_id_tx(
+    tx: &mut Tx<'_>,
+    entity: &[u8],
+    id: &[u8],
+    updated: &Map,
+) -> Option<Map> {
     let mut existing = tx.read(entity, id)?;
 
     existing.extend(deep_copy_document(updated));

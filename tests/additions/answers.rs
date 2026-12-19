@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use elysiandb::api::{self, WriteFailure};
+use elysiandb::api::{self, MigrationQuery, WriteFailure};
 use elysiandb::boot;
 use elysiandb::configuration::Config;
 use elysiandb::gocompat::json::{Map, Value};
@@ -8,6 +8,7 @@ use elysiandb::httpd::{Request, RequestCtx};
 use elysiandb::storage;
 
 const ENTITY: &[u8] = b"shelves";
+const OWNERS: &[u8] = b"owners";
 const LAST_SEQ: u64 = u32::MAX as u64 - (1 << 16);
 
 fn doc(id: &str, value: Value) -> Map {
@@ -143,6 +144,54 @@ fn test_an_entity_without_sequence_numbers_left_refuses_new_documents() {
         r#"{"error":"entity cannot hold more documents"}"#
     );
     assert_eq!(reply.retry_after, "");
+}
+
+#[test]
+fn test_a_migration_counts_only_the_documents_it_wrote() {
+    let _setup = crate::hook::setup_with(open_config);
+    let mut first = doc("o1", Value::String("first".to_string()));
+    api::write_entity(OWNERS, &mut first);
+    let path = manifest_path();
+    if let Err(err) = storage::close() {
+        panic!("cannot close the store: {err}");
+    }
+    set_next_seq(&path, LAST_SEQ - 1);
+    storage::load_db();
+    for id in ["g1", "g2", "g3"] {
+        let mut plain = doc(id, Value::String("plain".to_string()));
+        api::write_entity(ENTITY, &mut plain);
+    }
+    api::take_write_failure();
+
+    let owner = Map::from([
+        ("@entity".to_string(), Value::String("owners".to_string())),
+        ("name".to_string(), Value::String("new".to_string())),
+    ]);
+    let query = MigrationQuery {
+        entity: ENTITY.to_vec(),
+        action: api::ACTION_SET.to_string(),
+        properties: Some(Map::from([("owner".to_string(), Value::Object(owner))])),
+    };
+    let (updated, result) = api::execute_migrations_count(&[query]);
+    assert_eq!((updated, result), (1, Ok(())));
+    assert_eq!(api::take_write_failure(), Some(WriteFailure::EntityFull));
+
+    let migrated = ["g1", "g2", "g3"]
+        .iter()
+        .filter(|id| {
+            let Some(stored) = api::read_entity_by_id(ENTITY, id.as_bytes()) else {
+                panic!("{id} is missing");
+            };
+            assert_eq!(
+                stored.get("value"),
+                Some(&Value::String("plain".to_string())),
+                "{id}"
+            );
+            stored.contains_key("owner")
+        })
+        .count();
+    assert_eq!(migrated, 1);
+    assert_eq!(api::count_entities(OWNERS), 2);
 }
 
 #[test]
