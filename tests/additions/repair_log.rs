@@ -1357,3 +1357,384 @@ fn test_other_commands_keep_the_configuration_line_with_the_worker_variable() {
     let _ = server.wait();
     assert!(seen, "the server did not log its configuration");
 }
+
+fn update(
+    e: &Engine,
+    f: impl FnMut(&mut ariane::Tx<'_>) -> Result<(), elysiandb::gocompat::errors::BoxError>,
+) {
+    if let Err(err) = e.update(f) {
+        panic!("the write failed: {err}");
+    }
+}
+
+fn kv_text(e: &Engine, key: &[u8]) -> Option<String> {
+    e.kv_get(key)
+        .and_then(|(v, _)| v)
+        .map(|v| String::from_utf8_lossy(&v).into_owned())
+}
+
+fn assert_guarded(e: &Engine, when: &str) {
+    assert_eq!(body_of(e, "d1").as_deref(), Some("first"), "{when}");
+    assert_eq!(body_of(e, "d2").as_deref(), Some("second"), "{when}");
+    assert_eq!(body_of(e, "d3").as_deref(), Some("first"), "{when}");
+    assert_eq!(kv_text(e, b"k1").as_deref(), Some("old"), "{when}");
+    assert_eq!(kv_text(e, b"k2").as_deref(), Some("second"), "{when}");
+}
+
+#[test]
+fn test_compaction_never_brings_back_a_skipped_batch() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let fs = PagesFs::new();
+    let filler = "x".repeat(300);
+
+    let e = open(dir.path(), &fs);
+    put(&e, &names("f", 12), &filler);
+    put(
+        &e,
+        &["d1".to_string(), "d2".to_string(), "d3".to_string()],
+        "first",
+    );
+    for key in [b"k1", b"k2"] {
+        if let Err(err) = e.kv_put(key, b"old", 0) {
+            panic!("{err}");
+        }
+    }
+    put(&e, &names("f", 12), "dead");
+    for round in 0..20 {
+        put_in(&e, LATER, &names("r", 10), &format!("{filler}{round}"));
+    }
+    if let Err(err) = e.checkpoint() {
+        panic!("{err}");
+    }
+
+    put(&e, &["d1".to_string()], "skipped");
+    if let Err(err) = e.kv_put(b"k1", b"skipped", 0) {
+        panic!("{err}");
+    }
+    put(&e, &["d2".to_string()], "second");
+    if let Err(err) = e.kv_put(b"k2", b"second", 0) {
+        panic!("{err}");
+    }
+    let compacted = e.compact(1000).unwrap_or_else(|err| panic!("{err}"));
+    assert!(compacted > 0, "nothing was compacted");
+    if let Err(err) = e.flush_log() {
+        panic!("{err}");
+    }
+    e.abandon();
+
+    let all = batches(dir.path(), &fs);
+    assert!(all.len() >= 4, "{all:?}");
+    let targets = [(all[0].0, all[0].1), (all[1].0, all[1].1)];
+    let (code, text) = skip(dir.path(), &fs, &targets, &answers(&targets));
+    assert_eq!(code, cmd::EXIT_DONE, "{text}");
+
+    let e = open(dir.path(), &fs);
+    assert_guarded(&e, "after the replay");
+    if let Err(err) = e.checkpoint() {
+        panic!("{err}");
+    }
+    close(e);
+
+    let e = open(dir.path(), &fs);
+    assert_guarded(&e, "after a checkpoint and a new start");
+    close(e);
+}
+
+fn manifest_backup(dir: &Path) -> Vec<u8> {
+    std::fs::read(dir.join(ariane::MANIFEST_FILE)).unwrap_or_else(|e| panic!("{e}"))
+}
+
+#[test]
+fn test_repair_refuses_after_falling_back_to_the_previous_checkpoint() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let fs = PagesFs::new();
+    let e = open(dir.path(), &fs);
+    put(&e, &names("d", 20), "first");
+    if let Err(err) = e.checkpoint() {
+        panic!("{err}");
+    }
+    put(&e, &names("d", 5), "second");
+    if let Err(err) = e.checkpoint() {
+        panic!("{err}");
+    }
+    put(&e, &["d1".to_string()], "third");
+    if let Err(err) = e.flush_log() {
+        panic!("{err}");
+    }
+    e.abandon();
+
+    let last = batches(dir.path(), &fs);
+    let target = [(last[0].0, last[0].1)];
+    let manifest = manifest_backup(dir.path());
+    if let Err(err) = std::fs::write(dir.path().join(ariane::MANIFEST_FILE), b"{}") {
+        panic!("{err}");
+    }
+    let before = folder_state(dir.path());
+
+    let (code, text) = check(dir.path(), &fs);
+    assert_eq!(code, cmd::EXIT_DONE, "{text}");
+    assert!(
+        text.contains(
+            "The last checkpoint cannot be read: the start replays the log from the previous one."
+        ),
+        "{text}"
+    );
+
+    let (code, text) = skip(dir.path(), &fs, &target, &answers(&target));
+    assert_eq!(code, cmd::EXIT_REFUSED, "{text}");
+    assert!(
+        text.contains(
+            "The last checkpoint cannot be read and the replay starts from the previous one"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("Type "), "{text}");
+    assert!(
+        folder_state(dir.path()) == before,
+        "a refused repair changed the data folder"
+    );
+
+    if let Err(err) = std::fs::write(dir.path().join(ariane::MANIFEST_FILE), manifest) {
+        panic!("{err}");
+    }
+    let (code, text) = skip(dir.path(), &fs, &target, &answers(&target));
+    assert_eq!(code, cmd::EXIT_DONE, "{text}");
+}
+
+fn refused_without_change(dir: &Path, fs: &PagesFs, target: (u64, u64, usize), wanted: &str) {
+    let before = folder_state(dir);
+    let ranges = [(target.0, target.1)];
+    let (code, text) = skip(dir, fs, &ranges, &answers(&ranges));
+    assert_eq!(code, cmd::EXIT_REFUSED, "{text}");
+    assert!(text.contains(wanted), "{text}");
+    assert!(text.contains("Restore a backup instead."), "{text}");
+    assert!(!text.contains("Type "), "{text}");
+    assert!(
+        folder_state(dir) == before,
+        "a refused repair changed the data folder"
+    );
+}
+
+fn accepted(dir: &Path, fs: &PagesFs, target: (u64, u64, usize)) {
+    let ranges = [(target.0, target.1)];
+    let (code, text) = skip(dir, fs, &ranges, &answers(&ranges));
+    assert_eq!(code, cmd::EXIT_DONE, "{text}");
+}
+
+#[test]
+fn test_repair_refuses_a_reset_followed_by_later_writes() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let fs = PagesFs::new();
+    let e = open(dir.path(), &fs);
+    put(&e, &names("d", 10), "first");
+    if let Err(err) = e.checkpoint() {
+        panic!("{err}");
+    }
+    update(&e, |tx| {
+        tx.reset_entity(ITEMS);
+        tx.put(ITEMS, b"d0", &doc("d0", "after-reset"))
+    });
+    put(&e, &["d1".to_string()], "confirmed-later");
+    if let Err(err) = e.flush_log() {
+        panic!("{err}");
+    }
+    e.abandon();
+
+    let all = batches(dir.path(), &fs);
+    assert_eq!(all.len(), 2, "{all:?}");
+    refused_without_change(
+        dir.path(),
+        &fs,
+        all[0],
+        &format!(
+            "Later records write to entity items after batch lsn {} to {} resets it",
+            all[0].0, all[0].1
+        ),
+    );
+
+    let e = open(dir.path(), &fs);
+    assert_eq!(body_of(&e, "d1").as_deref(), Some("confirmed-later"));
+    update(&e, |tx| {
+        tx.reset_entity(ITEMS);
+        tx.put(ITEMS, b"d5", &doc("d5", "after-second-reset"))
+    });
+    put(&e, &["d6".to_string()], "later-again");
+    if let Err(err) = e.flush_log() {
+        panic!("{err}");
+    }
+    e.abandon();
+
+    let all = batches(dir.path(), &fs);
+    assert_eq!(all.len(), 4, "{all:?}");
+    refused_without_change(dir.path(), &fs, all[0], "resets it");
+
+    let e = open(dir.path(), &fs);
+    if let Err(err) = e.checkpoint() {
+        panic!("{err}");
+    }
+    update(&e, |tx| {
+        tx.reset_entity(ITEMS);
+        Ok(())
+    });
+    update(&e, |tx| {
+        tx.reset_entity(ITEMS);
+        tx.put(ITEMS, b"d7", &doc("d7", "after-third-reset"))
+    });
+    put(&e, &["d8".to_string()], "after-the-next-reset");
+    if let Err(err) = e.flush_log() {
+        panic!("{err}");
+    }
+    e.abandon();
+
+    let all = batches(dir.path(), &fs);
+    assert_eq!(all.len(), 3, "{all:?}");
+    accepted(dir.path(), &fs, all[0]);
+    let e = open(dir.path(), &fs);
+    assert_eq!(body_of(&e, "d7").as_deref(), Some("after-third-reset"));
+    assert_eq!(body_of(&e, "d8").as_deref(), Some("after-the-next-reset"));
+    assert_eq!(e.snapshot(ITEMS).len(), 2);
+    close(e);
+}
+
+#[test]
+fn test_repair_skips_a_reset_that_was_never_applied() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let fs = PagesFs::new();
+    let others: &[u8] = b"others";
+    let e = open(dir.path(), &fs);
+    let ids: Vec<String> = (0..DOCS).map(id_of).collect();
+    for chunk in ids.chunks(50) {
+        put(&e, chunk, "first");
+        put_in(&e, others, chunk, "first");
+    }
+    if let Err(err) = e.checkpoint() {
+        panic!("{err}");
+    }
+    close(e);
+
+    fs.fail_reads_after(-1);
+    let e = open(dir.path(), &fs);
+    let restore_reads = fs.page_reads();
+    let cold = id_of(DOCS - 1);
+    update(&e, |tx| {
+        tx.reset_entity(ITEMS);
+        tx.put(others, cold.as_bytes(), &doc(&cold, "changed"))
+    });
+    put_in(&e, LATER, &names("l", 2), "kept-later");
+    if let Err(err) = e.flush_log() {
+        panic!("{err}");
+    }
+    e.abandon();
+
+    let all = batches(dir.path(), &fs);
+    assert_eq!(all.len(), 2, "{all:?}");
+
+    fs.fail_reads_after(restore_reads);
+    if let Ok(e) = ariane::open(options(dir.path(), &fs, false)) {
+        e.abandon();
+        panic!("the folder opened while the reset batch cannot be applied");
+    }
+
+    fs.fail_reads_after(restore_reads);
+    accepted(dir.path(), &fs, all[0]);
+
+    fs.fail_reads_after(restore_reads);
+    let e = open(dir.path(), &fs);
+    fs.fail_reads_after(-1);
+    assert_eq!(e.snapshot(ITEMS).len(), DOCS);
+    assert_eq!(body_of(&e, &cold).as_deref(), Some("first"));
+    assert_eq!(body_in(&e, others, &cold).as_deref(), Some("first"));
+    assert_eq!(body_in(&e, LATER, "l1").as_deref(), Some("kept-later"));
+    put(&e, &[cold.clone()], "after-the-repair");
+    if let Err(err) = e.checkpoint() {
+        panic!("{err}");
+    }
+    close(e);
+
+    let e = open(dir.path(), &fs);
+    assert_eq!(body_of(&e, &cold).as_deref(), Some("after-the-repair"));
+    assert_eq!(e.snapshot(ITEMS).len(), DOCS);
+    close(e);
+}
+
+#[test]
+fn test_repair_handles_entity_creation_and_removal() {
+    let _serial = crate::serial();
+    let fresh: &[u8] = b"fresh";
+    let gone: &[u8] = b"gone";
+
+    for later in [true, false] {
+        let dir = TempDir::new();
+        let fs = PagesFs::new();
+        let e = open(dir.path(), &fs);
+        update(&e, |tx| {
+            tx.ensure_type(gone);
+            tx.put(gone, b"g0", &doc("g0", "first"))
+        });
+        if let Err(err) = e.checkpoint() {
+            panic!("{err}");
+        }
+        update(&e, |tx| {
+            tx.ensure_type(fresh);
+            tx.put(fresh, b"n0", &doc("n0", "created"))
+        });
+        if later {
+            put_in(&e, fresh, &["n1".to_string()], "confirmed-later");
+        }
+        if let Err(err) = e.flush_log() {
+            panic!("{err}");
+        }
+        e.abandon();
+
+        let all = batches(dir.path(), &fs);
+        if later {
+            refused_without_change(dir.path(), &fs, all[0], "creates it");
+            continue;
+        }
+        accepted(dir.path(), &fs, all[0]);
+        let e = open(dir.path(), &fs);
+        assert!(!e.type_exists(fresh));
+        assert_eq!(body_in(&e, fresh, "n0"), None);
+        assert!(e.type_exists(gone));
+        close(e);
+    }
+
+    for later in [true, false] {
+        let dir = TempDir::new();
+        let fs = PagesFs::new();
+        let e = open(dir.path(), &fs);
+        update(&e, |tx| {
+            tx.ensure_type(gone);
+            tx.put(gone, b"g0", &doc("g0", "first"))
+        });
+        if let Err(err) = e.checkpoint() {
+            panic!("{err}");
+        }
+        update(&e, |tx| {
+            tx.drop_type(gone);
+            Ok(())
+        });
+        if later {
+            put_in(&e, gone, &["g1".to_string()], "confirmed-later");
+        }
+        if let Err(err) = e.flush_log() {
+            panic!("{err}");
+        }
+        e.abandon();
+
+        let all = batches(dir.path(), &fs);
+        if later {
+            refused_without_change(dir.path(), &fs, all[0], "drops it");
+            continue;
+        }
+        accepted(dir.path(), &fs, all[0]);
+        let e = open(dir.path(), &fs);
+        assert!(e.type_exists(gone));
+        assert_eq!(body_in(&e, gone, "g0").as_deref(), Some("first"));
+        close(e);
+    }
+}
