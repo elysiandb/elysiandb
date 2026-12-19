@@ -525,7 +525,7 @@ fn bare_reference_needs_no_access_to_its_entity() {
 }
 
 #[test]
-fn nested_document_without_user_mode_is_unchanged() {
+fn nested_document_without_user_mode_keeps_the_owner_it_is_sent() {
     let _s = setup();
 
     let ctx = create(
