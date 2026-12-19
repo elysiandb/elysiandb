@@ -403,12 +403,23 @@ fn restoring_path() -> PathBuf {
 }
 
 fn mark_restoring() -> Result<(), BoxError> {
-    durable::OS.mkdir_all(&store_folder(), 0o755)?;
+    let files = durable::or(storage::hooks().fs);
+    let folder = store_folder();
+    files.mkdir_all(&folder, 0o755)?;
 
+    let marked = files
+        .read_dir(&folder)?
+        .iter()
+        .any(|e| e.name() == RESTORING_MARKER);
     let stamp = format!("{}\n", Time::now().utc().format(RFC3339));
-    durable::write_file_atomic(&durable::OS, &restoring_path(), |w| {
-        w.write(stamp.as_bytes())
-    })?;
+    if let Err(err) =
+        durable::write_file_atomic(&*files, &restoring_path(), |w| w.write(stamp.as_bytes()))
+    {
+        if !marked {
+            let _ = files.remove(&restoring_path());
+        }
+        return Err(err.into());
+    }
 
     Ok(())
 }
