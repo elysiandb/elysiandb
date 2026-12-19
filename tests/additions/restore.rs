@@ -779,7 +779,7 @@ fn open_with_durability(folder: &Path, durability: &str) {
     storage::load_json_db();
 }
 
-fn key_archive(folder: &Path, fs: &LogSyncFs) -> (Vec<u8>, KeptHooks) {
+fn key_archive(folder: &Path, fs: &LogSyncFs, keys: usize) -> (Vec<u8>, KeptHooks) {
     let before = storage::hooks();
     let mut hooks = before.clone();
     hooks.fs = Some(Arc::new(fs.clone()));
@@ -796,7 +796,7 @@ fn key_archive(folder: &Path, fs: &LogSyncFs) -> (Vec<u8>, KeptHooks) {
         ("body".to_string(), Value::String("kept".to_string())),
     ]);
     assert!(api::write_entity(b"items", &mut d).is_empty());
-    for i in 0..RESTORED_KEYS {
+    for i in 0..keys {
         if let Err(err) =
             storage::put_key_value(format!("rk{i:05}").as_bytes(), noise(i).as_bytes())
         {
@@ -820,7 +820,7 @@ fn test_a_synced_restore_waits_for_the_log_once_per_batch_of_keys() {
         inner: Arc::new(elysiandb::durable::OsFs),
         st: LogSyncState::default(),
     };
-    let (data, _kept) = key_archive(dir.path(), &fs);
+    let (data, _kept) = key_archive(dir.path(), &fs, RESTORED_KEYS);
 
     fs.st.syncs.store(0, Ordering::SeqCst);
     fs.st.slow.store(true, Ordering::SeqCst);
@@ -851,7 +851,7 @@ fn test_a_log_failure_while_keys_are_restored_is_an_incomplete_restore() {
         inner: Arc::new(elysiandb::durable::OsFs),
         st: LogSyncState::default(),
     };
-    let (data, _kept) = key_archive(dir.path(), &fs);
+    let (data, _kept) = key_archive(dir.path(), &fs, RESTORED_KEYS);
 
     *fs.st.fail_after.lock() = Some(b"rk01500".to_vec());
     let err = backup::restore(Cursor::new(data)).expect_err("the log failure was dropped");
@@ -862,6 +862,35 @@ fn test_a_log_failure_while_keys_are_restored_is_an_incomplete_restore() {
         err.downcast_ref::<backup::IncompleteRestoreError>()
             .is_some(),
         "the log failure is not an incomplete restore: {err}"
+    );
+    assert!(
+        marker(dir.path()).exists(),
+        "the failed restore left no marker"
+    );
+    assert!(backup::restore_was_interrupted());
+}
+
+#[test]
+fn test_a_log_failure_after_the_last_batch_of_keys_is_an_incomplete_restore() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let fs = LogSyncFs {
+        inner: Arc::new(elysiandb::durable::OsFs),
+        st: LogSyncState::default(),
+    };
+    let (data, _kept) = key_archive(dir.path(), &fs, 2500);
+
+    *fs.st.fail_after.lock() = Some(b"rk02499".to_vec());
+    let err = backup::restore(Cursor::new(data)).expect_err("the log failure was dropped");
+    fs.st.failing.store(false, Ordering::SeqCst);
+    *fs.st.fail_after.lock() = None;
+
+    let Some(incomplete) = err.downcast_ref::<backup::IncompleteRestoreError>() else {
+        panic!("the log failure is not an incomplete restore: {err}");
+    };
+    assert!(
+        elysiandb::ariane::is_error(incomplete.err.as_ref(), elysiandb::ariane::ERR_WRITE_FAILED),
+        "the log failure was not reported by the restore of the keys: {err}"
     );
     assert!(
         marker(dir.path()).exists(),
