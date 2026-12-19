@@ -370,6 +370,7 @@ fn restore_keys<R: Read>(
     let now = Time::now().unix();
     let mut last: Option<storage::KeyWrite> = None;
     let mut staged = 0usize;
+    let mut staged_bytes = 0usize;
     loop {
         let Some((entry, value)) = keys.next()? else {
             break;
@@ -385,15 +386,17 @@ fn restore_keys<R: Read>(
         {
             last = Some(w);
             staged += 1;
+            staged_bytes += entry.key.as_bytes().len() + value.len();
         }
 
         report.kv_keys += 1;
 
-        if staged >= RESTORE_KEY_BATCH
+        if (staged >= RESTORE_KEY_BATCH || staged_bytes >= RESTORE_KEY_BATCH_BYTES)
             && let Some(w) = last.take()
         {
             storage::wait_key_value(&w)?;
             staged = 0;
+            staged_bytes = 0;
         }
     }
 
@@ -406,6 +409,7 @@ fn restore_keys<R: Read>(
 
 const RESTORING_MARKER: &str = "RESTORING";
 const RESTORE_KEY_BATCH: usize = 1000;
+const RESTORE_KEY_BATCH_BYTES: usize = 8 << 20;
 const UPLOAD_PREFIX: &str = ".restore-upload-";
 
 fn config() -> Arc<Config> {

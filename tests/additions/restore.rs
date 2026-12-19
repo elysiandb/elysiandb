@@ -661,6 +661,9 @@ struct LogSyncState {
     slow: Arc<AtomicBool>,
     fail_after: Arc<elysiandb::sync::Mutex<Option<Vec<u8>>>>,
     failing: Arc<AtomicBool>,
+    pause_ms: Arc<std::sync::atomic::AtomicU64>,
+    since_sync: Arc<std::sync::atomic::AtomicUsize>,
+    most_between_syncs: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[derive(Clone)]
@@ -699,6 +702,7 @@ impl elysiandb::durable::File for LogSyncFile {
                     ))),
                 );
             }
+            self.st.since_sync.fetch_add(buf.len(), Ordering::SeqCst);
         }
         self.file.write_at(buf, off)
     }
@@ -706,8 +710,16 @@ impl elysiandb::durable::File for LogSyncFile {
     fn sync(&self) -> Result<(), elysiandb::durable::FsError> {
         if self.log {
             self.st.syncs.fetch_add(1, Ordering::SeqCst);
+            let since = self.st.since_sync.swap(0, Ordering::SeqCst);
+            self.st
+                .most_between_syncs
+                .fetch_max(since, Ordering::SeqCst);
             if self.st.slow.load(Ordering::SeqCst) {
                 thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let pause = self.st.pause_ms.load(Ordering::SeqCst);
+            if pause > 0 {
+                thread::sleep(std::time::Duration::from_millis(pause));
             }
         }
         self.file.sync()
@@ -779,7 +791,12 @@ fn open_with_durability(folder: &Path, durability: &str) {
     storage::load_json_db();
 }
 
-fn key_archive(folder: &Path, fs: &LogSyncFs, keys: usize) -> (Vec<u8>, KeptHooks) {
+fn key_archive(
+    folder: &Path,
+    fs: &LogSyncFs,
+    keys: usize,
+    value_len: usize,
+) -> (Vec<u8>, KeptHooks) {
     let before = storage::hooks();
     let mut hooks = before.clone();
     hooks.fs = Some(Arc::new(fs.clone()));
@@ -797,9 +814,12 @@ fn key_archive(folder: &Path, fs: &LogSyncFs, keys: usize) -> (Vec<u8>, KeptHook
     ]);
     assert!(api::write_entity(b"items", &mut d).is_empty());
     for i in 0..keys {
-        if let Err(err) =
-            storage::put_key_value(format!("rk{i:05}").as_bytes(), noise(i).as_bytes())
-        {
+        let value = if value_len == 0 {
+            noise(i).into_bytes()
+        } else {
+            vec![b'v'; value_len]
+        };
+        if let Err(err) = storage::put_key_value(format!("rk{i:05}").as_bytes(), &value) {
             panic!("cannot write a key: {err}");
         }
     }
@@ -820,7 +840,7 @@ fn test_a_synced_restore_waits_for_the_log_once_per_batch_of_keys() {
         inner: Arc::new(elysiandb::durable::OsFs),
         st: LogSyncState::default(),
     };
-    let (data, _kept) = key_archive(dir.path(), &fs, RESTORED_KEYS);
+    let (data, _kept) = key_archive(dir.path(), &fs, RESTORED_KEYS, 0);
 
     fs.st.syncs.store(0, Ordering::SeqCst);
     fs.st.slow.store(true, Ordering::SeqCst);
@@ -851,7 +871,7 @@ fn test_a_log_failure_while_keys_are_restored_is_an_incomplete_restore() {
         inner: Arc::new(elysiandb::durable::OsFs),
         st: LogSyncState::default(),
     };
-    let (data, _kept) = key_archive(dir.path(), &fs, RESTORED_KEYS);
+    let (data, _kept) = key_archive(dir.path(), &fs, RESTORED_KEYS, 0);
 
     *fs.st.fail_after.lock() = Some(b"rk01500".to_vec());
     let err = backup::restore(Cursor::new(data)).expect_err("the log failure was dropped");
@@ -878,7 +898,7 @@ fn test_a_log_failure_after_the_last_batch_of_keys_is_an_incomplete_restore() {
         inner: Arc::new(elysiandb::durable::OsFs),
         st: LogSyncState::default(),
     };
-    let (data, _kept) = key_archive(dir.path(), &fs, 2500);
+    let (data, _kept) = key_archive(dir.path(), &fs, 2500, 0);
 
     *fs.st.fail_after.lock() = Some(b"rk02499".to_vec());
     let err = backup::restore(Cursor::new(data)).expect_err("the log failure was dropped");
@@ -897,4 +917,34 @@ fn test_a_log_failure_after_the_last_batch_of_keys_is_an_incomplete_restore() {
         "the failed restore left no marker"
     );
     assert!(backup::restore_was_interrupted());
+}
+
+#[test]
+fn test_a_synced_restore_of_large_keys_waits_for_the_log_every_8_mb() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let fs = LogSyncFs {
+        inner: Arc::new(elysiandb::durable::OsFs),
+        st: LogSyncState::default(),
+    };
+    let (data, _kept) = key_archive(dir.path(), &fs, 40, 1 << 20);
+
+    fs.st.syncs.store(0, Ordering::SeqCst);
+    fs.st.most_between_syncs.store(0, Ordering::SeqCst);
+    fs.st.pause_ms.store(200, Ordering::SeqCst);
+    let report = backup::restore(Cursor::new(data)).unwrap_or_else(|err| panic!("{err}"));
+    fs.st.pause_ms.store(0, Ordering::SeqCst);
+    let most = fs.st.most_between_syncs.load(Ordering::SeqCst);
+    let syncs = fs.st.syncs.load(Ordering::SeqCst);
+
+    assert_eq!(report.kv_keys, 40);
+    assert!(
+        most <= 10 << 20,
+        "{most} bytes of keys were written between two log syncs"
+    );
+    assert!(syncs >= 5, "{syncs} log syncs for 40 MB of keys");
+    assert_eq!(
+        storage::get_by_key(b"rk00039").unwrap_or_default().len(),
+        1 << 20
+    );
 }
