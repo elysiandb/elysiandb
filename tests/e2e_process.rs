@@ -349,6 +349,11 @@ fn kill_at_any_moment_loses_no_confirmed_write() {
 }
 
 #[test]
+fn kill_with_written_writes_loses_no_confirmed_write() {
+    kill_rounds("  durability: write");
+}
+
+#[test]
 fn kill_with_synced_writes_loses_no_confirmed_write() {
     kill_rounds("  durability: fsync");
 }
