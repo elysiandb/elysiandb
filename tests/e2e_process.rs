@@ -346,10 +346,6 @@ fn a_start_after_a_crash_announces_its_duration() {
 #[test]
 fn kill_at_any_moment_loses_no_confirmed_write() {
     kill_rounds("");
-}
-
-#[test]
-fn kill_with_written_writes_loses_no_confirmed_write() {
     kill_rounds("  durability: write");
 }
 

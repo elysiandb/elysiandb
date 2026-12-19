@@ -1106,6 +1106,7 @@ fn storage_on(fs: &FaultyFs, recovers: bool) -> (crate::hook::Setup, PreviousHoo
         cfg.api.schema.enabled = false;
         cfg.security.authentication.enabled = false;
         cfg.store.crash_recovery.enabled = Some(recovers);
+        cfg.store.durability = "write".to_string();
     });
     (setup, PreviousHooks(previous))
 }
