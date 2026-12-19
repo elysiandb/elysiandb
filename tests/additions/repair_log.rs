@@ -1649,7 +1649,7 @@ fn test_repair_skips_a_reset_that_was_never_applied() {
     assert_eq!(body_of(&e, &cold).as_deref(), Some("first"));
     assert_eq!(body_in(&e, others, &cold).as_deref(), Some("first"));
     assert_eq!(body_in(&e, LATER, "l1").as_deref(), Some("kept-later"));
-    put(&e, &[cold.clone()], "after-the-repair");
+    put(&e, std::slice::from_ref(&cold), "after-the-repair");
     if let Err(err) = e.checkpoint() {
         panic!("{err}");
     }
