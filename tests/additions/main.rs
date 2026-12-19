@@ -21,6 +21,7 @@ mod checks;
 mod clients;
 mod commit;
 mod crash_recovery_limits;
+mod dir_sync;
 mod entity_lock;
 mod fill;
 mod hook;
