@@ -368,9 +368,11 @@ fn restore_keys<R: Read>(
 
     let mut keys = KvReader::new(&mut archive.tr, KV_PATH);
     let now = Time::now().unix();
+    let mut last: Option<storage::KeyWrite> = None;
+    let mut staged = 0usize;
     loop {
         let Some((entry, value)) = keys.next()? else {
-            return Ok(());
+            break;
         };
 
         if entry.expires_at > 0 && entry.expires_at <= now {
@@ -378,13 +380,32 @@ fn restore_keys<R: Read>(
             continue;
         }
 
-        storage::put_key_value_with_expiration(entry.key.as_bytes(), &value, entry.expires_at)?;
+        if let Some(w) =
+            storage::put_key_value_deferred(entry.key.as_bytes(), &value, entry.expires_at)?
+        {
+            last = Some(w);
+            staged += 1;
+        }
 
         report.kv_keys += 1;
+
+        if staged >= RESTORE_KEY_BATCH
+            && let Some(w) = last.take()
+        {
+            storage::wait_key_value(&w)?;
+            staged = 0;
+        }
     }
+
+    if let Some(w) = last {
+        storage::wait_key_value(&w)?;
+    }
+
+    Ok(())
 }
 
 const RESTORING_MARKER: &str = "RESTORING";
+const RESTORE_KEY_BATCH: usize = 1000;
 const UPLOAD_PREFIX: &str = ".restore-upload-";
 
 fn config() -> Arc<Config> {

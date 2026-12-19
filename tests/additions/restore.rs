@@ -654,3 +654,218 @@ fn test_a_marker_sync_error_leaves_no_marker_and_touches_nothing() {
 fn test_a_marker_sync_error_keeps_the_marker_of_an_earlier_interrupted_restore() {
     restore_with_a_marker_sync_error(true);
 }
+
+#[derive(Clone, Default)]
+struct LogSyncState {
+    syncs: Arc<std::sync::atomic::AtomicUsize>,
+    slow: Arc<AtomicBool>,
+    fail_after: Arc<elysiandb::sync::Mutex<Option<Vec<u8>>>>,
+    failing: Arc<AtomicBool>,
+}
+
+#[derive(Clone)]
+struct LogSyncFs {
+    inner: Arc<dyn elysiandb::durable::Fs>,
+    st: LogSyncState,
+}
+
+struct LogSyncFile {
+    file: Arc<dyn elysiandb::durable::File>,
+    log: bool,
+    st: LogSyncState,
+}
+
+impl elysiandb::durable::File for LogSyncFile {
+    fn read_at(&self, buf: &mut [u8], off: u64) -> (usize, Option<elysiandb::durable::FsError>) {
+        self.file.read_at(buf, off)
+    }
+
+    fn write_at(&self, buf: &[u8], off: u64) -> (usize, Option<elysiandb::durable::FsError>) {
+        if self.log {
+            let hit = self
+                .st
+                .fail_after
+                .lock()
+                .as_ref()
+                .is_some_and(|k| buf.windows(k.len()).any(|w| w == k.as_slice()));
+            if hit {
+                self.st.failing.store(true, Ordering::SeqCst);
+            }
+            if self.st.failing.load(Ordering::SeqCst) {
+                return (
+                    0,
+                    Some(elysiandb::durable::FsError::bare(std::io::Error::other(
+                        "injected log write failure",
+                    ))),
+                );
+            }
+        }
+        self.file.write_at(buf, off)
+    }
+
+    fn sync(&self) -> Result<(), elysiandb::durable::FsError> {
+        if self.log {
+            self.st.syncs.fetch_add(1, Ordering::SeqCst);
+            if self.st.slow.load(Ordering::SeqCst) {
+                thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        self.file.sync()
+    }
+
+    fn truncate(&self, size: u64) -> Result<(), elysiandb::durable::FsError> {
+        self.file.truncate(size)
+    }
+
+    fn close(&self) -> Result<(), elysiandb::durable::FsError> {
+        self.file.close()
+    }
+
+    fn size(&self) -> Result<u64, elysiandb::durable::FsError> {
+        self.file.size()
+    }
+}
+
+impl elysiandb::durable::Fs for LogSyncFs {
+    fn open_file(
+        &self,
+        path: &Path,
+        flags: elysiandb::durable::OpenFlags,
+        mode: u32,
+    ) -> Result<Arc<dyn elysiandb::durable::File>, elysiandb::durable::FsError> {
+        let file = self.inner.open_file(path, flags, mode)?;
+        Ok(Arc::new(LogSyncFile {
+            file,
+            log: path.extension().is_some_and(|x| x == "seg"),
+            st: self.st.clone(),
+        }))
+    }
+
+    fn remove(&self, path: &Path) -> Result<(), elysiandb::durable::FsError> {
+        self.inner.remove(path)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> Result<(), elysiandb::durable::FsError> {
+        self.inner.rename(from, to)
+    }
+
+    fn read_dir(
+        &self,
+        path: &Path,
+    ) -> Result<Vec<elysiandb::durable::DirEntry>, elysiandb::durable::FsError> {
+        self.inner.read_dir(path)
+    }
+
+    fn mkdir_all(&self, path: &Path, mode: u32) -> Result<(), elysiandb::durable::FsError> {
+        self.inner.mkdir_all(path, mode)
+    }
+
+    fn sync_dir(&self, path: &Path) -> Result<(), elysiandb::durable::FsError> {
+        self.inner.sync_dir(path)
+    }
+}
+
+const RESTORED_KEYS: usize = 3000;
+
+fn open_with_durability(folder: &Path, durability: &str) {
+    let _ = storage::close();
+    let mut cfg = Config::default();
+    cfg.store.folder = folder.to_string_lossy().into_owned();
+    cfg.store.shards = 4;
+    cfg.store.durability = durability.to_string();
+    cfg.api.hooks.enabled = false;
+    globals::set_config(Some(Arc::new(cfg)));
+    storage::load_db();
+    storage::load_json_db();
+}
+
+fn key_archive(folder: &Path, fs: &LogSyncFs) -> (Vec<u8>, KeptHooks) {
+    let before = storage::hooks();
+    let mut hooks = before.clone();
+    hooks.fs = Some(Arc::new(fs.clone()));
+    let kept = KeptHooks(Some(before));
+    let _ = storage::close();
+    storage::set_hooks(hooks);
+    open_with_durability(folder, "write");
+    if let Err(err) = security::init_admin_user_if_not_exists() {
+        panic!("cannot create the default admin: {err}");
+    }
+
+    let mut d = Map::from([
+        ("id".to_string(), Value::String("d1".to_string())),
+        ("body".to_string(), Value::String("kept".to_string())),
+    ]);
+    assert!(api::write_entity(b"items", &mut d).is_empty());
+    for i in 0..RESTORED_KEYS {
+        if let Err(err) =
+            storage::put_key_value(format!("rk{i:05}").as_bytes(), noise(i).as_bytes())
+        {
+            panic!("cannot write a key: {err}");
+        }
+    }
+    let mut data = Vec::new();
+    if let Err(err) = backup::create(&mut data, elysiandb::gocompat::time::Time::now()) {
+        panic!("cannot create the archive: {err}");
+    }
+
+    open_with_durability(folder, "fsync");
+    (data, kept)
+}
+
+#[test]
+fn test_a_synced_restore_waits_for_the_log_once_per_batch_of_keys() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let fs = LogSyncFs {
+        inner: Arc::new(elysiandb::durable::OsFs),
+        st: LogSyncState::default(),
+    };
+    let (data, _kept) = key_archive(dir.path(), &fs);
+
+    fs.st.syncs.store(0, Ordering::SeqCst);
+    fs.st.slow.store(true, Ordering::SeqCst);
+    let report = backup::restore(Cursor::new(data)).unwrap_or_else(|err| panic!("{err}"));
+    fs.st.slow.store(false, Ordering::SeqCst);
+    let syncs = fs.st.syncs.load(Ordering::SeqCst);
+
+    assert_eq!(report.kv_keys, RESTORED_KEYS as i64);
+    assert!(syncs > 0, "the restore never synced the log");
+    assert!(
+        syncs <= RESTORED_KEYS / 10,
+        "{syncs} log syncs for {RESTORED_KEYS} keys"
+    );
+    assert!(!marker(dir.path()).exists());
+    for i in [0, RESTORED_KEYS / 2, RESTORED_KEYS - 1] {
+        assert_eq!(
+            storage::get_by_key(format!("rk{i:05}").as_bytes()).unwrap_or_default(),
+            noise(i).into_bytes()
+        );
+    }
+}
+
+#[test]
+fn test_a_log_failure_while_keys_are_restored_is_an_incomplete_restore() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let fs = LogSyncFs {
+        inner: Arc::new(elysiandb::durable::OsFs),
+        st: LogSyncState::default(),
+    };
+    let (data, _kept) = key_archive(dir.path(), &fs);
+
+    *fs.st.fail_after.lock() = Some(b"rk01500".to_vec());
+    let err = backup::restore(Cursor::new(data)).expect_err("the log failure was dropped");
+    fs.st.failing.store(false, Ordering::SeqCst);
+    *fs.st.fail_after.lock() = None;
+
+    assert!(
+        err.downcast_ref::<backup::IncompleteRestoreError>()
+            .is_some(),
+        "the log failure is not an incomplete restore: {err}"
+    );
+    assert!(
+        marker(dir.path()).exists(),
+        "the failed restore left no marker"
+    );
+    assert!(backup::restore_was_interrupted());
+}
