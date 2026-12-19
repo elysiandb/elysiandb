@@ -692,6 +692,7 @@ fn test_check_command_runs_from_the_binary() {
 
     let (code, text) = run_binary(&config, &["repair-log", "--check"]);
     assert_eq!(code, Some(cmd::EXIT_DONE), "{text}");
+    assert_eq!(text.matches("configuration loaded").count(), 1, "{text}");
     assert!(text.contains("The log replays cleanly: "), "{text}");
     assert!(!text.contains(MARK), "{text}");
     assert_no_document_data(&text);

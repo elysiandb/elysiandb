@@ -77,8 +77,12 @@ fn parse_request<S: AsRef<[u8]>>(args: &[S]) -> Option<Request> {
     (!ranges.is_empty()).then(|| Request::Skip(ranges.into_iter().collect()))
 }
 
+pub fn is_check_worker() -> bool {
+    std::env::var_os(CHECK_WORKER_ENV).is_some()
+}
+
 pub fn repair_log() {
-    if std::env::var_os(CHECK_WORKER_ENV).is_some() {
+    if is_check_worker() {
         exit(run_check_worker());
         return;
     }

@@ -28,7 +28,7 @@ pub use delete_user::delete_user;
 pub use export_legacy::{close_storage, export_legacy, run_export_legacy};
 pub use repair_log::{
     EXIT_DONE, EXIT_ERROR, EXIT_FAILING_BATCH, EXIT_LOCKED, EXIT_REFUSED, Sink, check_worker,
-    repair_log, run_repair_log, skip_batches, supervise,
+    is_check_worker, repair_log, run_repair_log, skip_batches, supervise,
 };
 pub use reset::reset_all;
 pub use restore::{ERR_RESTORE_ABORTED, RestoreAborted, restore, run_restore};

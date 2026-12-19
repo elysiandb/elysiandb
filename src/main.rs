@@ -154,7 +154,9 @@ fn run() {
     }
 
     globals::set_config(Some(Arc::new(cfg)));
-    boot::log_configuration(&config_filename);
+    if !cmd::is_check_worker() {
+        boot::log_configuration(&config_filename);
+    }
 
     let args = flags.args().to_vec();
     cmd::set_flag_args(args.clone());
