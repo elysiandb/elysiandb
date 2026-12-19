@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -12,7 +13,7 @@ use crate::sync::MutexGuard;
 
 use super::engine::{ENGINE_LOG, Engine, Error, WRITE_FAILURES};
 use super::entity::{DocRef, Entity, EntityState, Prepared, decode_doc, decode_map};
-use super::indexkey::{RefPath, document_refs};
+use super::indexkey::{RefPath, unique_document_refs};
 use super::warm::{Warm, WarmDoc};
 
 const OPTIMISTIC_ATTEMPTS: usize = 8;
@@ -574,7 +575,13 @@ impl Engine {
                 .zip(guards.iter_mut())
                 .map(|(ent, g)| (ent, &mut **g))
                 .collect();
-            self.apply_batch(&recs, Some(&docs), false, &mut held, kv_guards.as_mut())
+            let applied = catch_unwind(AssertUnwindSafe(|| {
+                self.apply_batch(&recs, Some(&docs), false, &mut held, kv_guards.as_mut())
+            }));
+            match applied {
+                Ok(replaced) => replaced,
+                Err(payload) => self.stop_after_failed_batch(&recs, payload.as_ref()),
+            }
         };
         unlock(types_guard, guards);
         drop(kv_guards);
@@ -688,7 +695,9 @@ impl<'e> Tx<'e> {
     }
 
     fn put_value(&mut self, entity: &[u8], id: &[u8], value: Vec<u8>, doc: DocRef) {
-        let refs = doc.as_deref().map(|d| Arc::from(document_refs(Some(d))));
+        let refs = doc
+            .as_deref()
+            .map(|d| Arc::from(unique_document_refs(Some(d))));
         let bytes = Some(Arc::from(value.as_slice()));
         self.record(TxOp {
             kind: journal::KIND_DOC_PUT,

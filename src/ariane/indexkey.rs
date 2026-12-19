@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 use crate::docpath::{self, SortValue};
 use crate::gocompat::fmt::{self as gofmt, Arg};
 use crate::gocompat::json::{Map, Value};
@@ -360,51 +362,83 @@ pub fn is_reference(m: &Map) -> Option<(&[u8], &[u8])> {
     Some((target, id))
 }
 
-fn child_path(path: &[u8], key: &str) -> Vec<u8> {
-    if path.is_empty() {
-        return key.as_bytes().to_vec();
-    }
-
-    let mut p = Vec::with_capacity(path.len() + 1 + key.len());
-    p.extend_from_slice(path);
-    p.push(b'.');
-    p.extend_from_slice(key.as_bytes());
-    p
+enum Children<'a> {
+    Object(std::collections::btree_map::Iter<'a, String, Value>),
+    Array(std::slice::Iter<'a, Value>),
 }
 
-fn walk_refs<'a>(doc: Option<&'a Value>, mut found: impl FnMut(&[u8], &'a [u8], &'a [u8])) {
+struct Frame<'a> {
+    children: Children<'a>,
+    base: usize,
+    node: u32,
+}
+
+fn walk_refs<'a>(doc: Option<&'a Value>, mut found: impl FnMut(&[u8], u32, &'a [u8], &'a [u8])) {
     let Some(doc) = doc else {
         return;
     };
 
-    let mut stack: Vec<(&'a Value, Vec<u8>)> = vec![(doc, Vec::new())];
-    while let Some((v, path)) = stack.pop() {
-        match v {
-            Value::Object(m) => {
-                if !path.is_empty()
-                    && let Some((target, id)) = is_reference(m)
-                {
-                    found(&path, target, id);
-                    continue;
+    let mut path: Vec<u8> = Vec::new();
+    let mut nodes: HashMap<(u32, &'a str), u32> = HashMap::new();
+    let mut stack: Vec<Frame<'a>> = Vec::new();
+    let mut next: Option<(&'a Value, u32)> = Some((doc, 0));
+    loop {
+        if let Some((v, node)) = next.take() {
+            match v {
+                Value::Object(m) => {
+                    if !path.is_empty()
+                        && let Some((target, id)) = is_reference(m)
+                    {
+                        found(&path, node, target, id);
+                    } else {
+                        stack.push(Frame {
+                            children: Children::Object(m.iter()),
+                            base: path.len(),
+                            node,
+                        });
+                    }
                 }
-
-                for (k, child) in m.iter().rev() {
-                    stack.push((child, child_path(&path, k)));
-                }
+                Value::Array(items) => stack.push(Frame {
+                    children: Children::Array(items.iter()),
+                    base: path.len(),
+                    node,
+                }),
+                _ => {}
             }
-            Value::Array(items) => {
-                for item in items.iter().rev() {
-                    stack.push((item, path.clone()));
-                }
-            }
-            _ => {}
         }
+
+        let Some(frame) = stack.last_mut() else {
+            return;
+        };
+        path.truncate(frame.base);
+        let item = match &mut frame.children {
+            Children::Object(it) => it.next().map(|(k, child)| (Some(k.as_str()), child)),
+            Children::Array(it) => it.next().map(|child| (None, child)),
+        };
+        let Some((key, child)) = item else {
+            stack.pop();
+            continue;
+        };
+
+        let node = match key {
+            Some(k) => {
+                if !path.is_empty() {
+                    path.push(b'.');
+                }
+                path.extend_from_slice(k.as_bytes());
+                let fresh = nodes.len() as u32 + 1;
+                *nodes.entry((frame.node, k)).or_insert(fresh)
+            }
+            None => frame.node,
+        };
+        next = Some((child, node));
     }
 }
 
+#[doc(hidden)]
 pub fn document_refs(doc: Option<&Value>) -> Vec<RefPath> {
     let mut out = Vec::new();
-    walk_refs(doc, |path, target, _| {
+    walk_refs(doc, |path, _, target, _| {
         out.push(RefPath {
             path: path.to_vec(),
             target: target.to_vec(),
@@ -413,9 +447,36 @@ pub fn document_refs(doc: Option<&Value>) -> Vec<RefPath> {
     out
 }
 
+pub fn unique_document_refs(doc: Option<&Value>) -> Vec<RefPath> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<(u32, &[u8])> = HashSet::new();
+    walk_refs(doc, |path, node, target, _| {
+        if seen.insert((node, target)) {
+            out.push(RefPath {
+                path: path.to_vec(),
+                target: target.to_vec(),
+            });
+        }
+    });
+    out
+}
+
 pub fn ref_keys(doc: Option<&Value>) -> Vec<Vec<u8>> {
     let mut keys = Vec::new();
-    walk_refs(doc, |path, target, id| keys.push(ref_key(path, target, id)));
+    walk_refs(doc, |path, _, target, id| {
+        keys.push(ref_key(path, target, id))
+    });
+    keys
+}
+
+fn unique_ref_keys(doc: Option<&Value>) -> Vec<Vec<u8>> {
+    let mut keys = Vec::new();
+    let mut seen: HashSet<(u32, &[u8], &[u8])> = HashSet::new();
+    walk_refs(doc, |path, node, target, id| {
+        if seen.insert((node, target, id)) {
+            keys.push(ref_key(path, target, id));
+        }
+    });
     keys
 }
 
@@ -443,7 +504,7 @@ pub fn extract_keys(spec: &IndexSpec, doc: Option<&Value>) -> Vec<Vec<u8>> {
     match spec.kind {
         INDEX_FILTER | INDEX_BITMAP => filter_keys(doc, &spec.field),
         INDEX_SORT => vec![sort_key(doc, &spec.field)],
-        INDEX_REFS => ref_keys(doc),
+        INDEX_REFS => unique_ref_keys(doc),
         _ => Vec::new(),
     }
 }

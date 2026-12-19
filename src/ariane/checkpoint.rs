@@ -1075,6 +1075,12 @@ impl Engine {
         let step = Instant::now();
         let data = m.encode()?;
 
+        if self.checkpoints_stopped()
+            && let Some(err) = self.page_sync_gate()
+        {
+            return Err(err);
+        }
+
         if let Err(err) = ck.manifests.commit(&data) {
             return Err(errors::wrap("cannot write the manifest: ", Box::new(err)));
         }

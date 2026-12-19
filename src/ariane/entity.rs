@@ -17,8 +17,8 @@ use super::changes::{ChangeLog, FieldStamps, PendingStamp, Watched};
 use super::composite::apply_composite_change;
 use super::engine::Engine;
 use super::indexkey::{
-    INDEX_BITMAP, INDEX_COMPOSITE, INDEX_SEARCH, IndexSpec, RefPath, diff_sorted, document_refs,
-    extract_keys, seq_key, unique_keys,
+    INDEX_BITMAP, INDEX_COMPOSITE, INDEX_SEARCH, IndexSpec, RefPath, diff_sorted, extract_keys,
+    seq_key, unique_document_refs, unique_keys,
 };
 use super::indexmeta::IndexMeta;
 use super::trigram::{STALE_SEARCH_SLACK, diff_grams, search_grams, update_postings};
@@ -270,6 +270,10 @@ pub(crate) struct Draft<'a> {
     pub(crate) deferred: bool,
     pub(crate) ops: BTreeMap<Vec<u8>, Vec<IndexOp>>,
     pub(crate) live: BTreeMap<u32, i64>,
+    pub(crate) reset: bool,
+    pub(crate) forgotten: BTreeSet<Vec<u8>>,
+    pub(crate) changed: Vec<(u64, u64, u32)>,
+    pub(crate) stale: Option<i64>,
 }
 
 impl<'a> Draft<'a> {
@@ -296,6 +300,10 @@ impl<'a> Draft<'a> {
             deferred,
             ops: BTreeMap::new(),
             live: BTreeMap::new(),
+            reset: false,
+            forgotten: BTreeSet::new(),
+            changed: Vec::new(),
+            stale: None,
         }
     }
 
@@ -327,6 +335,21 @@ impl<'a> Draft<'a> {
         }
 
         self.r.indexes = self.indexes.clone();
+        if self.reset {
+            self.st.building.clear();
+            self.e.forget_all_backlog(self.ent);
+            self.ent.changes.reset();
+        }
+        for name in std::mem::take(&mut self.forgotten) {
+            self.e.forget_backlog(self.ent, &name);
+        }
+        for (since, lsn, seq) in std::mem::take(&mut self.changed) {
+            self.ent.changes.add(since, lsn, seq);
+        }
+        if let Some(stale) = self.stale {
+            self.ent.stale.store(stale, Ordering::SeqCst);
+        }
+
         if !self.refs_seen.is_empty() {
             let mut refs: Vec<RefPath> = (*self.r.refs).clone();
             refs.extend(std::mem::take(&mut self.refs_seen));
@@ -368,7 +391,7 @@ impl<'a> Draft<'a> {
 
     fn needs_decode(&self) -> bool {
         !self.indexes.is_empty()
-            || !self.st.building.is_empty()
+            || (!self.reset && !self.st.building.is_empty())
             || !self.st.passes.is_empty()
             || self.ent.watched.load().is_some()
     }
@@ -433,7 +456,7 @@ impl<'a> Draft<'a> {
             return;
         }
 
-        self.ent.changes.add(self.r.version, rec.lsn, s.seq);
+        self.changed.push((self.r.version, rec.lsn, s.seq));
         self.r.version = rec.lsn;
 
         let doc: DocRef = match doc {
@@ -443,7 +466,7 @@ impl<'a> Draft<'a> {
 
         let refs: Arc<[RefPath]> = match refs {
             Some(r) => r,
-            None => Arc::from(document_refs(doc.as_deref())),
+            None => Arc::from(unique_document_refs(doc.as_deref())),
         };
         for rf in refs.iter() {
             if !self.has_ref(rf) {
@@ -491,7 +514,7 @@ impl<'a> Draft<'a> {
 
         self.r.slots = self.r.slots.delete(&seq_key(old.seq)).0;
         self.r.ids = self.r.ids.delete(&old.id).0;
-        self.ent.changes.add(self.r.version, rec.lsn, old.seq);
+        self.changed.push((self.r.version, rec.lsn, old.seq));
         self.r.version = rec.lsn;
         self.e.cache.drop_lsn(old.lsn);
         add_live(&mut self.live, old.loc.segment, -i64::from(old.loc.length));
@@ -515,7 +538,7 @@ impl<'a> Draft<'a> {
                 Index::ready(idx.spec.clone(), self.e.new_tree()),
             );
         }
-        self.st.building.clear();
+        self.reset = true;
 
         if !self.r.slots.is_empty() {
             self.released.push(self.r.slots.clone());
@@ -525,8 +548,8 @@ impl<'a> Draft<'a> {
         }
 
         self.ops.clear();
-        self.e.forget_all_backlog(self.ent);
-        self.ent.changes.reset();
+        self.forgotten.clear();
+        self.changed.clear();
         let mut fresh = self.e.empty_root(rec.r#gen, rec.lsn);
         fresh.slots = fresh.slots.with_token(Some(&self.tok));
         fresh.ids = fresh.ids.with_token(Some(&self.tok));
@@ -561,12 +584,16 @@ impl<'a> Draft<'a> {
             }
 
             if idx.spec.kind == INDEX_SEARCH && old.is_some() {
-                let stale = self.ent.stale.fetch_add(1, Ordering::SeqCst) + 1;
+                let stale = self
+                    .stale
+                    .unwrap_or_else(|| self.ent.stale.load(Ordering::SeqCst))
+                    + 1;
+                self.stale = Some(stale);
                 if stale > 2 * self.r.slots.len() as i64 + STALE_SEARCH_SLACK {
-                    self.ent.stale.store(0, Ordering::SeqCst);
+                    self.stale = Some(0);
                     changed.insert(name.clone(), Index::dormant(idx.spec.clone()));
                     self.ops.remove(name);
-                    self.e.forget_backlog(self.ent, name);
+                    self.forgotten.insert(name.clone());
                     continue;
                 }
             }

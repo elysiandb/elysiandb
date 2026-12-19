@@ -499,7 +499,63 @@ pub(crate) fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
     "panic with a non-text value".to_string()
 }
 
+const STOP_AFTER_FAILED_BATCH: &str =
+    "the server stops, the next start replays the log; restore a backup if this failure repeats";
+
+fn failure_cause(payload: &(dyn std::any::Any + Send)) -> String {
+    let text = panic_text(payload);
+    if text.starts_with("pagetree: ") {
+        return text;
+    }
+
+    "unexpected panic".to_string()
+}
+
+pub(crate) fn report_failed_batch(
+    recs: &[Record],
+    payload: &(dyn std::any::Any + Send),
+) -> (u64, u64) {
+    let first = recs.iter().map(|r| r.lsn).min().unwrap_or_default();
+    let last = recs.iter().map(|r| r.lsn).max().unwrap_or_default();
+    let mut entities: Vec<&[u8]> = Vec::new();
+    for r in recs {
+        if !r.entity.is_empty() && !entities.contains(&r.entity.as_slice()) {
+            entities.push(&r.entity);
+        }
+    }
+    let names: Vec<Cow<'_, str>> = entities
+        .iter()
+        .map(|e| String::from_utf8_lossy(e))
+        .collect();
+
+    ENGINE_LOG.error(
+        "a batch could not be applied",
+        crate::kv![
+            "entities" => names.join(","),
+            "lsn" => first,
+            "last_lsn" => last,
+            "records" => recs.len(),
+            "err" => failure_cause(payload),
+        ],
+    );
+
+    (first, last)
+}
+
 impl Engine {
+    pub(crate) fn stop_after_failed_batch(
+        &self,
+        recs: &[Record],
+        payload: &(dyn std::any::Any + Send),
+    ) -> ! {
+        self.sync_stopped.store(true, Ordering::SeqCst);
+        report_failed_batch(recs, payload);
+        log::fatal(
+            STOP_AFTER_FAILED_BATCH,
+            crate::kv!["component" => ENGINE_LOG.component()],
+        )
+    }
+
     pub(crate) fn arc(&self) -> Arc<Engine> {
         match self.me.upgrade() {
             Some(e) => e,
@@ -641,7 +697,16 @@ impl Engine {
         let mut last_note = began;
         let mut applied = 0usize;
         let stats = self.journal().replay(from, |recs| {
-            self.apply_batch(recs, None, true, &mut [], None);
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                self.apply_batch(recs, None, true, &mut [], None)
+            }));
+            if let Err(payload) = outcome {
+                let (first, last) = report_failed_batch(recs, payload.as_ref());
+                let segment = recs.first().map_or(0, |r| r.loc.segment);
+                return Err(errors::new(format!(
+                    "a logged batch could not be applied (lsn {first} to {last}, segment {segment}); restore a backup if this failure repeats"
+                )));
+            }
             if self.backlog_bytes.load(Ordering::SeqCst) >= self.backlog_limit() {
                 self.settle_all();
             }
