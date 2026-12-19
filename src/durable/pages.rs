@@ -34,6 +34,7 @@ struct CachedPage {
 struct WriteState {
     cur: Option<Arc<dyn File>>,
     cur_id: u32,
+    tried: u32,
     cur_off: i64,
     buf: Vec<u8>,
     buf_start: i64,
@@ -144,6 +145,7 @@ pub fn open_page_store(
         write: Mutex::new(WriteState {
             cur: None,
             cur_id: 0,
+            tried: 0,
             cur_off: 0,
             buf: Vec::new(),
             buf_start: 0,
@@ -542,7 +544,7 @@ impl PageStore {
         let (id, previous) = {
             let w = self.write.lock();
             (
-                w.cur_id.wrapping_add(1),
+                w.cur_id.max(w.tried).wrapping_add(1),
                 w.cur.clone().map(|f| (w.cur_id, f)),
             )
         };
@@ -566,7 +568,7 @@ impl PageStore {
         if let Err(err) = self.fs.sync_dir(&self.dir) {
             let _ = f.close();
             if self.fs.remove(&path).is_err() {
-                self.write.lock().cur_id = id;
+                self.write.lock().tried = id;
             }
             return Err(Failure::write(err));
         }

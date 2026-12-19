@@ -7,11 +7,12 @@ use std::thread::{self, ThreadId};
 
 use elysiandb::ariane::{self, Engine, MANIFEST_FILE, Options};
 use elysiandb::durable::{
-    self, DirEntry, File, Fs, FsError, OpenFlags, OsFs, PAGES_FOLDER, dir_sync_result,
-    write_file_atomic,
+    self, DirEntry, File, Fs, FsError, OpenFlags, OsFs, PAGES_FOLDER, PageStore, dir_sync_result,
+    open_page_store, write_file_atomic,
 };
 use elysiandb::gocompat::json::{Map, Value};
 use elysiandb::journal;
+use elysiandb::pagetree::{Loader, Token, Tree};
 use elysiandb::sync::Mutex;
 
 use crate::tempdir::TempDir;
@@ -358,26 +359,100 @@ fn a_page_segment_that_cannot_be_removed_does_not_block_the_next_rotation() {
     let left = page_segments(tmp.path());
     let orphans: Vec<_> = left.difference(&before).cloned().collect();
     assert_eq!(orphans.len(), 1, "{left:?}");
+    let orphan = orphans[0].0.clone();
     assert_eq!(orphans[0].1, 0, "the orphan segment holds data");
 
-    e.checkpoint().unwrap_or_else(|err| panic!("{err}"));
-    let after = page_segments(tmp.path());
-    assert_eq!(after.len(), left.len() + 1, "{after:?}");
-    assert!(names(&after).contains(&orphans[0].0));
     put_range(&e, 300, 400, "two");
     e.checkpoint().unwrap_or_else(|err| panic!("{err}"));
+    put_range(&e, 400, 450, "three");
+    e.checkpoint().unwrap_or_else(|err| panic!("{err}"));
+    let after = page_segments(tmp.path());
+    assert!(after.contains(&(orphan.clone(), 0)), "{after:?}");
     e.close().unwrap_or_else(|err| panic!("{err}"));
 
     let e = open(options(tmp.path(), None));
     check_range(&e, 0, 300, "one");
     check_range(&e, 300, 400, "two");
-    put_range(&e, 400, 450, "three");
+    check_range(&e, 400, 450, "three");
+    assert!(page_segments(tmp.path()).contains(&(orphan.clone(), 0)));
+    put_range(&e, 450, 500, "four");
     e.checkpoint().unwrap_or_else(|err| panic!("{err}"));
+    assert!(
+        !names(&page_segments(tmp.path())).contains(&orphan),
+        "the orphan segment was not cleaned"
+    );
     e.close().unwrap_or_else(|err| panic!("{err}"));
 
     let e = open(options(tmp.path(), None));
+    check_range(&e, 0, 300, "one");
+    check_range(&e, 300, 400, "two");
     check_range(&e, 400, 450, "three");
+    check_range(&e, 450, 500, "four");
     e.close().unwrap_or_else(|err| panic!("{err}"));
+}
+
+fn fill_tree(store: &Arc<PageStore>, prefix: &str, n: usize) -> Tree {
+    let tok = Token::new();
+    let ld: Arc<dyn Loader> = store.clone();
+    let mut tree = Tree::new(Some(ld)).with_token(Some(&tok));
+    let value = vec![b'v'; 64];
+    for i in 0..n {
+        tree = tree.put(format!("{prefix}-{i:06}").as_bytes(), &value).0;
+    }
+    tok.freeze();
+    tree.with_token(None)
+}
+
+fn check_tree(tree: &Tree, prefix: &str, n: usize) {
+    for i in 0..n {
+        let key = format!("{prefix}-{i:06}");
+        assert_eq!(
+            tree.get(key.as_bytes()).as_deref(),
+            Some(&[b'v'; 64][..]),
+            "{key} is not read back"
+        );
+    }
+}
+
+#[test]
+fn a_failed_rotation_never_moves_the_current_segment() {
+    let tmp = TempDir::new();
+    let dir = tmp.path().join(PAGES_FOLDER);
+    let fs = DirSyncFs::new();
+    let store = open_page_store(Some(Arc::new(fs.clone())), &dir, 1 << 30, 64 << 10)
+        .unwrap_or_else(|err| panic!("{err}"));
+
+    let first = fill_tree(&store, "first", 500);
+    store
+        .flush_tree(&first)
+        .unwrap_or_else(|err| panic!("{err}"));
+    store.sync().unwrap_or_else(|err| panic!("{err}"));
+    let current = store.current_segment();
+    let before = page_segments(tmp.path());
+
+    fs.fail_page_dir_syncs(1);
+    fs.fail_page_removes(true);
+    assert!(store.rotate().is_err(), "the folder sync error was dropped");
+    fs.fail_page_removes(false);
+    assert_eq!(
+        store.current_segment(),
+        current,
+        "a failed rotation moved the current segment"
+    );
+    let left = page_segments(tmp.path());
+    assert_eq!(left.difference(&before).count(), 1, "{left:?}");
+
+    let second = fill_tree(&store, "second", 500);
+    store
+        .flush_tree(&second)
+        .unwrap_or_else(|err| panic!("{err}"));
+    store.sync().unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(store.current_segment(), current + 2);
+
+    store.set_limit(1);
+    store.set_limit(1 << 30);
+    check_tree(&first, "first", 500);
+    check_tree(&second, "second", 500);
 }
 
 #[test]
