@@ -829,13 +829,15 @@ The output names the range, the position and the entities of the batch, never it
 elysiandb --config elysian.yaml repair-log --lsn 401-401
 ```
 
-**Skipping a batch drops all its writes.** The log cannot tell whether a batch was confirmed to a client: a batch that failed while it was written was not confirmed, the server stopped before answering, but a batch that failed only at a later start was. So the command always asks for the range to be typed again before it writes anything, and has no option to skip this question.
+**Skipping a batch drops all its writes.** The log cannot tell whether a batch was confirmed to a client: a batch that failed while it was being applied was never confirmed, because the server stopped before answering; a batch that only fails at a later start may have been confirmed. So the command always asks for the range to be typed again before it writes anything, and has no option to skip this question.
 
 Before it asks, the command replays the whole log without the batches to skip, as `--check` does and without writing anything: the batches before them must apply, the batches to skip are never applied, and every batch after them must apply too. A batch named after the system stopped a `--check` is only the batch that was being applied at that moment: the command proves that the rest of the log replays without it, and refuses otherwise. It refuses with exit code `4`, and writes nothing, when:
 
 * the range is not exactly the range of one batch;
 * the batch is before the last checkpoint, so a start does not replay it, or is not in the log;
 * another batch still cannot be applied without the ones to skip: the message names it, add `--lsn` with its range;
+* the batch resets, creates or drops an entity, and later records write to that entity before it is reset, created or dropped again: skipping the batch would drop or change those writes, so restore a backup instead. A batch that resets the key-value store is not refused for this reason, since its later writes do not depend on it;
+* the last checkpoint cannot be read and the replay starts from the previous one, which `--check` reports too;
 * the range typed again does not match (`Skip aborted.`).
 
 When the answers match, the command keeps an exact copy of each batch in `<folder>/log/skipped-<first>-<last>.batch`, then records the batches in `<folder>/log/skipped-batches`, both readable by the owner only (`0600`) and written whole under a temporary name. A cut at any moment leaves the folder as it was or with the batches skipped, and running the command again completes it. The batches stay in the log, untouched: the next starts do not apply them and log a `WARN` `a logged batch is skipped at replay` with their range, segment and entities. After a checkpoint has passed them, a start does not replay them, and the next `repair-log --lsn` drops them from `skipped-batches`. A `skipped-batches` file that cannot be read stops the start. The copies are kept for analysis: they hold the data of the batch and never serve a start. `elysiandb reset` deletes the whole data folder, `skipped-batches` and the copies included; otherwise the copies stay, a restore included, until they are removed by hand.
