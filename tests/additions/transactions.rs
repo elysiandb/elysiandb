@@ -314,7 +314,7 @@ fn test_a_refused_commit_keeps_the_cache() {
 }
 
 #[test]
-fn test_the_transaction_flow_is_unchanged_in_every_authentication_mode() {
+fn test_the_transaction_flow_works_in_every_authentication_mode() {
     for (mode, who) in [
         ("user", Who::Session("alice")),
         ("user", Who::Admin),
