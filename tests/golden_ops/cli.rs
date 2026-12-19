@@ -7,7 +7,10 @@ use elysiandb::gocompat::json::Value;
 
 use super::archives::archive;
 use super::backup_archives::expected_reason;
-use super::common::{crash_recovery_unset, read_jsonl, str_field, with_crash_recovery_shown};
+use super::common::{
+    crash_recovery_unset, durability_unset, read_jsonl, str_field, with_crash_recovery_shown,
+    with_durability_shown,
+};
 use super::pty;
 use super::tempdir::TempDir;
 
@@ -109,6 +112,10 @@ pub(super) fn cli_config(mode: &str, port: u16) -> String {
     assert!(
         crash_recovery_unset(yaml.as_bytes()),
         "a CLI case sets store.crashRecovery.enabled"
+    );
+    assert!(
+        durability_unset(yaml.as_bytes()),
+        "a CLI case sets store.durability"
     );
     yaml
 }
@@ -355,12 +362,12 @@ fn setup_local(dir: &Path, name: &str) {
 fn check(name: &str, row: &Value, got: &Run, stdout: &str, stderr: &str) {
     assert_eq!(
         got.stdout,
-        with_crash_recovery_shown(stdout, true),
+        with_durability_shown(&with_crash_recovery_shown(stdout, true), "fsync"),
         "{name}: stdout"
     );
     assert_eq!(
         got.stderr,
-        with_crash_recovery_shown(stderr, true),
+        with_durability_shown(&with_crash_recovery_shown(stderr, true), "fsync"),
         "{name}: stderr"
     );
     assert_eq!(
@@ -576,6 +583,10 @@ fn restore_rows_print_the_boot_lines_of_go() {
         assert!(
             crash_recovery_unset(RESTORE_CONFIG.as_bytes()),
             "a restore case sets store.crashRecovery.enabled"
+        );
+        assert!(
+            durability_unset(RESTORE_CONFIG.as_bytes()),
+            "a restore case sets store.durability"
         );
         write(&path.join("s.yaml"), RESTORE_CONFIG.as_bytes());
         write(

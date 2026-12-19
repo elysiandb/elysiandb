@@ -88,10 +88,10 @@ fn seconds(n: i64) -> Duration {
     Duration::from_nanos(ns as u64)
 }
 
-pub fn options(cfg: &Config, mode: OpenMode) -> ariane::Options {
+pub fn durability(cfg: &Config) -> journal::Mode {
     let value = normalized(&cfg.store.durability);
     let chosen = |v: &[u8]| value.as_slice() == v;
-    let durability = if chosen(b"fsync") {
+    if chosen(b"fsync") {
         journal::Mode::Sync
     } else if !cfg.store.crash_recovery.recovers() {
         journal::Mode::Background
@@ -99,7 +99,11 @@ pub fn options(cfg: &Config, mode: OpenMode) -> ariane::Options {
         journal::Mode::Write
     } else {
         journal::Mode::Sync
-    };
+    }
+}
+
+pub fn options(cfg: &Config, mode: OpenMode) -> ariane::Options {
+    let durability = durability(cfg);
 
     let interval = seconds(cfg.store.flush_interval_seconds);
 
