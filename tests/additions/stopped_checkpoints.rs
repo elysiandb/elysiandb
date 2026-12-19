@@ -265,6 +265,7 @@ fn test_stopped_checkpoints_past_a_bound_refuse_writes_and_deletes() {
         storage::set_hooks(hooks);
         open_config(cfg);
         cfg.store.crash_recovery.enabled = Some(true);
+        cfg.store.durability = "write".to_string();
     });
     let _hooks = PreviousHooks(previous.clone());
     seed();

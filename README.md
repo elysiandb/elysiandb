@@ -97,7 +97,7 @@ Queries are deterministic, type-aware, and executed predictably, making them eas
 ## Running in Production
 
 * **Hot backup:** `GET /api/backup`, or `elysiandb backup --url <address> --user <name> --output <folder>` with the password in `ELYSIANDB_PASSWORD`. One consistent instant, in a stream, without stopping the server or holding writes. Archives keep format v1 and travel both ways between versions.
-* **Durability:** with `store.crashRecovery.enabled`, a `kill -9` at any moment loses no confirmed write; add `store.durability: fsync` and neither does a power cut. Torn writes are detected by checksums and never read as valid.
+* **Durability:** by default, with `store.crashRecovery.enabled`, the log is synced before each answer: neither a `kill -9` at any moment nor a power cut loses a confirmed write. `store.durability: write` answers before the sync, and then only a `kill -9` loses nothing. Torn writes are detected by checksums and never read as valid.
 * **Degraded cases:** a full or failing disk refuses writes with a clear error, keeps serving reads and recovers by itself. `GET /health` answers once the server can serve.
 * **Upgrades:** folders are read without action, and the previous binary reads them back.
 
