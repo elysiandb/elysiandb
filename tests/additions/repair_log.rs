@@ -741,7 +741,7 @@ fn names(prefix: &str, n: usize) -> Vec<String> {
     (0..n).map(|i| format!("{prefix}{i}")).collect()
 }
 
-fn seed_around(dir: &Path, fs: &PagesFs, poisons: usize) -> i64 {
+fn seed_around(dir: &Path, fs: &PagesFs, failing_batches: usize) -> i64 {
     let e = open(dir, fs);
     let ids: Vec<String> = (0..DOCS).map(id_of).collect();
     for chunk in ids.chunks(50) {
@@ -756,7 +756,7 @@ fn seed_around(dir: &Path, fs: &PagesFs, poisons: usize) -> i64 {
     let e = open(dir, fs);
     let restore_reads = fs.page_reads();
     put_in(&e, BEFORE, &names("b", 2), "kept-before");
-    for p in 0..poisons {
+    for p in 0..failing_batches {
         put(&e, &[id_of(DOCS - 1 - p)], LOGGED);
     }
     put_in(&e, LATER, &names("l", 3), "kept-later");
@@ -815,7 +815,7 @@ fn test_a_skipped_batch_lets_the_folder_open_with_every_other_batch() {
     let restore_reads = seed_around(dir.path(), &fs, 1);
     let all = batches(dir.path(), &fs);
     assert_eq!(all.len(), 4, "{all:?}");
-    let poison = all[1];
+    let failing = all[1];
 
     fs.fail_reads_after(restore_reads);
     let opened = ariane::open(options(dir.path(), &fs, false));
@@ -826,13 +826,13 @@ fn test_a_skipped_batch_lets_the_folder_open_with_every_other_batch() {
         }
         Err(err) => assert!(
             err.to_string()
-                .contains(&format!("(lsn {} to {}", poison.0, poison.1)),
+                .contains(&format!("(lsn {} to {}", failing.0, failing.1)),
             "{err}"
         ),
     }
 
     fs.fail_reads_after(restore_reads);
-    let target = [(poison.0, poison.1)];
+    let target = [(failing.0, failing.1)];
     let (code, text) = skip(dir.path(), &fs, &target, &answers(&target));
     assert_eq!(code, cmd::EXIT_DONE, "{text}");
     assert!(
@@ -840,7 +840,7 @@ fn test_a_skipped_batch_lets_the_folder_open_with_every_other_batch() {
         "{text}"
     );
     assert!(
-        text.contains(&format!("Batch lsn {} to {} skipped", poison.0, poison.1)),
+        text.contains(&format!("Batch lsn {} to {} skipped", failing.0, failing.1)),
         "{text}"
     );
     assert_no_document_data(&text);
@@ -868,15 +868,15 @@ fn test_the_skipped_batch_is_kept_in_a_private_copy() {
     let dir = TempDir::new();
     let fs = PagesFs::new();
     seed_around(dir.path(), &fs, 1);
-    let poison = batches(dir.path(), &fs)[1];
+    let failing = batches(dir.path(), &fs)[1];
 
-    let target = [(poison.0, poison.1)];
+    let target = [(failing.0, failing.1)];
     let (code, text) = skip(dir.path(), &fs, &target, &answers(&target));
     assert_eq!(code, cmd::EXIT_DONE, "{text}");
 
     let log = dir.path().join(LOG_FOLDER);
     let list = log.join(journal::SKIPPED_FILE);
-    let copy = log.join(journal::copy_name(poison.0, poison.1));
+    let copy = log.join(journal::copy_name(failing.0, failing.1));
     assert_eq!(mode_of(&list), 0o600);
     assert_eq!(mode_of(&copy), 0o600);
     assert!(text.contains(&copy.display().to_string()), "{text}");
@@ -884,7 +884,7 @@ fn test_the_skipped_batch_is_kept_in_a_private_copy() {
     let entries = journal::read_skipped(&OsFs, &log).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(entries.len(), 1);
     let entry = entries[0];
-    assert_eq!((entry.first_lsn, entry.last_lsn), (poison.0, poison.1));
+    assert_eq!((entry.first_lsn, entry.last_lsn), (failing.0, failing.1));
     let listed = std::fs::read_to_string(&list).unwrap_or_else(|e| panic!("{e}"));
     assert!(
         listed.starts_with("elysiandb skipped batches 1\n"),
@@ -898,8 +898,8 @@ fn test_the_skipped_batch_is_kept_in_a_private_copy() {
     assert_eq!(kept, bytes[at..at + entry.size as usize]);
 
     let recs = journal::read_batch_file(&OsFs, &copy).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(recs.len(), poison.2);
-    assert_eq!(journal::lsn_range(&recs), (poison.0, poison.1));
+    assert_eq!(recs.len(), failing.2);
+    assert_eq!(journal::lsn_range(&recs), (failing.0, failing.1));
     assert!(recs.iter().all(|r| r.entity == ITEMS));
 }
 
@@ -942,8 +942,8 @@ fn test_repair_asks_for_the_range_before_writing() {
     let dir = TempDir::new();
     let fs = PagesFs::new();
     seed_around(dir.path(), &fs, 1);
-    let poison = batches(dir.path(), &fs)[1];
-    let target = [(poison.0, poison.1)];
+    let failing = batches(dir.path(), &fs)[1];
+    let target = [(failing.0, failing.1)];
     let before = folder_state(dir.path());
 
     for answer in [
@@ -951,13 +951,13 @@ fn test_repair_asks_for_the_range_before_writing() {
         "\n",
         "yes\n",
         "y\n",
-        &format!("{}\n", poison.0),
+        &format!("{}\n", failing.0),
         "1-1\n",
     ] {
         let (code, text) = skip(dir.path(), &fs, &target, answer);
         assert_eq!(code, cmd::EXIT_REFUSED, "{answer:?}: {text}");
         assert!(
-            text.contains(&format!("Type {} to skip this batch:", range(poison))),
+            text.contains(&format!("Type {} to skip this batch:", range(failing))),
             "{text}"
         );
         assert!(text.ends_with("Skip aborted.\n"), "{answer:?}: {text}");
@@ -971,7 +971,7 @@ fn test_repair_asks_for_the_range_before_writing() {
         dir.path(),
         &fs,
         &target,
-        &format!("  {}  \n", range(poison)),
+        &format!("  {}  \n", range(failing)),
     );
     assert_eq!(code, cmd::EXIT_DONE, "{text}");
 }
@@ -1022,8 +1022,8 @@ fn test_repair_refuses_a_folder_held_by_another_process() {
     let dir = TempDir::new();
     let fs = PagesFs::new();
     seed_around(dir.path(), &fs, 1);
-    let poison = batches(dir.path(), &fs)[1];
-    let target = [(poison.0, poison.1)];
+    let failing = batches(dir.path(), &fs)[1];
+    let target = [(failing.0, failing.1)];
 
     let e = open(dir.path(), &fs);
     let (code, text) = skip(dir.path(), &fs, &target, &answers(&target));
@@ -1097,8 +1097,8 @@ fn test_skipped_batches_stay_exact_across_a_clear_and_inert_ones_are_dropped() {
     let dir = TempDir::new();
     let fs = PagesFs::new();
     seed_around(dir.path(), &fs, 1);
-    let poison = batches(dir.path(), &fs)[1];
-    let target = [(poison.0, poison.1)];
+    let failing = batches(dir.path(), &fs)[1];
+    let target = [(failing.0, failing.1)];
     let (code, text) = skip(dir.path(), &fs, &target, &answers(&target));
     assert_eq!(code, cmd::EXIT_DONE, "{text}");
 
@@ -1142,7 +1142,7 @@ fn test_skipped_batches_stay_exact_across_a_clear_and_inert_ones_are_dropped() {
         (entries[0].first_lsn, entries[0].last_lsn),
         (next.0, next.1)
     );
-    assert!(log.join(journal::copy_name(poison.0, poison.1)).exists());
+    assert!(log.join(journal::copy_name(failing.0, failing.1)).exists());
 
     let e = open(dir.path(), &fs);
     assert_eq!(body_of(&e, &id_of(1)), None);
@@ -1220,8 +1220,8 @@ fn test_a_repair_cut_at_any_step_leaves_the_folder_before_or_after() {
     let mem = new_mem_fs();
     let fs = PagesFs::over(Arc::new(mem.clone()));
     let restore_reads = seed_around(dir.path(), &fs, 1);
-    let poison = batches(dir.path(), &fs)[1];
-    let target = [(poison.0, poison.1)];
+    let failing = batches(dir.path(), &fs)[1];
+    let target = [(failing.0, failing.1)];
     let base = mem.after_process_crash();
 
     let full = base.after_process_crash();
@@ -1242,7 +1242,7 @@ fn test_a_repair_cut_at_any_step_leaves_the_folder_before_or_after() {
                 let copy = dir
                     .path()
                     .join(LOG_FOLDER)
-                    .join(journal::copy_name(poison.0, poison.1));
+                    .join(journal::copy_name(failing.0, failing.1));
                 assert!(
                     durable::read_file(&after, &copy).is_ok_and(|b| !b.is_empty()),
                     "cut at {at}: the batch is skipped without its copy"
@@ -1267,7 +1267,7 @@ fn test_a_repair_cut_at_any_step_leaves_the_folder_before_or_after() {
             Err(err) => {
                 cuts += 1;
                 assert!(
-                    err.contains(&format!("(lsn {} to {}", poison.0, poison.1)),
+                    err.contains(&format!("(lsn {} to {}", failing.0, failing.1)),
                     "cut at {at}: {err}"
                 );
                 after.set_ops(0);
