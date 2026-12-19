@@ -283,8 +283,6 @@ struct Seen {
     kept: Vec<SkippedBatch>,
     previous_checkpoint: bool,
     watches: BTreeMap<Vec<u8>, Watch>,
-    cleared: Option<(u64, u64)>,
-    reset_since_clear: BTreeSet<Vec<u8>>,
     conflict: Option<Conflict>,
 }
 
@@ -295,11 +293,6 @@ impl Seen {
                 journal::KIND_ENTITY_RESET => (true, "resets"),
                 journal::KIND_ENTITY_CREATE => (false, "creates"),
                 journal::KIND_ENTITY_DROP => (false, "drops"),
-                journal::KIND_CLEAR_ALL => {
-                    self.cleared = Some(range);
-                    self.reset_since_clear.clear();
-                    continue;
-                }
                 _ => continue,
             };
             let w = self.watches.entry(r.entity.clone()).or_insert(Watch {
@@ -323,9 +316,6 @@ impl Seen {
                     if let Some(w) = self.watches.get_mut(&r.entity) {
                         w.reset_open = false;
                     }
-                    if self.cleared.is_some() {
-                        self.reset_since_clear.insert(r.entity.clone());
-                    }
                 }
                 journal::KIND_ENTITY_CREATE | journal::KIND_ENTITY_DROP => {
                     if let Some(w) = self.watches.get_mut(&r.entity) {
@@ -343,14 +333,6 @@ impl Seen {
                             entity: printable(&r.entity),
                             range: w.range,
                             action: w.action,
-                        });
-                    } else if let Some(range) = self.cleared
-                        && !self.reset_since_clear.contains(&r.entity)
-                    {
-                        self.conflict = Some(Conflict {
-                            entity: printable(&r.entity),
-                            range,
-                            action: "clears",
                         });
                     }
                 }
