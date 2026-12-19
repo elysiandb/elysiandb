@@ -504,3 +504,152 @@ fn test_a_restore_whose_final_write_fails_keeps_the_marker() {
     assert_eq!(code, Some(1), "the next start was not refused: {text}");
     assert!(text.contains(REFUSAL), "{text}");
 }
+
+#[derive(Clone)]
+struct MarkerSyncFs {
+    inner: Arc<dyn elysiandb::durable::Fs>,
+    armed: Arc<AtomicBool>,
+    renamed: Arc<elysiandb::sync::Mutex<Option<ThreadId>>>,
+}
+
+impl elysiandb::durable::Fs for MarkerSyncFs {
+    fn open_file(
+        &self,
+        path: &Path,
+        flags: elysiandb::durable::OpenFlags,
+        mode: u32,
+    ) -> Result<Arc<dyn elysiandb::durable::File>, elysiandb::durable::FsError> {
+        self.inner.open_file(path, flags, mode)
+    }
+
+    fn remove(&self, path: &Path) -> Result<(), elysiandb::durable::FsError> {
+        self.inner.remove(path)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> Result<(), elysiandb::durable::FsError> {
+        self.inner.rename(from, to)?;
+        if to.file_name().is_some_and(|n| n == "RESTORING") && self.armed.load(Ordering::SeqCst) {
+            *self.renamed.lock() = Some(thread::current().id());
+        }
+        Ok(())
+    }
+
+    fn read_dir(
+        &self,
+        path: &Path,
+    ) -> Result<Vec<elysiandb::durable::DirEntry>, elysiandb::durable::FsError> {
+        self.inner.read_dir(path)
+    }
+
+    fn mkdir_all(&self, path: &Path, mode: u32) -> Result<(), elysiandb::durable::FsError> {
+        self.inner.mkdir_all(path, mode)
+    }
+
+    fn sync_dir(&self, path: &Path) -> Result<(), elysiandb::durable::FsError> {
+        let mine = {
+            let mut renamed = self.renamed.lock();
+            let mine = *renamed == Some(thread::current().id());
+            if mine {
+                *renamed = None;
+            }
+            mine
+        };
+        if mine {
+            self.armed.store(false, Ordering::SeqCst);
+            return Err(elysiandb::durable::FsError::new(
+                "sync",
+                path,
+                std::io::Error::from_raw_os_error(libc::EIO),
+            ));
+        }
+        self.inner.sync_dir(path)
+    }
+}
+
+fn restore_with_a_marker_sync_error(marked_before: bool) {
+    let _s = crate::hook::setup_with(|cfg| cfg.api.hooks.enabled = false);
+    let fs = MarkerSyncFs {
+        inner: Arc::new(elysiandb::durable::OsFs),
+        armed: Arc::new(AtomicBool::new(false)),
+        renamed: Arc::new(elysiandb::sync::Mutex::new(None)),
+    };
+    let before = storage::hooks();
+    let mut hooks = before.clone();
+    hooks.fs = Some(Arc::new(fs.clone()));
+    let _kept = KeptHooks(Some(before));
+    let _ = storage::close();
+    storage::set_hooks(hooks);
+    storage::load_db();
+    storage::load_json_db();
+    if let Err(err) = security::init_admin_user_if_not_exists() {
+        panic!("cannot create the default admin: {err}");
+    }
+
+    let mut d = Map::from([
+        ("id".to_string(), Value::String("d1".to_string())),
+        ("body".to_string(), Value::String("archived".to_string())),
+    ]);
+    assert!(api::write_entity(b"items", &mut d).is_empty());
+    let mut data = Vec::new();
+    if let Err(err) = backup::create(&mut data, elysiandb::gocompat::time::Time::now()) {
+        panic!("cannot create the archive: {err}");
+    }
+    let mut d = Map::from([
+        ("id".to_string(), Value::String("d1".to_string())),
+        ("body".to_string(), Value::String("current".to_string())),
+    ]);
+    assert!(api::write_entity(b"items", &mut d).is_empty());
+
+    let folder = match globals::config() {
+        Some(cfg) => PathBuf::from(&cfg.store.folder),
+        None => panic!("the configuration is not set"),
+    };
+    let key_path = folder.join(security::KEY_FILENAME);
+    let key = std::fs::read(&key_path).unwrap_or_else(|err| panic!("{err}"));
+    let stale = b"2020-01-01T00:00:00Z\n";
+    if marked_before {
+        std::fs::write(marker(&folder), stale).unwrap_or_else(|err| panic!("{err}"));
+    }
+
+    fs.armed.store(true, Ordering::SeqCst);
+    let err = backup::restore(Cursor::new(data)).expect_err("the folder sync error was dropped");
+    assert!(
+        !fs.armed.load(Ordering::SeqCst),
+        "the marker was not renamed"
+    );
+    assert!(err.to_string().contains("sync"), "{err}");
+
+    if marked_before {
+        assert!(
+            marker(&folder).exists(),
+            "the marker of an earlier interrupted restore was removed"
+        );
+    } else {
+        assert!(
+            !marker(&folder).exists(),
+            "the failed restore left a marker"
+        );
+    }
+    assert_eq!(
+        std::fs::read(&key_path).unwrap_or_else(|err| panic!("{err}")),
+        key,
+        "the key changed"
+    );
+    let got = api::read_entity_by_id(b"items", b"d1").unwrap_or_else(|| panic!("d1 is gone"));
+    assert_eq!(
+        got.get("body").and_then(Value::as_str),
+        Some("current"),
+        "the data changed"
+    );
+    assert_eq!(backup::restore_was_interrupted(), marked_before);
+}
+
+#[test]
+fn test_a_marker_sync_error_leaves_no_marker_and_touches_nothing() {
+    restore_with_a_marker_sync_error(false);
+}
+
+#[test]
+fn test_a_marker_sync_error_keeps_the_marker_of_an_earlier_interrupted_restore() {
+    restore_with_a_marker_sync_error(true);
+}
