@@ -14,5 +14,6 @@ pub(crate) use create::{close_file, create_temp};
 pub use periodic::{run_periodic, start_periodic};
 pub use restore::{
     Report, apply, new_upload, remove_abandoned_uploads, restore, restore_was_interrupted, verify,
+    verify_restore,
 };
 pub use status::{Status, current_status};

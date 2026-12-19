@@ -270,6 +270,7 @@ fn options(dir: &Path) -> Options {
     Options {
         folder: dir.to_path_buf(),
         durability: journal::Mode::Sync,
+        unlimited_references: true,
         ..Options::default()
     }
 }

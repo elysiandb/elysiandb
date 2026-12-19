@@ -9,8 +9,8 @@ use crate::ariane::{self, ERR_WRITE_FAILED};
 use crate::gocompat::json::append_string;
 use crate::httpd::{
     Admission, DEFAULT_MAX_REQUEST_BODY_SIZE, HEADER_EXPECT, Handler, RequestCtx, RequestHeader,
-    STATUS_INSUFFICIENT_STORAGE, STATUS_INTERNAL_SERVER_ERROR, STATUS_SERVICE_UNAVAILABLE, Server,
-    ServerConfig, bind_tcp4,
+    STATUS_BAD_REQUEST, STATUS_INSUFFICIENT_STORAGE, STATUS_INTERNAL_SERVER_ERROR,
+    STATUS_SERVICE_UNAVAILABLE, Server, ServerConfig, bind_tcp4,
 };
 use crate::httprouter::Router;
 use crate::kv;
@@ -130,6 +130,8 @@ fn send_write_failure(ctx: &mut RequestCtx, failure: WriteFailure) {
             "entity cannot hold more documents",
         ),
         WriteFailure::Unencodable => (STATUS_INTERNAL_SERVER_ERROR, "cannot encode the document"),
+        WriteFailure::ReferencePathTooLong => (STATUS_BAD_REQUEST, "reference path too long"),
+        WriteFailure::TooManyReferences => (STATUS_BAD_REQUEST, "too many references"),
     };
 
     ctx.response.reset();

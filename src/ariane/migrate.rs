@@ -261,6 +261,7 @@ fn nested_options(dir: &Path, shards: i64, files: Option<Arc<dyn Fs>>) -> Option
         shards,
         durability: journal::Mode::Write,
         fs: files,
+        unlimited_references: true,
         ..Options::default()
     }
 }
