@@ -17,4 +17,5 @@ pub use storage::{
     release_indexes, reset_store, set_hooks, value_cache_bytes, wake_indexes, write_json_db,
     write_refusal, write_store_db, write_to_db,
 };
+pub(crate) use storage::{KeyWrite, put_key_value_deferred, wait_key_value};
 pub use wildcard::match_glob;

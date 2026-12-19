@@ -35,7 +35,7 @@ store:
   shards: 512
   flushIntervalSeconds: 5
   crashRecovery: { enabled: true, maxLogMB: 100 }
-  durability: default     # default | fsync
+  durability: default     # default | write | fsync
   memory:
     limitMB: 0            # 0 = no budget
 server:
@@ -108,7 +108,7 @@ Every key added after 0.2.4 is optional. Their defaults keep the 0.2.4 answers, 
 | **store.crashRecovery.enabled**      | Writes each change to the log before answering, so that it survives a `kill -9` (see Durability). On when the key is not set |
 | **store.crashRecovery.maxLogMB**     | Log written since the last checkpoint that triggers a new checkpoint. `0` or unset means 100; a value from 1 to 63 is raised to 64 with a warning; a negative value stops ElysianDB at startup (see Crash recovery limits) |
 | **store.crashRecovery.maxReplayMB**  | Log that may be written while checkpoints are stopped, which bounds the replay of the next start. `0` or unset means 512; it must be at least 256 and twice `maxLogMB` (see Crash recovery limits) |
-| **store.durability**                 | `default`, or `fsync` to sync the log once per group of writes, so that acknowledged writes survive a power cut |
+| **store.durability**                 | `default` and `fsync` sync the log once per group of writes before answering, so that acknowledged writes survive a power cut. `write` answers once the log is written, before it is synced. With `store.crashRecovery.enabled: false`, `default` and `write` write the log in the background, and `fsync` still syncs it before answering |
 | **store.minFreeDiskMB**              | Free disk space under which writes are refused (see Degraded cases below). `0` (default) means 64, `-1` turns the check off |
 | **store.backup.folder**              | Folder of the periodic backups. Empty by default: no periodic backup |
 | **store.backup.everyMinutes**        | Period of the backups written to `store.backup.folder`. `0` (default) turns them off |
@@ -726,26 +726,27 @@ This section describes Ariane, the ElysianDB storage engine (`engine.name: inter
 
 | Setting | Guarantee |
 | ------- | --------- |
-| `store.crashRecovery.enabled: true`, or not set | A change is written to the log before the answer: it survives a `kill -9`, not a power cut. While a disk error on the log lasts, stopping the server has the effect of a power cut (see Degraded cases) |
+| `store.crashRecovery.enabled: true`, or not set | A change is written to the log and synced before the answer: it survives a `kill -9` and a power cut |
+| `store.durability: write` | A change is written to the log before the answer, without waiting for the sync: it survives a `kill -9`, not a power cut. While a disk error on the log lasts, stopping the server has the effect of a power cut (see Degraded cases) |
 | `store.crashRecovery.enabled: false` | Changes are written in the background every `store.flushIntervalSeconds`: a crash loses what was not written yet, up to that window while the disk answers |
-| `store.durability: fsync` | The log is synced once per group of writes before the answer: it survives a power cut |
+| `store.durability: fsync` | The log is synced once per group of writes before the answer, even with `store.crashRecovery.enabled: false`: it survives a power cut |
 | `POST /save`, TCP `SAVE` | Writes a checkpoint and syncs it, without blocking other requests |
 
 With `store.crashRecovery.enabled` on, a change is acknowledged only once the log has accepted it. Every file the engine writes goes through one durability layer (log segments, page segments, `MANIFEST` and the key-value checkpoint), which syncs a file before the directory entry that names it and names a new file only once it is complete. Its tests cut the power at every single write, sync and rename of a workload with checkpoints and compaction, and check that every acknowledged write is there after the restart; they also damage, truncate or remove each kind of file, fill the disk, and restart the engine many times in a row.
 
 What each case gives:
 
-| Event | `store.crashRecovery.enabled` | With `store.durability: fsync` too |
-| ----- | ------------------------------ | ---------------------------------- |
+| Event | `store.crashRecovery.enabled` | With `store.durability: write` |
+| ----- | ------------------------------ | ------------------------------ |
 | `kill -9`, at any moment while the disk answers (mass insert, checkpoint, compaction, backup, migration, cleaning, shutdown) | No confirmed write lost, no corruption, automatic recovery | Same |
-| Power cut | No corruption, automatic recovery; the last confirmed writes that were not synced yet are lost (the log is synced in the background every 8 MB) | No confirmed write lost, no corruption, automatic recovery |
-| Stop of the server (`kill -9`, `SIGTERM`, restart) during a disk error on the log | Same as a power cut | No confirmed write lost, no corruption, automatic recovery |
+| Power cut | No confirmed write lost, no corruption, automatic recovery | No corruption, automatic recovery; the last confirmed writes that were not synced yet are lost (the log is synced in the background every 8 MB) |
+| Stop of the server (`kill -9`, `SIGTERM`, restart) during a disk error on the log | No confirmed write lost, no corruption, automatic recovery | Same as a power cut |
 
-With `fsync`, concurrent writers share one sync, which covers all of them: its cost does not grow with the number of requests, even on a mechanical disk, but each write waits for one sync. Files are synced before the directory entry that names them, and the directory is synced after each rename.
+When the log is synced before the answer, concurrent writers share one sync, which covers all of them: its cost does not grow with the number of requests, even on a mechanical disk, but each write waits for one sync. Files are synced before the directory entry that names them, and the directory is synced after each rename.
 
 Every batch of the log has a checksum and its position, every page has a checksum, and `MANIFEST` is written whole under a new name with the previous one kept in `MANIFEST.prev`. So:
 
-* a torn or truncated end of log is dropped at the next start and logged at `WARN`: those writes were never acknowledged with `fsync`;
+* a torn or truncated end of log is dropped at the next start and logged at `WARN`: those writes were never acknowledged, unless `store.durability: write` is set, or `store.crashRecovery.enabled` is off without `store.durability: fsync`;
 * damage before the end of the log stops the replay there, since what follows may depend on it: the rest of the segment is kept in `<segment>.tail.damaged`, the following segments are renamed `<segment>.damaged`, an `ERROR` is logged and the server starts with what comes before. Keep these files for analysis, and restore a backup if the lost writes matter;
 * a partly written page or an interrupted checkpoint is never read as valid: the start falls back on the previous complete checkpoint, or on the log.
 
@@ -772,7 +773,7 @@ The API cache keeps its own limit, `api.cache.maxMB` (128 MB by default), and re
 
 **One process per folder.** The engine locks `elysiandb.lock` in the data folder. A second process on the same folder, `elysiandb backup` on the folder of a running server for example, stops with an error.
 
-**Shutdown.** On `SIGTERM`, ElysianDB stops accepting requests, lets the requests in flight finish (up to 5 seconds), writes the log, then writes a last checkpoint for up to 3 seconds. The log comes first, with all the time that is left, and the whole takes at most 8 seconds from the signal: it therefore leaves within the 10 seconds that `docker stop` gives it. With `store.crashRecovery.enabled` off and without `store.durability: fsync`, the log write is the one step that this limit does not cut, since it carries confirmed changes: on a very slow disk, the shutdown can then last longer. When the checkpoint cannot finish in time, a `WARN` says so and the next start replays the log, which is already written, without any loss. When the log itself cannot be written or synced, an `ERROR` `cannot flush the log at shutdown` says so. During a disk error on the log, the server should be kept running instead (see Degraded cases). Otherwise, when time ran out (the message carries `limit_ms`), no confirmed write is lost by the stop: every one is in the log, and without `store.durability: fsync` the last ones may not be synced yet, which is what a `kill -9` gives with `store.crashRecovery.enabled` on (see Durability).
+**Shutdown.** On `SIGTERM`, ElysianDB stops accepting requests, lets the requests in flight finish (up to 5 seconds), writes the log, then writes a last checkpoint for up to 3 seconds. The log comes first, with all the time that is left, and the whole takes at most 8 seconds from the signal: it therefore leaves within the 10 seconds that `docker stop` gives it. With `store.crashRecovery.enabled` off and without `store.durability: fsync`, the log write is the one step that this limit does not cut, since it carries confirmed changes: on a very slow disk, the shutdown can then last longer. When the checkpoint cannot finish in time, a `WARN` says so and the next start replays the log, which is already written, without any loss. When the log itself cannot be written or synced, an `ERROR` `cannot flush the log at shutdown` says so. During a disk error on the log, the server should be kept running instead (see Degraded cases). Otherwise, when time ran out (the message carries `limit_ms`), no confirmed write is lost by the stop: every one is in the log, and with `store.durability: write` the last ones may not be synced yet, which is what a `kill -9` gives with that setting (see Durability).
 
 **Starting.** A start reads the last checkpoint, then replays the log written since. The log is bounded: a checkpoint starts at `store.crashRecovery.maxLogMB`, and another one follows at once if the log reaches twice that value, or 256 MB when that is more. The index changes of a replay are grouped like those of a mass insert, so the duration of a start follows the size of this log, not the volume of the data. The logs announce it: `replaying the log` with the size and an estimate, `log replay in progress` every 5 seconds, `log replayed` with the duration, and `ready to serve` with the total. During the replay the HTTP server is not listening yet, so `GET /health` gets no answer; it then answers `503` for at most 5 minutes while the hook views are computed for the first time. The `HEALTHCHECK` of the image covers both with a start period of 6 minutes.
 
@@ -785,9 +786,9 @@ The API cache keeps its own limit, `api.cache.maxMB` (128 MB by default), and re
 | Failed checkpoint | An `ERROR` is logged and the problem `flush_failing` is raised. Nothing is lost: the data stays in the log and the checkpoint is tried again. When the pages could not be synchronized to disk, an `ERROR` says so and the checkpoint is tried again 10 seconds later; the third such failure stops checkpoints until a restart (see Stopped checkpoints) |
 | Memory at the container limit | With an explicit `store.memory.limitMB`, a budget above 90 % of the limit of the container is lowered to it with a `WARN`, and the process stays within it (see Memory budget) |
 
-**During a disk error on the log, keep the server running.** Do not stop it, restart it, or let an orchestrator or a supervisor replace it while the problem `recovery_write_failing` is raised. This error does not change the answers of `/health` and `/ready`, since reads are served. Repair the storage instead (free space, quota, volume): the log write is retried by itself, and writes resume without a restart. With the default durability, the last confirmed writes that were not synced yet are held in memory until that retry succeeds, so stopping the server at that point has the effect of a power cut. With `store.durability: fsync`, a stop loses no confirmed write.
+**During a disk error on the log, keep the server running.** Do not stop it, restart it, or let an orchestrator or a supervisor replace it while the problem `recovery_write_failing` is raised. This error does not change the answers of `/health` and `/ready`, since reads are served. Repair the storage instead (free space, quota, volume): the log write is retried by itself, and writes resume without a restart. With `store.durability: write`, the last confirmed writes that were not synced yet are held in memory until that retry succeeds, so stopping the server at that point has the effect of a power cut. With the default durability, or `fsync`, a stop loses no confirmed write.
 
-A write answered `507` or `503` while it was being written can still appear later, when the disk answers again or after the next start. With `store.crashRecovery.enabled` on, the opposite, a write answered as done that is lost, happens only in two cases, both without `store.durability: fsync`: a power cut, and a stop of the server during a disk error on the log.
+A write answered `507` or `503` while it was being written can still appear later, when the disk answers again or after the next start. With `store.crashRecovery.enabled` on, the opposite, a write answered as done that is lost, happens only in two cases, both with `store.durability: write`: a power cut, and a stop of the server during a disk error on the log.
 
 ### Stopped checkpoints
 
@@ -2821,7 +2822,7 @@ make http_benchmark BASE_URL=http://127.0.0.1:8089 AUTH_TOKEN=my-secret-token DU
 To measure another configuration on the same data, restart the server with it on the same folder and run only the run phase:
 
 ```bash
-make http_benchmark_run BASE_URL=http://127.0.0.1:8089 AUTH_TOKEN=my-secret-token DURABILITY=default CACHE=on OUT=default-cache.json
+make http_benchmark_run BASE_URL=http://127.0.0.1:8089 AUTH_TOKEN=my-secret-token DURABILITY=write CACHE=on OUT=write-cache.json
 ```
 
 The results file (`format`: `elysiandb-k6-bench/1`) holds the parameters, the labels, the server version and the indexes found before the measure, then one entry per measured window in `scenarios`:

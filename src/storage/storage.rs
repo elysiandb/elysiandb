@@ -90,14 +90,16 @@ fn seconds(n: i64) -> Duration {
 }
 
 pub fn options(cfg: &Config, mode: OpenMode) -> ariane::Options {
-    let mut durability = journal::Mode::Background;
-    if cfg.store.crash_recovery.recovers() {
-        durability = journal::Mode::Write;
-    }
-
-    if strings::equal_fold(cfg.store.durability.as_bytes(), b"fsync") {
-        durability = journal::Mode::Sync;
-    }
+    let chosen = |v: &[u8]| strings::equal_fold(cfg.store.durability.as_bytes(), v);
+    let durability = if chosen(b"fsync") {
+        journal::Mode::Sync
+    } else if !cfg.store.crash_recovery.recovers() {
+        journal::Mode::Background
+    } else if chosen(b"write") {
+        journal::Mode::Write
+    } else {
+        journal::Mode::Sync
+    };
 
     let interval = seconds(cfg.store.flush_interval_seconds);
 
@@ -524,14 +526,43 @@ pub fn put_key_value_with_expiration(
     store_key_value(key, value, expires_at, expires_at <= 0)
 }
 
+pub(crate) struct KeyWrite {
+    engine: Arc<Engine>,
+    ticket: journal::Ticket,
+}
+
+pub(crate) fn put_key_value_deferred(
+    key: &[u8],
+    value: &[u8],
+    expires_at: i64,
+) -> Result<Option<KeyWrite>, BoxError> {
+    stage_key_value(key, value, expires_at, expires_at <= 0)
+}
+
+pub(crate) fn wait_key_value(w: &KeyWrite) -> Result<(), BoxError> {
+    w.engine.wait_durable(&w.ticket)
+}
+
 fn store_key_value(
+    key: &[u8],
+    value: &[u8],
+    expires_at: i64,
+    keep_ttl: bool,
+) -> Result<(), BoxError> {
+    match stage_key_value(key, value, expires_at, keep_ttl)? {
+        Some(w) => wait_key_value(&w),
+        None => Ok(()),
+    }
+}
+
+fn stage_key_value(
     key: &[u8],
     value: &[u8],
     mut expires_at: i64,
     keep_ttl: bool,
-) -> Result<(), BoxError> {
+) -> Result<Option<KeyWrite>, BoxError> {
     if globals::is_api_key(key) {
-        return Ok(());
+        return Ok(None);
     }
 
     let Some(e) = CURRENT.load_full() else {
@@ -542,7 +573,8 @@ fn store_key_value(
         expires_at = exp;
     }
 
-    e.kv_put(key, value, expires_at)
+    let ticket = e.kv_put_ticket(key, value, expires_at)?;
+    Ok(Some(KeyWrite { engine: e, ticket }))
 }
 
 pub fn delete_by_key(key: &[u8]) {
