@@ -238,6 +238,16 @@ impl Engine {
     }
 
     pub fn kv_put(&self, key: &[u8], value: &[u8], expires_at: i64) -> Result<(), BoxError> {
+        let ticket = self.kv_put_ticket(key, value, expires_at)?;
+        self.wait_durable(&ticket)
+    }
+
+    pub(crate) fn kv_put_ticket(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        expires_at: i64,
+    ) -> Result<journal::Ticket, BoxError> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(Box::new(Error::Closed));
         }
@@ -271,7 +281,7 @@ impl Engine {
         );
         drop(sh);
 
-        self.wait_durable(&ticket)
+        Ok(ticket)
     }
 
     pub fn kv_delete(&self, key: &[u8]) -> bool {

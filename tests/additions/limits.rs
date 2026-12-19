@@ -117,6 +117,50 @@ fn test_a_tcp_line_longer_than_the_configured_limit_ends_the_connection() {
 }
 
 #[test]
+fn test_the_durability_follows_the_configuration() {
+    let dir = TempDir::new();
+    let path = dir.path().join("elysian.yaml");
+    let recovery = [
+        ("", true),
+        ("  crashRecovery:\n    enabled: true\n", true),
+        ("  crashRecovery:\n    enabled: false\n", false),
+    ];
+    let values = [
+        ("", None),
+        ("  durability: default\n", None),
+        ("  durability: DEFAULT\n", None),
+        ("  durability: write\n", Some(Mode::Write)),
+        ("  durability: Write\n", Some(Mode::Write)),
+        ("  durability: fsync\n", Some(Mode::Sync)),
+        ("  durability: FSYNC\n", Some(Mode::Sync)),
+    ];
+    for (crash, on) in recovery {
+        for (value, chosen) in values {
+            let yaml = format!("store:\n  folder: data\n{crash}{value}");
+            std::fs::write(&path, &yaml).expect("write the configuration");
+            let cfg = match load_config(&path) {
+                Ok(cfg) => cfg,
+                Err(e) => panic!("{yaml}: {e}"),
+            };
+            let want = match (chosen, on) {
+                (Some(Mode::Sync), _) => Mode::Sync,
+                (_, false) => Mode::Background,
+                (Some(mode), true) => mode,
+                (None, true) => Mode::Sync,
+            };
+            let opts = storage::options(&cfg, OpenMode::Server);
+            assert_eq!(opts.durability, want, "{yaml}");
+        }
+    }
+
+    std::fs::write(&path, "store:\n  durability: always\n").expect("write the configuration");
+    match load_config(&path) {
+        Ok(_) => panic!("an unknown durability was accepted"),
+        Err(e) => assert!(e.to_string().contains("use default, write or fsync"), "{e}"),
+    }
+}
+
+#[test]
 fn test_crash_recovery_is_on_unless_the_configuration_turns_it_off() {
     let dir = TempDir::new();
     let path = dir.path().join("elysian.yaml");
@@ -146,7 +190,7 @@ fn test_crash_recovery_is_on_unless_the_configuration_turns_it_off() {
         };
         assert_eq!(cfg.store.crash_recovery.recovers(), on, "{yaml}");
         let opts = storage::options(&cfg, OpenMode::Server);
-        let want = if on { Mode::Write } else { Mode::Background };
+        let want = if on { Mode::Sync } else { Mode::Background };
         assert_eq!(opts.durability, want, "{yaml}");
         assert_eq!(opts.legacy_recovery, legacy, "{yaml}");
     }
