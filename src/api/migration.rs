@@ -1,10 +1,12 @@
 use std::fmt;
 
+use crate::ariane;
 use crate::gocompat::json::{self, Map, Value};
 use crate::json_struct;
 use crate::query::Filters;
 
 use super::field::{NotAnObject, set_nested_field};
+use super::references::reference_limit;
 use super::storage::{list_entities, update_entity_by_id};
 
 json_struct! {
@@ -23,6 +25,7 @@ pub enum MigrationError {
     UnsupportedAction(String),
     MissingId,
     NotAnObject(NotAnObject),
+    References(ariane::Error),
 }
 
 impl fmt::Display for MigrationError {
@@ -31,6 +34,7 @@ impl fmt::Display for MigrationError {
             MigrationError::UnsupportedAction(action) => write!(f, "unsupported action: {action}"),
             MigrationError::MissingId => f.write_str("missing id"),
             MigrationError::NotAnObject(err) => err.fmt(f),
+            MigrationError::References(err) => err.fmt(f),
         }
     }
 }
@@ -128,11 +132,31 @@ pub fn execute_migrations_count(
     (updated, Ok(()))
 }
 
+fn first_reference_limit(
+    entity: &[u8],
+    entities: &[Map],
+    properties: Option<&Map>,
+) -> Option<ariane::Error> {
+    entities.iter().find_map(|ent| {
+        let mut ent = ent.clone();
+        if let Some(properties) = properties {
+            for (key, value) in properties {
+                let _ = set_nested_field(&mut ent, key, value.clone());
+            }
+        }
+        reference_limit(entity, &ent)
+    })
+}
+
 fn execute_migration_set_action(
     entity: &[u8],
     properties: Option<&Map>,
 ) -> (usize, Result<(), MigrationError>) {
     let entities = list_entities(entity, 0, 0, b"", true, Some(&Filters::new()), b"", b"all");
+    if let Some(err) = first_reference_limit(entity, &entities, properties) {
+        return (0, Err(MigrationError::References(err)));
+    }
+
     let mut updated = 0;
 
     for mut ent in entities {

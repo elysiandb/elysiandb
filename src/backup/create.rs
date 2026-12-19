@@ -719,7 +719,7 @@ fn write_documents(w: &mut dyn Write, snap: &Snapshot, pace: bool) -> (i64, Resu
     (count, failed.map_or(Ok(()), Err))
 }
 
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+pub(super) fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
