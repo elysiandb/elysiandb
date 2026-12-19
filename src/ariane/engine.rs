@@ -121,6 +121,10 @@ pub enum ReplayEvent<'a> {
         recs: &'a [Record],
         cause: &'a str,
     },
+    Skipped {
+        at: &'a journal::BatchAt,
+        recs: &'a [Record],
+    },
     Done {
         stats: &'a journal::ReplayStats,
     },
@@ -617,6 +621,35 @@ pub(crate) fn report_failed_batch(
     (first, last)
 }
 
+fn entity_names(recs: &[Record]) -> String {
+    let mut entities: Vec<&[u8]> = Vec::new();
+    for r in recs {
+        if !r.entity.is_empty() && !entities.contains(&r.entity.as_slice()) {
+            entities.push(&r.entity);
+        }
+    }
+    let names: Vec<Cow<'_, str>> = entities
+        .iter()
+        .map(|e| String::from_utf8_lossy(e))
+        .collect();
+
+    names.join(",")
+}
+
+fn report_skipped_batch(recs: &[Record], at: &journal::BatchAt) {
+    let (first, last) = journal::lsn_range(recs);
+    ENGINE_LOG.warn(
+        "a logged batch is skipped at replay",
+        crate::kv![
+            "entities" => entity_names(recs),
+            "lsn" => first,
+            "last_lsn" => last,
+            "segment" => at.segment,
+            "records" => recs.len(),
+        ],
+    );
+}
+
 impl Engine {
     pub(crate) fn stop_after_failed_batch(
         &self,
@@ -769,11 +802,22 @@ impl Engine {
             );
         }
 
+        let skipped = match journal::read_skipped(&*self.files(), self.journal().dir()) {
+            Ok(list) => list,
+            Err(err) => return Err(errors::wrap("cannot replay the log: ", err)),
+        };
         let check = self.opts.check_only;
         let hook = self.opts.on_replay_batch.clone();
         let mut last_note = began;
         let mut applied = 0usize;
         let stats = self.journal().replay_batches(from, check, |recs, at| {
+            if !skipped.is_empty() && skipped.contains(&journal::SkippedBatch::of(at, recs)) {
+                report_skipped_batch(recs, at);
+                if let Some(h) = &hook {
+                    h(ReplayEvent::Skipped { at, recs });
+                }
+                return Ok(());
+            }
             if let Some(h) = &hook
                 && h(ReplayEvent::Batch { at, recs }) == ReplayStep::Skip
             {

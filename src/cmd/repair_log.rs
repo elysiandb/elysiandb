@@ -1,0 +1,668 @@
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::io::{BufRead, BufReader, Read};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::ExitStatusExt;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::ariane::{self, Engine, LOG_FOLDER, ReplayEvent, ReplayStep};
+use crate::backup;
+use crate::boot;
+use crate::durable::{self, Fs, filepath};
+use crate::globals::{self, RED, RESET};
+use crate::gocompat::errors::BoxError;
+use crate::gocompat::strings::trim_space;
+use crate::journal::{self, BatchAt, ReadOnlyFs, Record, ReplayStats, SkippedBatch, lsn_range};
+use crate::storage;
+use crate::sync::Mutex;
+
+use super::cmd::{
+    REPAIR_LOG_COMMAND, command_args, exit, os_args, print, printf, with_stdin, write_fd,
+};
+
+pub type Sink = Arc<dyn Fn(&[u8]) + Send + Sync>;
+
+const CHECK_WORKER_ENV: &str = "ELYSIANDB_REPAIR_LOG_CHECK";
+const MARK: &[u8] = b"\x1erepair-log ";
+const MARK_BATCH: &[u8] = b"batch ";
+const MARK_END: &[u8] = b"end";
+const PROGRESS_EVERY: Duration = Duration::from_secs(5);
+
+pub const EXIT_DONE: i32 = 0;
+pub const EXIT_ERROR: i32 = 1;
+pub const EXIT_LOCKED: i32 = 2;
+pub const EXIT_FAILING_BATCH: i32 = 3;
+pub const EXIT_REFUSED: i32 = 4;
+
+fn usage() -> String {
+    format!(
+        "usage: elysiandb {REPAIR_LOG_COMMAND} --check | --lsn <first>-<last> [--lsn <first>-<last> ...]\n"
+    )
+}
+
+enum Request {
+    Check,
+    Skip(Vec<(u64, u64)>),
+}
+
+fn parse_range(text: &[u8]) -> Option<(u64, u64)> {
+    let text = std::str::from_utf8(text).ok()?;
+    let (first, last) = text.split_once('-')?;
+    let all_digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+    if !all_digits(first) || !all_digits(last) {
+        return None;
+    }
+    let first: u64 = first.parse().ok()?;
+    let last: u64 = last.parse().ok()?;
+    (first <= last).then_some((first, last))
+}
+
+fn parse_request<S: AsRef<[u8]>>(args: &[S]) -> Option<Request> {
+    if args.len() == 1 && args[0].as_ref() == b"--check" {
+        return Some(Request::Check);
+    }
+
+    let mut ranges = BTreeSet::new();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if arg.as_ref() != b"--lsn" {
+            return None;
+        }
+        ranges.insert(parse_range(it.next()?.as_ref())?);
+    }
+
+    (!ranges.is_empty()).then(|| Request::Skip(ranges.into_iter().collect()))
+}
+
+pub fn repair_log() {
+    if std::env::var_os(CHECK_WORKER_ENV).is_some() {
+        exit(run_check_worker());
+        return;
+    }
+
+    let args = command_args();
+    exit(run_repair_log(&args));
+}
+
+pub fn run_repair_log<S: AsRef<[u8]>>(args: &[S]) -> i32 {
+    let Some(request) = parse_request(args) else {
+        printf(usage());
+        return EXIT_ERROR;
+    };
+
+    if backup::restore_was_interrupted() {
+        printf(
+            "A restore was interrupted, run `elysiandb restore` again before repairing the data folder.\n",
+        );
+        return EXIT_ERROR;
+    }
+
+    match request {
+        Request::Check => start_check(),
+        Request::Skip(ranges) => {
+            let Some(cfg) = globals::config() else {
+                printf("The configuration is not set.\n");
+                return EXIT_ERROR;
+            };
+            boot::apply_memory_limit();
+            let opts = storage::options(&cfg, storage::MODE_SERVER);
+            let out: Sink = Arc::new(|b: &[u8]| printf(b));
+            with_stdin(|input| skip_batches(opts, &ranges, input, out))
+        }
+    }
+}
+
+fn start_check() -> i32 {
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(err) => {
+            printf(format!("{RED}Cannot start the check: {err}{RESET}\n"));
+            return EXIT_ERROR;
+        }
+    };
+
+    let mut cmd = Command::new(exe);
+    for arg in os_args().iter().skip(1) {
+        cmd.arg(OsStr::from_bytes(arg));
+    }
+    cmd.env(CHECK_WORKER_ENV, "1");
+
+    supervise(cmd)
+}
+
+#[derive(Clone, Copy)]
+struct Announced {
+    first: u64,
+    last: u64,
+    segment: u64,
+    offset: u64,
+    records: u64,
+    bytes: u64,
+}
+
+fn parse_announce(text: &[u8]) -> Option<Announced> {
+    let text = std::str::from_utf8(text).ok()?;
+    let mut fields = text.split_ascii_whitespace().map(str::parse::<u64>);
+    let mut next = || fields.next()?.ok();
+    Some(Announced {
+        first: next()?,
+        last: next()?,
+        segment: next()?,
+        offset: next()?,
+        records: next()?,
+        bytes: next()?,
+    })
+}
+
+#[doc(hidden)]
+pub fn supervise(mut cmd: Command) -> i32 {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            printf(format!("{RED}Cannot start the check: {err}{RESET}\n"));
+            return EXIT_ERROR;
+        }
+    };
+
+    let mut current: Option<Announced> = None;
+    if let Some(out) = child.stdout.take() {
+        let mut reader = BufReader::new(out);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            match reader.read_until(b'\n', &mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+
+            let Some(rest) = line.strip_prefix(MARK) else {
+                print(&line);
+                continue;
+            };
+            let rest = rest.strip_suffix(b"\n").unwrap_or(rest);
+            if let Some(batch) = rest.strip_prefix(MARK_BATCH) {
+                current = parse_announce(batch);
+            } else if rest == MARK_END {
+                current = None;
+            }
+        }
+    }
+
+    let status = match child.wait() {
+        Ok(status) => status,
+        Err(err) => {
+            printf(format!("{RED}Cannot follow the check: {err}{RESET}\n"));
+            return EXIT_ERROR;
+        }
+    };
+
+    if let Some(code) = status.code() {
+        return code;
+    }
+
+    let signal = status.signal().unwrap_or_default();
+    match current {
+        Some(b) => {
+            printf(format!(
+                "The check stopped (signal {signal}) while applying batch lsn {} to {} (segment {}, offset {}, {} records, {} bytes).\n",
+                b.first, b.last, b.segment, b.offset, b.records, b.bytes
+            ));
+            printf(skip_hint(b.first, b.last));
+            EXIT_FAILING_BATCH
+        }
+        None => {
+            printf(format!(
+                "{RED}The check stopped (signal {signal}) outside the replay of a batch.{RESET}\n"
+            ));
+            EXIT_ERROR
+        }
+    }
+}
+
+fn skip_hint(first: u64, last: u64) -> String {
+    format!("To skip it: elysiandb {REPAIR_LOG_COMMAND} --lsn {first}-{last}\n")
+}
+
+fn run_check_worker() -> i32 {
+    let out: Sink = Arc::new(|b: &[u8]| write_fd(libc::STDOUT_FILENO, b));
+    let Some(cfg) = globals::config() else {
+        out(b"The configuration is not set.\n");
+        return EXIT_ERROR;
+    };
+
+    boot::apply_memory_limit();
+    check_worker(storage::options(&cfg, storage::MODE_SERVER), out)
+}
+
+struct Failure {
+    first: u64,
+    last: u64,
+    segment: u32,
+    offset: u32,
+    records: usize,
+    entities: String,
+    cause: String,
+}
+
+struct Target {
+    batch: SkippedBatch,
+    records: usize,
+    entities: String,
+}
+
+#[derive(Default)]
+struct Seen {
+    failure: Option<Failure>,
+    stats: Option<ReplayStats>,
+    targets: Vec<Target>,
+    partial: Option<((u64, u64), (u64, u64))>,
+    kept: Vec<SkippedBatch>,
+}
+
+struct DryReplay {
+    opened: Result<Arc<Engine>, BoxError>,
+    files: ReadOnlyFs,
+    seen: Seen,
+    folder: PathBuf,
+}
+
+impl DryReplay {
+    fn close(&self) {
+        if let Ok(e) = &self.opened {
+            e.abandon();
+        }
+    }
+}
+
+fn printable(text: &[u8]) -> String {
+    String::from_utf8_lossy(text)
+        .chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
+fn entity_names(recs: &[Record]) -> String {
+    let mut names: Vec<&[u8]> = Vec::new();
+    for r in recs {
+        if !r.entity.is_empty() && !names.contains(&r.entity.as_slice()) {
+            names.push(&r.entity);
+        }
+    }
+
+    names
+        .iter()
+        .map(|n| printable(n))
+        .collect::<Vec<String>>()
+        .join(",")
+}
+
+fn with_entities(entities: &str) -> String {
+    if entities.is_empty() {
+        return String::new();
+    }
+
+    format!(", entities {entities}")
+}
+
+fn announce(at: &BatchAt, recs: &[Record]) -> Vec<u8> {
+    let (first, last) = lsn_range(recs);
+    let mut line = MARK.to_vec();
+    line.extend_from_slice(MARK_BATCH);
+    line.extend_from_slice(
+        format!(
+            "{first} {last} {} {} {} {}\n",
+            at.segment,
+            at.offset,
+            recs.len(),
+            at.size
+        )
+        .as_bytes(),
+    );
+    line
+}
+
+fn end_mark() -> Vec<u8> {
+    let mut line = MARK.to_vec();
+    line.extend_from_slice(MARK_END);
+    line.push(b'\n');
+    line
+}
+
+fn dry_replay(
+    mut opts: ariane::Options,
+    out: &Sink,
+    ranges: &[(u64, u64)],
+    announcing: bool,
+) -> DryReplay {
+    let files = ReadOnlyFs::new(durable::or(opts.fs.take()));
+    opts.fs = Some(Arc::new(files.clone()));
+    opts.check_only = true;
+    let folder = opts.folder.clone();
+
+    let seen: Arc<Mutex<Seen>> = Arc::new(Mutex::new(Seen::default()));
+    let progress = Mutex::new((Instant::now(), 0usize));
+    let hook_out = out.clone();
+    let hook_seen = seen.clone();
+    let ranges = ranges.to_vec();
+    opts.on_replay_batch = Some(Arc::new(move |event: ReplayEvent<'_>| {
+        match event {
+            ReplayEvent::Batch { at, recs } => {
+                let range = lsn_range(recs);
+                if ranges.contains(&range) {
+                    hook_seen.lock().targets.push(Target {
+                        batch: SkippedBatch::of(at, recs),
+                        records: recs.len(),
+                        entities: entity_names(recs),
+                    });
+                    return ReplayStep::Skip;
+                }
+                if let Some(wanted) = ranges
+                    .iter()
+                    .find(|(first, last)| *first <= range.1 && *last >= range.0)
+                {
+                    let mut seen = hook_seen.lock();
+                    if seen.partial.is_none() {
+                        seen.partial = Some((*wanted, range));
+                    }
+                    return ReplayStep::Skip;
+                }
+                if announcing {
+                    hook_out(&announce(at, recs));
+                    let mut p = progress.lock();
+                    p.1 += 1;
+                    if p.0.elapsed() >= PROGRESS_EVERY {
+                        p.0 = Instant::now();
+                        hook_out(
+                            format!("  {} batches replayed, lsn {}\n", p.1, range.1).as_bytes(),
+                        );
+                    }
+                }
+            }
+            ReplayEvent::Failed { at, recs, cause } => {
+                if announcing {
+                    hook_out(&end_mark());
+                }
+                let (first, last) = lsn_range(recs);
+                hook_seen.lock().failure = Some(Failure {
+                    first,
+                    last,
+                    segment: at.segment,
+                    offset: at.offset,
+                    records: recs.len(),
+                    entities: entity_names(recs),
+                    cause: printable(cause.as_bytes()),
+                });
+            }
+            ReplayEvent::Skipped { at, recs } => {
+                hook_seen.lock().kept.push(SkippedBatch::of(at, recs));
+            }
+            ReplayEvent::Done { stats } => {
+                if announcing {
+                    hook_out(&end_mark());
+                }
+                hook_seen.lock().stats = Some(stats.clone());
+            }
+        }
+        ReplayStep::Apply
+    }));
+
+    let opened = ariane::open(opts);
+    let seen = std::mem::take(&mut *seen.lock());
+    DryReplay {
+        opened,
+        files,
+        seen,
+        folder,
+    }
+}
+
+fn refusal(r: &DryReplay, out: &Sink) -> Option<i32> {
+    if let Err(err) = &r.opened
+        && ariane::is_error(err.as_ref(), ariane::Error::Locked)
+    {
+        out(format!(
+            "{RED}The data folder is used by another ElysianDB process ({}); stop it first.{RESET}\n",
+            r.folder.display()
+        )
+        .as_bytes());
+        return Some(EXIT_LOCKED);
+    }
+
+    if let Some(op) = r.files.refused() {
+        out(format!(
+            "{RED}The replay cannot go on without writing to the data folder ({op}).{RESET}\n"
+        )
+        .as_bytes());
+        return Some(EXIT_ERROR);
+    }
+
+    None
+}
+
+fn failure_line(f: &Failure) -> String {
+    format!(
+        "lsn {} to {} (segment {}, offset {}, {} records{}) could not be applied: {}.\n",
+        f.first,
+        f.last,
+        f.segment,
+        f.offset,
+        f.records,
+        with_entities(&f.entities),
+        f.cause
+    )
+}
+
+#[doc(hidden)]
+pub fn check_worker(opts: ariane::Options, out: Sink) -> i32 {
+    out(b"Replaying the log without writing to the data folder.\n");
+    let r = dry_replay(opts, &out, &[], true);
+    r.close();
+
+    if let Some(code) = refusal(&r, &out) {
+        return code;
+    }
+
+    if let Some(f) = &r.seen.failure {
+        out(format!("Batch {}", failure_line(f)).as_bytes());
+        out(skip_hint(f.first, f.last).as_bytes());
+        return EXIT_FAILING_BATCH;
+    }
+
+    if let Err(err) = &r.opened {
+        out(format!("{RED}The check failed: {err}{RESET}\n").as_bytes());
+        return EXIT_ERROR;
+    }
+
+    let Some(stats) = &r.seen.stats else {
+        out(format!("{RED}The check failed: the log was not replayed.{RESET}\n").as_bytes());
+        return EXIT_ERROR;
+    };
+
+    out(format!(
+        "The log replays cleanly: {} batches, {} records, last lsn {}.\n",
+        stats.batches, stats.records, stats.last_lsn
+    )
+    .as_bytes());
+    if !r.seen.kept.is_empty() {
+        out(format!(
+            "{} batches of the log are skipped as recorded by an earlier repair.\n",
+            r.seen.kept.len()
+        )
+        .as_bytes());
+    }
+    if stats.truncated > 0 {
+        out(format!(
+            "The next start drops a torn batch of {} bytes at the end of the log.\n",
+            stats.truncated
+        )
+        .as_bytes());
+    }
+    if !stats.set_aside.is_empty() || !stats.damaged.is_empty() {
+        out(b"The log is damaged before its end: the next start replays nothing after the damage and sets the rest aside.\n");
+    }
+
+    EXIT_DONE
+}
+
+#[doc(hidden)]
+pub fn skip_batches(
+    opts: ariane::Options,
+    ranges: &[(u64, u64)],
+    input: &mut dyn Read,
+    out: Sink,
+) -> i32 {
+    let base: Arc<dyn Fs> = durable::or(opts.fs.clone());
+    let log_dir = filepath::join(&opts.folder, LOG_FOLDER);
+
+    out(b"Replaying the log without the batches to skip, without writing to the data folder.\n");
+    let r = dry_replay(opts, &out, ranges, false);
+    let code = decide_and_write(&r, ranges, input, &out, &*base, &log_dir);
+    r.close();
+    code
+}
+
+fn decide_and_write(
+    r: &DryReplay,
+    ranges: &[(u64, u64)],
+    input: &mut dyn Read,
+    out: &Sink,
+    base: &dyn Fs,
+    log_dir: &std::path::Path,
+) -> i32 {
+    if let Some(code) = refusal(r, out) {
+        return code;
+    }
+
+    if let Some(((first, last), (batch_first, batch_last))) = r.seen.partial {
+        out(format!(
+            "{RED}No batch spans exactly lsn {first} to {last}: it overlaps the batch lsn {batch_first} to {batch_last}.{RESET}\n"
+        )
+        .as_bytes());
+        return EXIT_REFUSED;
+    }
+
+    if let Some(f) = &r.seen.failure {
+        out(format!(
+            "{RED}Even without the batches to skip, batch {}",
+            failure_line(f)
+        )
+        .as_bytes());
+        out(format!("Add --lsn {}-{} to skip it too.{RESET}\n", f.first, f.last).as_bytes());
+        return EXIT_REFUSED;
+    }
+
+    if let Err(err) = &r.opened {
+        out(format!("{RED}The repair failed: {err}{RESET}\n").as_bytes());
+        return EXIT_ERROR;
+    }
+
+    if r.seen.stats.is_none() {
+        out(format!("{RED}The repair failed: the log was not replayed.{RESET}\n").as_bytes());
+        return EXIT_ERROR;
+    }
+
+    let mut targets: Vec<&Target> = Vec::new();
+    let mut missing = false;
+    for &(first, last) in ranges {
+        if let Some(t) = r
+            .seen
+            .targets
+            .iter()
+            .find(|t| (t.batch.first_lsn, t.batch.last_lsn) == (first, last))
+        {
+            targets.push(t);
+        } else if r
+            .seen
+            .kept
+            .iter()
+            .any(|k| (k.first_lsn, k.last_lsn) == (first, last))
+        {
+            out(format!("Batch lsn {first} to {last} is already skipped.\n").as_bytes());
+        } else {
+            out(format!(
+                "{RED}No batch of lsn {first} to {last} is replayed: it is before the last checkpoint, or not in the log.{RESET}\n"
+            )
+            .as_bytes());
+            missing = true;
+        }
+    }
+    if missing {
+        return EXIT_REFUSED;
+    }
+    if targets.is_empty() {
+        return EXIT_DONE;
+    }
+
+    out(b"The rest of the log replays without these batches.\n");
+    let mut answers = BufReader::new(input);
+    for t in &targets {
+        let b = &t.batch;
+        out(format!(
+            "Batch lsn {} to {}: segment {}, offset {}, {} bytes, {} records{}.\n",
+            b.first_lsn,
+            b.last_lsn,
+            b.segment,
+            b.offset,
+            b.size,
+            t.records,
+            with_entities(&t.entities)
+        )
+        .as_bytes());
+        out(b"Skipping a batch drops all its writes. The log cannot tell whether this batch was confirmed to a client; if it was, these writes are lost.\n");
+        out(format!(
+            "A copy of the batch will be kept in {}.\n",
+            filepath::join(log_dir, b.copy_name()).display()
+        )
+        .as_bytes());
+        out(format!("Type {}-{} to skip this batch:\n", b.first_lsn, b.last_lsn).as_bytes());
+        let mut answer = Vec::new();
+        let _ = answers.read_until(b'\n', &mut answer);
+        if trim_space(&answer) != format!("{}-{}", b.first_lsn, b.last_lsn).as_bytes() {
+            out(b"Skip aborted.\n");
+            return EXIT_REFUSED;
+        }
+    }
+
+    let mut entries: BTreeSet<SkippedBatch> = r.seen.kept.iter().copied().collect();
+    for t in &targets {
+        let b = &t.batch;
+        let written = journal::read_batch_at(base, log_dir, b).and_then(|data| {
+            durable::write_file_atomic(base, &filepath::join(log_dir, b.copy_name()), |w| {
+                w.write(&data)
+            })
+            .map_err(|e| Box::new(e) as BoxError)
+        });
+        if let Err(err) = written {
+            out(format!("{RED}The repair failed: {err}{RESET}\n").as_bytes());
+            return EXIT_ERROR;
+        }
+        entries.insert(*b);
+    }
+
+    let entries: Vec<SkippedBatch> = entries.into_iter().collect();
+    if let Err(err) = journal::write_skipped(base, log_dir, &entries) {
+        out(format!("{RED}The repair failed: {err}{RESET}\n").as_bytes());
+        return EXIT_ERROR;
+    }
+
+    for t in &targets {
+        let b = &t.batch;
+        out(format!(
+            "Batch lsn {} to {} skipped, copy kept in {}.\n",
+            b.first_lsn,
+            b.last_lsn,
+            filepath::join(log_dir, b.copy_name()).display()
+        )
+        .as_bytes());
+    }
+    out(b"The next start replays the rest of the log.\n");
+
+    EXIT_DONE
+}

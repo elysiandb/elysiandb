@@ -153,7 +153,7 @@ command	create-user
 command	delete-user
 command	export-legacy
 command	help
+command	repair-log
 command	reset
 command	restore
 command	server
-command	skip-batch

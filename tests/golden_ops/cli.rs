@@ -18,7 +18,7 @@ pub(super) const USAGE: &str = "Usage: elysiandb [-config <path>] [<command> [<a
 Options:
   -config <path>  Path to configuration file (default \"elysian.yaml\")
 
-Commands: backup, change-password, create-user, delete-user, export-legacy, help, reset, restore, server (default), skip-batch.
+Commands: backup, change-password, create-user, delete-user, export-legacy, help, repair-log, reset, restore, server (default).
 Run \"elysiandb help\" to describe them.
 ";
 
@@ -70,8 +70,8 @@ const MARKERS: [(&str, &str, &str); 15] = [
     ("restore not gzip", GO_GZIP, "invalid gzip header"),
 ];
 
-const SERVER_HELP: &str = "\x1b[1mserver\x1b[0m  Start ElysianDB server\n";
-const SERVER_AND_SKIP_BATCH_HELP: &str = "\x1b[1mserver\x1b[0m  Start ElysianDB server\n  \x1b[1mskip-batch\x1b[0m  Check that the log replays, or skip a batch of the log that cannot be applied: elysiandb skip-batch --check | --lsn <first>-<last>\n";
+const RESET_HELP: &str = "\x1b[1mreset\x1b[0m  Reset the database";
+const REPAIR_LOG_AND_RESET_HELP: &str = "\x1b[1mrepair-log\x1b[0m  Check that the log replays, or skip a batch of the log that cannot be applied: elysiandb repair-log --check | --lsn <first>-<last>\n  \x1b[1mreset\x1b[0m  Reset the database";
 
 const GO_TEXTS: [(&str, &str, &str, &str); 4] = [
     (
@@ -83,20 +83,20 @@ const GO_TEXTS: [(&str, &str, &str, &str); 4] = [
     (
         "unknown command",
         "stdout",
-        SERVER_HELP,
-        SERVER_AND_SKIP_BATCH_HELP,
+        RESET_HELP,
+        REPAIR_LOG_AND_RESET_HELP,
     ),
     (
         "help command",
         "stdout",
-        SERVER_HELP,
-        SERVER_AND_SKIP_BATCH_HELP,
+        RESET_HELP,
+        REPAIR_LOG_AND_RESET_HELP,
     ),
     (
         "config equals form",
         "stdout",
-        SERVER_HELP,
-        SERVER_AND_SKIP_BATCH_HELP,
+        RESET_HELP,
+        REPAIR_LOG_AND_RESET_HELP,
     ),
 ];
 

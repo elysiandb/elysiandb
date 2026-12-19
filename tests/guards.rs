@@ -25,7 +25,7 @@ const ADDED_BY_DECISION: [&str; 9] = [
     "key\tserver.tcp.maxLineKB",
     "key\tstore.crashRecovery.maxReplayMB",
     "route\tGET /ready",
-    "command\tskip-batch",
+    "command\trepair-log",
 ];
 
 const GO_TESTS: usize = 868;

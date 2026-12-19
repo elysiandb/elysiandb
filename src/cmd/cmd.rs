@@ -14,10 +14,10 @@ use super::change_password::change_password;
 use super::create_user::create_user;
 use super::delete_user::delete_user;
 use super::export_legacy::export_legacy;
+use super::repair_log::repair_log;
 use super::reset::reset_all;
 use super::restore::restore;
 use super::server::start_server;
-use super::skip_batch::skip_batch;
 
 pub const CREATE_USER_COMMAND: &str = "create-user";
 pub const DELETE_USER_COMMAND: &str = "delete-user";
@@ -28,7 +28,7 @@ pub const RESET_COMMAND: &str = "reset";
 pub const BACKUP_COMMAND: &str = "backup";
 pub const RESTORE_COMMAND: &str = "restore";
 pub const EXPORT_LEGACY_COMMAND: &str = "export-legacy";
-pub const SKIP_BATCH_COMMAND: &str = "skip-batch";
+pub const REPAIR_LOG_COMMAND: &str = "repair-log";
 
 pub type Handler = fn();
 pub type PrintfHook = Box<dyn FnMut(&[u8]) + Send>;
@@ -79,8 +79,8 @@ pub fn get_available_commands() -> BTreeMap<&'static str, &'static str> {
             "Write the data as a 0.2.4 data folder: elysiandb export-legacy --output <folder>",
         ),
         (
-            SKIP_BATCH_COMMAND,
-            "Check that the log replays, or skip a batch of the log that cannot be applied: elysiandb skip-batch --check | --lsn <first>-<last>",
+            REPAIR_LOG_COMMAND,
+            "Check that the log replays, or skip a batch of the log that cannot be applied: elysiandb repair-log --check | --lsn <first>-<last>",
         ),
         (HELP_COMMAND, "List available commands"),
     ])
@@ -96,7 +96,7 @@ pub fn get_handlers() -> BTreeMap<&'static str, Handler> {
         (BACKUP_COMMAND, backup as Handler),
         (RESTORE_COMMAND, restore as Handler),
         (EXPORT_LEGACY_COMMAND, export_legacy as Handler),
-        (SKIP_BATCH_COMMAND, skip_batch as Handler),
+        (REPAIR_LOG_COMMAND, repair_log as Handler),
         (HELP_COMMAND, print_help as Handler),
     ])
 }
@@ -107,7 +107,7 @@ pub fn opens_storage<S: AsRef<[u8]>>(args: &[S]) -> bool {
     };
     if first == HELP_COMMAND.as_bytes()
         || first == RESTORE_COMMAND.as_bytes()
-        || first == SKIP_BATCH_COMMAND.as_bytes()
+        || first == REPAIR_LOG_COMMAND.as_bytes()
     {
         return false;
     }

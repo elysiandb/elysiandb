@@ -810,10 +810,10 @@ The conversion of the data folder at the first start and the end of a restore al
 
 When a batch of the log cannot be applied at the start, the server refuses to open the data folder with `a logged batch could not be applied (lsn <first> to <last>, segment <n>)`, after an `ERROR` `a batch could not be applied` that gives the same range. A start can also be stopped by the system during the replay, without this line.
 
-`elysiandb skip-batch --check` names the batch, while ElysianDB is stopped. It replays the log as a start would, with the same configuration and memory budget, and writes nothing in the data folder:
+`elysiandb repair-log --check` names the batch, while ElysianDB is stopped. It replays the log as a start would, with the same configuration and memory budget, and writes nothing in the data folder:
 
 ```bash
-elysiandb --config elysian.yaml skip-batch --check
+elysiandb --config elysian.yaml repair-log --check
 ```
 
 * `The log replays cleanly: …` and exit code `0` when every batch applies; a torn end of the log or damage before its end, which the next start handles as described in Durability, is reported too;
@@ -822,6 +822,25 @@ elysiandb --config elysian.yaml skip-batch --check
 * exit code `2` when another ElysianDB process holds the data folder, and `1` for any other error, such as a folder that still holds 0.2.4 files or that was never opened by ElysianDB.
 
 The output names the range, the position and the entities of the batch, never its content.
+
+`elysiandb repair-log --lsn <first>-<last>` then skips that batch, so that the next start replays the rest of the log. Give the exact range of a whole batch, as `--check` or the `ERROR` line give it; repeat `--lsn` when several batches fail, and they are all recorded at once, or none:
+
+```bash
+elysiandb --config elysian.yaml repair-log --lsn 401-401
+```
+
+**Skipping a batch drops all its writes.** The log cannot tell whether a batch was confirmed to a client: a batch that failed while it was written was not confirmed, the server stopped before answering, but a batch that failed only at a later start was. So the command always asks for the range to be typed again before it writes anything, and has no option to skip this question.
+
+Before it asks, the command replays the whole log without the batches to skip, as `--check` does and without writing anything: the batches before them must apply, the batches to skip are never applied, and every batch after them must apply too. A batch named after the system stopped a `--check` is only the batch that was being applied at that moment: the command proves that the rest of the log replays without it, and refuses otherwise. It refuses with exit code `4`, and writes nothing, when:
+
+* the range is not exactly the range of one batch;
+* the batch is before the last checkpoint, so a start does not replay it, or is not in the log;
+* another batch still cannot be applied without the ones to skip: the message names it, add `--lsn` with its range;
+* the range typed again does not match (`Skip aborted.`).
+
+When the answers match, the command keeps an exact copy of each batch in `<folder>/log/skipped-<first>-<last>.batch`, then records the batches in `<folder>/log/skipped-batches`, both readable by the owner only (`0600`) and written whole under a temporary name. A cut at any moment leaves the folder as it was or with the batches skipped, and running the command again completes it. The batches stay in the log, untouched: the next starts do not apply them and log a `WARN` `a logged batch is skipped at replay` with their range, segment and entities. Once a checkpoint has passed them they are no longer replayed, and the next `repair-log --lsn` drops them from `skipped-batches`. A `skipped-batches` file that cannot be read stops the start. The copies are kept for analysis: they hold the data of the batch, never serve a start, and are removed by hand when they are no longer needed. `elysiandb reset` removes them with the rest of the folder; a restore leaves them.
+
+An older version of ElysianDB does not read `skipped-batches`: on such a folder it stops on the same batch until a checkpoint of the current version has passed it, then starts normally.
 
 
 ---

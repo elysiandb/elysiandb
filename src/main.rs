@@ -20,7 +20,7 @@ const USAGE: &str = "Usage: elysiandb [-config <path>] [<command> [<arguments>]]
 Options:
   -config <path>  Path to configuration file (default \"elysian.yaml\")
 
-Commands: backup, change-password, create-user, delete-user, export-legacy, help, reset, restore, server (default), skip-batch.
+Commands: backup, change-password, create-user, delete-user, export-legacy, help, repair-log, reset, restore, server (default).
 Run \"elysiandb help\" to describe them.
 ";
 
@@ -186,7 +186,7 @@ fn run() {
         return;
     };
 
-    if args[0] == cmd::HELP_COMMAND.as_bytes() || args[0] == cmd::SKIP_BATCH_COMMAND.as_bytes() {
+    if args[0] == cmd::HELP_COMMAND.as_bytes() || args[0] == cmd::REPAIR_LOG_COMMAND.as_bytes() {
         handler();
         return;
     }
