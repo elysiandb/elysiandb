@@ -26,18 +26,28 @@ pub fn open_manifests(f: Option<Arc<dyn Fs>>, dir: &Path) -> Manifests {
     }
 }
 
+pub(crate) struct Scanned {
+    pub(crate) stored: Vec<StoredManifest>,
+    pub(crate) skipped: Vec<(&'static str, FsError)>,
+}
+
 impl Manifests {
     pub fn stored(&self) -> Result<Vec<StoredManifest>, FsError> {
+        self.scan().map(|s| s.stored)
+    }
+
+    pub(crate) fn scan(&self) -> Result<Scanned, FsError> {
         let mut out = Vec::new();
+        let mut skipped = Vec::new();
         let mut first_err = None;
         for name in [MANIFEST_FILE, PREVIOUS_MANIFEST] {
             match read_file(&*self.fs, &filepath::join(&self.dir, name)) {
                 Ok(data) => out.push(StoredManifest { name, data }),
-                Err(e) if e.is_not_exist() => {}
                 Err(e) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
+                    if first_err.is_none() && !e.is_not_exist() {
+                        first_err = Some(e.clone());
                     }
+                    skipped.push((name, e));
                 }
             }
         }
@@ -48,7 +58,10 @@ impl Manifests {
             return Err(e);
         }
 
-        Ok(out)
+        Ok(Scanned {
+            stored: out,
+            skipped,
+        })
     }
 
     pub fn adopt(&mut self, data: &[u8]) {
