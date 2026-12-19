@@ -458,7 +458,7 @@ fn warn_ignored_keys(path: &Path, err: &yaml::Error) {
     log::warn("unknown configuration keys are ignored", &attrs);
 }
 
-fn normalized(s: &str) -> Vec<u8> {
+pub(crate) fn normalized(s: &str) -> Vec<u8> {
     to_lower(trim_space(s.as_bytes()))
 }
 
