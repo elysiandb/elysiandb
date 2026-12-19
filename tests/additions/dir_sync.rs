@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, ThreadId};
+use std::time::{Duration, Instant};
 
-use elysiandb::ariane::{self, Engine, MANIFEST_FILE, Options};
+use elysiandb::ariane::{self, Engine, LOG_FOLDER, MANIFEST_FILE, Options};
 use elysiandb::durable::{
     self, DirEntry, File, Fs, FsError, OpenFlags, OsFs, PAGES_FOLDER, PageStore, dir_sync_result,
     open_page_store, write_file_atomic,
@@ -24,6 +25,7 @@ type RenameMatch = Box<dyn Fn(&Path, &Path) -> bool + Send + Sync>;
 #[derive(Default)]
 struct DirSyncState {
     page_dir_failures: AtomicUsize,
+    log_dir_failing: AtomicBool,
     page_removes_fail: AtomicBool,
     after_rename: Mutex<Option<RenameMatch>>,
     fail_next_dir_sync: Mutex<Option<ThreadId>>,
@@ -48,6 +50,10 @@ impl DirSyncFs {
         self.st.page_dir_failures.store(n, Ordering::SeqCst);
     }
 
+    fn fail_log_dir_syncs(&self, on: bool) {
+        self.st.log_dir_failing.store(on, Ordering::SeqCst);
+    }
+
     fn fail_page_removes(&self, on: bool) {
         self.st.page_removes_fail.store(on, Ordering::SeqCst);
     }
@@ -60,9 +66,10 @@ impl DirSyncFs {
         self.st.dir_sync_failures.load(Ordering::SeqCst)
     }
 
-    fn injected(&self, path: &Path) -> FsError {
+    fn injected(&self, path: &Path) -> Result<(), FsError> {
         self.st.dir_sync_failures.fetch_add(1, Ordering::SeqCst);
-        FsError::new("sync", path, io::Error::from_raw_os_error(libc::EIO))
+        self.inner.sync_dir(path)?;
+        dir_sync_result(path, Err(io::Error::from_raw_os_error(libc::EIO)))
     }
 }
 
@@ -123,7 +130,7 @@ impl Fs for DirSyncFs {
             mine
         };
         if mine {
-            return Err(self.injected(path));
+            return self.injected(path);
         }
         if is_page_folder(path)
             && self
@@ -132,7 +139,12 @@ impl Fs for DirSyncFs {
                 .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
                 .is_ok()
         {
-            return Err(self.injected(path));
+            return self.injected(path);
+        }
+        if path.file_name().is_some_and(|n| n == LOG_FOLDER)
+            && self.st.log_dir_failing.load(Ordering::SeqCst)
+        {
+            return self.injected(path);
         }
         self.inner.sync_dir(path)
     }
@@ -538,4 +550,122 @@ fn a_folder_sync_error_while_migrated_files_are_moved_fails_the_start_then_it_su
 fn a_folder_sync_error_after_the_migrated_manifest_is_moved_fails_the_start_then_it_succeeds() {
     let _serial = crate::serial();
     migration_with_a_folder_sync_error(true);
+}
+
+fn put_one(e: &Engine, i: usize, v: &str) -> Result<(), String> {
+    e.update(|tx| {
+        tx.ensure_type(b"a");
+        let key = id(i);
+        tx.put(b"a", key.as_bytes(), &doc(&key, v))
+    })
+    .map_err(|err| err.to_string())
+}
+
+fn value(e: &Engine, i: usize) -> Option<String> {
+    let d = e.snapshot(b"a").get(id(i).as_bytes())?;
+    let m = d.decode().unwrap_or_else(|err| panic!("{err}"));
+    m.get("v").and_then(Value::as_str).map(str::to_string)
+}
+
+fn log_segments(dir: &Path) -> usize {
+    std::fs::read_dir(dir.join(LOG_FOLDER))
+        .map(|rd| {
+            rd.filter_map(Result::ok)
+                .filter(|e| e.path().extension().is_some_and(|x| x == "seg"))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !ok() {
+        assert!(Instant::now() < deadline, "{what} never happened");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_synced_write_is_not_acknowledged_while_its_new_log_segment_cannot_be_synced() {
+    let _serial = crate::serial();
+    let tmp = TempDir::new();
+    let fs = DirSyncFs::new();
+    let opts = Options {
+        durability: journal::Mode::Sync,
+        segment_size: 16 << 10,
+        ..options(tmp.path(), Some(Arc::new(fs.clone())))
+    };
+    let e = open(opts);
+
+    let mut acked = Vec::new();
+    for i in 0..5 {
+        put_one(&e, i, "acked").unwrap_or_else(|err| panic!("{err}"));
+        acked.push(i);
+    }
+
+    fs.fail_log_dir_syncs(true);
+    let mut failed = None;
+    for i in 5..5000 {
+        let segments = log_segments(tmp.path());
+        match put_one(&e, i, "acked") {
+            Ok(()) => {
+                assert_eq!(
+                    fs.failures(),
+                    0,
+                    "write {i} was acknowledged after a folder sync error"
+                );
+                acked.push(i);
+            }
+            Err(err) => {
+                assert!(
+                    fs.failures() > 0,
+                    "write {i} failed without a folder sync error: {err}"
+                );
+                assert!(
+                    log_segments(tmp.path()) > segments,
+                    "write {i} failed without a new segment"
+                );
+                failed = Some(i);
+                break;
+            }
+        }
+    }
+    let failed = failed.unwrap_or_else(|| panic!("the folder sync error never reached a writer"));
+    assert!(
+        acked.len() > 5,
+        "no write was acknowledged in the first segment"
+    );
+
+    let refused: Vec<usize> = (failed + 1..failed + 4).collect();
+    for &i in &refused {
+        assert!(
+            put_one(&e, i, "refused").is_err(),
+            "write {i} was accepted during the folder sync error"
+        );
+    }
+    assert!(e.write_refusal().is_some());
+
+    fs.fail_log_dir_syncs(false);
+    wait_for("the recovery", || e.write_refusal().is_none());
+    let after = failed + 10;
+    put_one(&e, after, "after").unwrap_or_else(|err| panic!("{err}"));
+    e.close().unwrap_or_else(|err| panic!("{err}"));
+
+    let e = open(options(tmp.path(), None));
+    for &i in &acked {
+        assert_eq!(
+            value(&e, i).as_deref(),
+            Some("acked"),
+            "acknowledged write {i} is lost"
+        );
+    }
+    for &i in &refused {
+        assert_eq!(value(&e, i), None, "refused write {i} came back");
+    }
+    assert!(
+        matches!(value(&e, failed).as_deref(), None | Some("acked")),
+        "the failed write {failed} came back changed"
+    );
+    assert_eq!(value(&e, after).as_deref(), Some("after"));
+    e.close().unwrap_or_else(|err| panic!("{err}"));
 }
