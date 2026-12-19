@@ -1179,6 +1179,30 @@ fn shutdown_with_synced_writes_has_nothing_to_flush_while_the_log_sync_hangs() {
 }
 
 #[test]
+fn shutdown_with_synced_writes_ends_by_the_deadline_while_a_write_waits_for_the_log() {
+    let fs = FaultyFs::new();
+    let (_setup, _hooks) = storage_with(&fs, true, "");
+    storage::put_key_value(b"k", b"v").unwrap_or_else(|err| panic!("{err}"));
+
+    fs.st.sync_hold.store(true, Ordering::SeqCst);
+    let waiting = std::thread::spawn(|| storage::put_key_value(b"waiting", b"v"));
+    wait_flag(&fs.st.sync_holding);
+
+    let deadline = Duration::from_millis(300);
+    let start = Instant::now();
+    let _ = shut_down(deadline);
+    let took = start.elapsed();
+    fs.st.sync_release.store(true, Ordering::SeqCst);
+    let _ = waiting.join();
+
+    assert!(
+        took < deadline + Duration::from_secs(1),
+        "the shutdown took {took:?}"
+    );
+    assert_logged(&log_folder(), &["k"]);
+}
+
+#[test]
 fn shutdown_during_a_log_error_keeps_every_synced_write() {
     let fs = FaultyFs::new();
     let (_setup, _hooks) = storage_with(&fs, true, "");
