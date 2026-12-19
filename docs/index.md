@@ -806,6 +806,23 @@ A disk error on the log is handled as in Degraded cases, whether checkpoints are
 
 The conversion of the data folder at the first start and the end of a restore also try up to 3 times before they fail. The last checkpoint of a shutdown is tried once: when it fails, the next start replays the log.
 
+### A batch of the log cannot be applied
+
+When a batch of the log cannot be applied at the start, the server refuses to open the data folder with `a logged batch could not be applied (lsn <first> to <last>, segment <n>)`, after an `ERROR` `a batch could not be applied` that gives the same range. A start can also be stopped by the system during the replay, without this line.
+
+`elysiandb skip-batch --check` names the batch, while ElysianDB is stopped. It replays the log as a start would, with the same configuration and memory budget, and writes nothing in the data folder:
+
+```bash
+elysiandb --config elysian.yaml skip-batch --check
+```
+
+* `The log replays cleanly: …` and exit code `0` when every batch applies; a torn end of the log or damage before its end, which the next start handles as described in Durability, is reported too;
+* `Batch lsn <first> to <last> (segment …, offset …, … records, entities …) could not be applied: <cause>.` and exit code `3` when a batch fails;
+* `The check stopped (signal …) while applying batch lsn <first> to <last> …` and exit code `3` when the system stops the replay, for example when memory runs out: the batch named is the one that was being applied;
+* exit code `2` when another ElysianDB process holds the data folder, and `1` for any other error, such as a folder that still holds 0.2.4 files or that was never opened by ElysianDB.
+
+The output names the range, the position and the entities of the batch, never its content.
+
 
 ---
 

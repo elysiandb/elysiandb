@@ -156,3 +156,4 @@ command	help
 command	reset
 command	restore
 command	server
+command	skip-batch

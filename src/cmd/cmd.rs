@@ -17,6 +17,7 @@ use super::export_legacy::export_legacy;
 use super::reset::reset_all;
 use super::restore::restore;
 use super::server::start_server;
+use super::skip_batch::skip_batch;
 
 pub const CREATE_USER_COMMAND: &str = "create-user";
 pub const DELETE_USER_COMMAND: &str = "delete-user";
@@ -27,6 +28,7 @@ pub const RESET_COMMAND: &str = "reset";
 pub const BACKUP_COMMAND: &str = "backup";
 pub const RESTORE_COMMAND: &str = "restore";
 pub const EXPORT_LEGACY_COMMAND: &str = "export-legacy";
+pub const SKIP_BATCH_COMMAND: &str = "skip-batch";
 
 pub type Handler = fn();
 pub type PrintfHook = Box<dyn FnMut(&[u8]) + Send>;
@@ -76,6 +78,10 @@ pub fn get_available_commands() -> BTreeMap<&'static str, &'static str> {
             EXPORT_LEGACY_COMMAND,
             "Write the data as a 0.2.4 data folder: elysiandb export-legacy --output <folder>",
         ),
+        (
+            SKIP_BATCH_COMMAND,
+            "Check that the log replays, or skip a batch of the log that cannot be applied: elysiandb skip-batch --check | --lsn <first>-<last>",
+        ),
         (HELP_COMMAND, "List available commands"),
     ])
 }
@@ -90,6 +96,7 @@ pub fn get_handlers() -> BTreeMap<&'static str, Handler> {
         (BACKUP_COMMAND, backup as Handler),
         (RESTORE_COMMAND, restore as Handler),
         (EXPORT_LEGACY_COMMAND, export_legacy as Handler),
+        (SKIP_BATCH_COMMAND, skip_batch as Handler),
         (HELP_COMMAND, print_help as Handler),
     ])
 }
@@ -98,7 +105,10 @@ pub fn opens_storage<S: AsRef<[u8]>>(args: &[S]) -> bool {
     let Some(first) = args.first().map(AsRef::as_ref) else {
         return true;
     };
-    if first == HELP_COMMAND.as_bytes() || first == RESTORE_COMMAND.as_bytes() {
+    if first == HELP_COMMAND.as_bytes()
+        || first == RESTORE_COMMAND.as_bytes()
+        || first == SKIP_BATCH_COMMAND.as_bytes()
+    {
         return false;
     }
     if super::backup_remote::runs_without_storage(args) {

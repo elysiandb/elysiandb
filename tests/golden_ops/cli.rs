@@ -18,7 +18,7 @@ pub(super) const USAGE: &str = "Usage: elysiandb [-config <path>] [<command> [<a
 Options:
   -config <path>  Path to configuration file (default \"elysian.yaml\")
 
-Commands: backup, change-password, create-user, delete-user, export-legacy, help, reset, restore, server (default).
+Commands: backup, change-password, create-user, delete-user, export-legacy, help, reset, restore, server (default), skip-batch.
 Run \"elysiandb help\" to describe them.
 ";
 
@@ -70,12 +70,35 @@ const MARKERS: [(&str, &str, &str); 15] = [
     ("restore not gzip", GO_GZIP, "invalid gzip header"),
 ];
 
-const GO_TEXTS: [(&str, &str, &str, &str); 1] = [(
-    "restore missing file",
-    "stdout",
-    "open no-such.tar.gz: no such file or directory",
-    "open no-such.tar.gz: No such file or directory (os error 2)",
-)];
+const SERVER_HELP: &str = "\x1b[1mserver\x1b[0m  Start ElysianDB server\n";
+const SERVER_AND_SKIP_BATCH_HELP: &str = "\x1b[1mserver\x1b[0m  Start ElysianDB server\n  \x1b[1mskip-batch\x1b[0m  Check that the log replays, or skip a batch of the log that cannot be applied: elysiandb skip-batch --check | --lsn <first>-<last>\n";
+
+const GO_TEXTS: [(&str, &str, &str, &str); 4] = [
+    (
+        "restore missing file",
+        "stdout",
+        "open no-such.tar.gz: no such file or directory",
+        "open no-such.tar.gz: No such file or directory (os error 2)",
+    ),
+    (
+        "unknown command",
+        "stdout",
+        SERVER_HELP,
+        SERVER_AND_SKIP_BATCH_HELP,
+    ),
+    (
+        "help command",
+        "stdout",
+        SERVER_HELP,
+        SERVER_AND_SKIP_BATCH_HELP,
+    ),
+    (
+        "config equals form",
+        "stdout",
+        SERVER_HELP,
+        SERVER_AND_SKIP_BATCH_HELP,
+    ),
+];
 
 const REWORDED: [(&str, &str); 4] = [
     (
