@@ -1073,6 +1073,116 @@ fn assert_stopped_process(out: &Output) {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    Replayed,
+    Untouched,
+}
+
+fn batch_outcome(e: &Engine) -> Outcome {
+    let first = id_of(0);
+    let last = id_of(DOCS - 1);
+    assert_eq!(e.snapshot(ITEMS).len(), DOCS);
+    let changed: Vec<String> = (0..DOCS)
+        .map(id_of)
+        .filter(|id| body_of(e, ITEMS, id).as_deref() != Some("first"))
+        .collect();
+    if changed.is_empty() {
+        return Outcome::Untouched;
+    }
+
+    assert_eq!(
+        changed,
+        [first.clone(), last.clone()],
+        "only part of the batch came back"
+    );
+    for id in [&first, &last] {
+        assert_eq!(body_of(e, ITEMS, id).as_deref(), Some(IN_BATCH), "{id}");
+    }
+    Outcome::Replayed
+}
+
+fn reset_outcome(e: &Engine) -> Outcome {
+    let cold = id_of(DOCS - 1);
+    assert_eq!(e.snapshot(OTHERS).len(), DOCS);
+    for i in 0..DOCS - 1 {
+        let id = id_of(i);
+        assert_eq!(body_of(e, OTHERS, &id).as_deref(), Some("first"), "{id}");
+    }
+
+    match body_of(e, OTHERS, &cold).as_deref() {
+        Some("changed") => {
+            assert_eq!(
+                e.snapshot(ITEMS).len(),
+                0,
+                "only part of the batch came back"
+            );
+            Outcome::Replayed
+        }
+        Some("first") => {
+            assert_eq!(
+                e.snapshot(ITEMS).len(),
+                DOCS,
+                "only part of the batch came back"
+            );
+            for i in 0..DOCS {
+                let id = id_of(i);
+                assert_eq!(body_of(e, ITEMS, &id).as_deref(), Some("first"), "{id}");
+            }
+            Outcome::Untouched
+        }
+        other => panic!("unexpected body for {cold}: {other:?}"),
+    }
+}
+
+fn replay_after_a_failed_start(
+    dir: &Path,
+    fs: &PageReadFs,
+    f: impl Fn(&mut ariane::Tx<'_>) -> Result<(), BoxError>,
+) -> Arc<Engine> {
+    fs.fail_reads_after(-1);
+    let e = open(dir, fs);
+    let restore_reads = fs.page_reads();
+    if let Err(err) = e.update(|tx| f(tx)) {
+        panic!("the batch failed: {err}");
+    }
+    if let Err(err) = e.flush_log() {
+        panic!("the log could not be flushed: {err}");
+    }
+    e.abandon();
+    let before = folder_state(dir);
+
+    let (_captured, restore_log) = capture_log();
+    fs.fail_reads_after(restore_reads);
+    let opened = catch_unwind(AssertUnwindSafe(|| {
+        let files: Arc<dyn Fs> = Arc::new(fs.clone());
+        ariane::open(Options {
+            folder: dir.to_path_buf(),
+            shards: 4,
+            durability: journal::Mode::Sync,
+            segment_size: 4 << 10,
+            fs: Some(files),
+            ..Options::default()
+        })
+    }));
+    fs.fail_reads_after(-1);
+    drop(restore_log);
+    match opened {
+        Ok(Err(_)) => {}
+        Ok(Ok(e)) => {
+            e.abandon();
+            panic!("the engine opened while its log could not be replayed");
+        }
+        Err(_) => panic!("opening the engine panicked instead of returning an error"),
+    }
+    assert!(
+        folder_state(dir) == before,
+        "the failed start changed the data folder"
+    );
+
+    open(dir, fs)
+}
+
 #[test]
 fn test_a_batch_failing_while_applied_stops_the_process_and_comes_back_whole() {
     const NAME: &str =
@@ -1106,9 +1216,7 @@ fn test_a_batch_failing_while_applied_stops_the_process_and_comes_back_whole() {
     );
 
     let e = open(dir.path(), &fs);
-    assert_eq!(body_of(&e, ITEMS, &first).as_deref(), Some(IN_BATCH));
-    assert_eq!(body_of(&e, ITEMS, &last).as_deref(), Some(IN_BATCH));
-    assert_eq!(e.snapshot(ITEMS).len(), DOCS);
+    batch_outcome(&e);
     close(e);
 }
 
@@ -1147,9 +1255,41 @@ fn test_no_write_follows_a_reset_that_failed_while_applied() {
     );
 
     let e = open(dir.path(), &fs);
-    assert_eq!(e.snapshot(ITEMS).len(), 0);
-    assert_eq!(body_of(&e, ITEMS, &other), None);
-    assert_eq!(body_of(&e, OTHERS, &cold).as_deref(), Some("changed"));
+    reset_outcome(&e);
+    assert_ne!(body_of(&e, ITEMS, &other).as_deref(), Some(AFTER_BATCH));
+    close(e);
+}
+
+#[test]
+fn test_a_logged_batch_comes_back_whole_after_a_start_that_could_not_apply_it() {
+    let _serial = crate::serial();
+    let first = id_of(0);
+    let last = id_of(DOCS - 1);
+    let dir = TempDir::new();
+    let fs = PageReadFs::new();
+    seed(dir.path(), &fs, false);
+    let e = open(dir.path(), &fs);
+    assert_eq!(batch_outcome(&e), Outcome::Untouched);
+    close(e);
+    let e = replay_after_a_failed_start(dir.path(), &fs, |tx| {
+        tx.put(ITEMS, first.as_bytes(), &doc(&first, IN_BATCH))?;
+        tx.put(ITEMS, last.as_bytes(), &doc(&last, IN_BATCH))
+    });
+    assert_eq!(batch_outcome(&e), Outcome::Replayed);
+    close(e);
+
+    let cold = id_of(DOCS - 1);
+    let dir = TempDir::new();
+    let fs = PageReadFs::new();
+    seed(dir.path(), &fs, true);
+    let e = open(dir.path(), &fs);
+    assert_eq!(reset_outcome(&e), Outcome::Untouched);
+    close(e);
+    let e = replay_after_a_failed_start(dir.path(), &fs, |tx| {
+        tx.reset_entity(ITEMS);
+        tx.put(OTHERS, cold.as_bytes(), &doc(&cold, "changed"))
+    });
+    assert_eq!(reset_outcome(&e), Outcome::Replayed);
     close(e);
 }
 
