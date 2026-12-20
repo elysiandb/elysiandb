@@ -75,10 +75,12 @@ pub fn restore_entities(
                 }
                 Ok(())
             });
+            if err.is_ok() {
+                *count += end - start;
+            }
             start = end;
         }
 
-        *count += batch.len();
         batch.clear();
 
         err
