@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use super::fs::{File, Fs};
 use super::record::{
     BATCH_MAGIC, Error, Location, Position, Record, SEGMENT_HEADER_SIZE, append_batch, batch_size,
-    check_segment_header, decode_batch, segment_header,
+    check_batches, check_kinds, check_segment_header, decode_batch, segment_header,
 };
 use crate::durable::{self, FsError, OpenFlags, filepath};
 use crate::gocompat::errors::{self as goerrors, BoxError};
@@ -1140,8 +1140,9 @@ impl Journal {
                 start = from.offset;
             }
 
+            let later = &segments[idx + 1..];
             let (stop, truncated, torn) =
-                self.replay_segment(seg.id, start, read_only, &mut apply, &mut stats)?;
+                self.replay_segment(seg.id, start, read_only, later, &mut apply, &mut stats)?;
 
             stats.truncated += truncated;
             end = Position {
@@ -1150,10 +1151,10 @@ impl Journal {
             };
 
             if torn && !last {
-                for later in &segments[idx + 1..] {
-                    stats.set_aside.push(later.id);
+                for seg in later {
+                    stats.set_aside.push(seg.id);
                     if !read_only {
-                        self.set_aside(later.id)?;
+                        self.set_aside(seg.id)?;
                     }
                 }
                 break;
@@ -1196,11 +1197,29 @@ impl Journal {
         self.fs.rename(&path, Path::new(&to))
     }
 
+    fn check_later_segments(&self, later: &[SegmentInfo]) -> Result<(), Error> {
+        for seg in later {
+            let path = self.segment_path(seg.id);
+            let Ok(f) = self.fs.open_file(&path, OpenFlags::RDONLY, 0o600) else {
+                continue;
+            };
+
+            let mut data = vec![0u8; f.size().unwrap_or(0) as usize];
+            let (n, _) = f.read_at(&mut data, 0);
+            let _ = f.close();
+
+            check_batches(&data[..n], seg.id)?;
+        }
+
+        Ok(())
+    }
+
     fn replay_segment<F>(
         &self,
         id: u32,
         start: u32,
         read_only: bool,
+        later: &[SegmentInfo],
         apply: &mut F,
         stats: &mut ReplayStats,
     ) -> Result<(u32, i64, bool), BoxError>
@@ -1227,6 +1246,12 @@ impl Journal {
         let _ = f.read_at(&mut data, 0);
 
         if data.len() < SEGMENT_HEADER_SIZE || check_segment_header(&data, id).is_err() {
+            if let Err(e) = check_batches(&data, id).and_then(|()| self.check_later_segments(later))
+            {
+                let _ = f.close();
+                return Err(Box::new(e));
+            }
+
             if read_only {
                 self.adopt_file(id, f);
                 return Ok((SEGMENT_HEADER_SIZE as u32, data.len() as i64, true));
@@ -1252,6 +1277,11 @@ impl Journal {
             let (mut recs, n) = match decode_batch(&data[pos..], id, pos as u32) {
                 Ok(decoded) => decoded,
                 Err(_) => {
+                    if let Err(e) = self.check_later_segments(later) {
+                        let _ = f.close();
+                        return Err(Box::new(e));
+                    }
+
                     if valid_batch_after(&data, pos + 1, id) {
                         if !read_only && let Err(e) = self.keep_damaged_tail(id, &data[pos..]) {
                             let _ = f.close();
@@ -1271,6 +1301,11 @@ impl Journal {
                     return Ok((pos as u32, truncated, true));
                 }
             };
+
+            if let Err(e) = check_kinds(&recs, id, pos as u32) {
+                let _ = f.close();
+                return Err(Box::new(e));
+            }
 
             for r in &recs {
                 if r.lsn > stats.last_lsn {
@@ -1324,6 +1359,7 @@ impl Journal {
         let _ = f.read_at(&mut data, 0);
 
         check_segment_header(&data, id)?;
+        check_batches(&data, id)?;
 
         let mut pos = SEGMENT_HEADER_SIZE;
         while pos < data.len() {
