@@ -116,6 +116,7 @@ pub enum ReplayEvent<'a> {
         at: &'a journal::BatchAt,
         recs: &'a [Record],
     },
+    Applied,
     Failed {
         at: &'a journal::BatchAt,
         recs: &'a [Record],
@@ -841,6 +842,9 @@ impl Engine {
                 return Err(errors::new(format!(
                     "a logged batch could not be applied (lsn {first} to {last}, segment {segment}); restore a backup if this failure repeats"
                 )));
+            }
+            if let Some(h) = &hook {
+                h(ReplayEvent::Applied);
             }
             if self.backlog_bytes.load(Ordering::SeqCst) >= self.backlog_limit() {
                 self.settle_all();
