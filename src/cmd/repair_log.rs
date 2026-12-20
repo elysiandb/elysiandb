@@ -223,7 +223,7 @@ pub fn supervise(mut cmd: Command) -> i32 {
         }
         None => {
             printf(format!(
-                "{RED}The check stopped (signal {signal}) outside the replay of a batch.{RESET}\n"
+                "{RED}The check stopped (signal {signal}) outside the replay of a batch, for example while reading the log: no batch is named, because the check cannot tell which one is the cause. Run the check again; if memory ran out, give it more memory.{RESET}\n"
             ));
             EXIT_ERROR
         }
@@ -466,6 +466,11 @@ fn dry_replay(
                     }
                 }
             }
+            ReplayEvent::Applied => {
+                if announcing {
+                    hook_out(&end_mark());
+                }
+            }
             ReplayEvent::Failed { at, recs, cause } => {
                 if announcing {
                     hook_out(&end_mark());
@@ -488,9 +493,6 @@ fn dry_replay(
                 hook_seen.lock().previous_checkpoint = true;
             }
             ReplayEvent::Done { stats } => {
-                if announcing {
-                    hook_out(&end_mark());
-                }
                 hook_seen.lock().stats = Some(stats.clone());
             }
         }
