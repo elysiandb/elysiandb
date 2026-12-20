@@ -16,6 +16,7 @@ mod indexkey;
 mod indexmeta;
 mod kv;
 mod migrate;
+mod pagecheck;
 mod pagesync;
 mod pointintime;
 mod release;
@@ -64,6 +65,7 @@ pub use indexkey::{
 pub use indexmeta::{IndexState, ORIGIN_ADVISOR, ORIGIN_HOOK, ORIGIN_QUERY, index_kind_name};
 pub use kv::lower_key;
 pub use migrate::{LEGACY_FOLDER, MigrationReport};
+pub use pagecheck::{PageKind, PageRead};
 pub use pagesync::{
     DEFAULT_STOPPED_LOG_LIMIT, PAGE_SYNC_ATTEMPTS, PAGE_SYNC_RETRY_AFTER, stopped_limit,
 };

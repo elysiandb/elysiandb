@@ -69,6 +69,16 @@ impl PagesFs {
         self.kill.store(true, Ordering::SeqCst);
     }
 
+    fn readable_after_the_replay(&self, out: cmd::Sink) -> cmd::Sink {
+        let fs = self.clone();
+        Arc::new(move |b: &[u8]| {
+            if b.starts_with(b"Reading the data pages") {
+                fs.fail_reads_after(-1);
+            }
+            out(b)
+        })
+    }
+
     fn page_reads(&self) -> i64 {
         self.reads.load(Ordering::SeqCst)
     }
@@ -939,7 +949,12 @@ fn range(b: (u64, u64, usize)) -> String {
 fn skip(dir: &Path, fs: &PagesFs, ranges: &[(u64, u64)], answer: &str) -> (i32, String) {
     let captured = Captured::default();
     let mut input = io::Cursor::new(answer.as_bytes().to_vec());
-    let code = cmd::skip_batches(options(dir, fs, true), ranges, &mut input, captured.sink());
+    let code = cmd::skip_batches(
+        options(dir, fs, true),
+        ranges,
+        &mut input,
+        fs.readable_after_the_replay(captured.sink()),
+    );
     (code, captured.text())
 }
 
@@ -1428,7 +1443,7 @@ fn test_a_repair_cut_at_any_step_leaves_the_folder_before_or_after() {
                     mem_options(dir.path(), &fs),
                     &target,
                     &mut input,
-                    captured.sink(),
+                    fs.readable_after_the_replay(captured.sink()),
                 );
                 assert_eq!(code, cmd::EXIT_DONE, "cut at {at}: {}", captured.text());
                 fs.fail_reads_after(restore_reads);

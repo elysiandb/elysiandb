@@ -8,6 +8,7 @@ mod delete_user;
 mod export_legacy;
 mod http_client;
 mod repair_log;
+mod repair_pages;
 mod reset;
 mod restore;
 mod server;

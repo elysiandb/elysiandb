@@ -107,7 +107,7 @@ pub struct PageStats {
     pub writes: i64,
 }
 
-fn page_segment_name(id: u32) -> String {
+pub fn page_segment_name(id: u32) -> String {
     format!("{id:06}{PAGE_SEGMENT_SUFFIX}")
 }
 

@@ -40,6 +40,7 @@ mod reference_limits;
 mod references;
 mod relocation;
 mod repair_log;
+mod repair_pages;
 mod request_bodies;
 mod restore;
 mod restricted_walk;
