@@ -268,6 +268,14 @@ pub struct SegmentInfo {
     pub size: i64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct BatchAt {
+    pub segment: u32,
+    pub offset: u32,
+    pub size: u32,
+    pub crc: u32,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReplayStats {
     pub set_aside: Vec<u32>,
@@ -1105,6 +1113,18 @@ impl Journal {
     where
         F: FnMut(&mut [Record]) -> Result<(), BoxError>,
     {
+        self.replay_batches(from, false, |recs, _| apply(recs))
+    }
+
+    pub fn replay_batches<F>(
+        &self,
+        from: Position,
+        read_only: bool,
+        mut apply: F,
+    ) -> Result<ReplayStats, BoxError>
+    where
+        F: FnMut(&mut [Record], &BatchAt) -> Result<(), BoxError>,
+    {
         let mut stats = ReplayStats::default();
         let segments = self.segments()?;
 
@@ -1121,7 +1141,7 @@ impl Journal {
             }
 
             let (stop, truncated, torn) =
-                self.replay_segment(seg.id, start, &mut apply, &mut stats)?;
+                self.replay_segment(seg.id, start, read_only, &mut apply, &mut stats)?;
 
             stats.truncated += truncated;
             end = Position {
@@ -1132,7 +1152,9 @@ impl Journal {
             if torn && !last {
                 for later in &segments[idx + 1..] {
                     stats.set_aside.push(later.id);
-                    self.set_aside(later.id)?;
+                    if !read_only {
+                        self.set_aside(later.id)?;
+                    }
                 }
                 break;
             }
@@ -1178,14 +1200,20 @@ impl Journal {
         &self,
         id: u32,
         start: u32,
+        read_only: bool,
         apply: &mut F,
         stats: &mut ReplayStats,
     ) -> Result<(u32, i64, bool), BoxError>
     where
-        F: FnMut(&mut [Record]) -> Result<(), BoxError>,
+        F: FnMut(&mut [Record], &BatchAt) -> Result<(), BoxError>,
     {
         let path = self.segment_path(id);
-        let f = self.fs.open_file(&path, OpenFlags::RDWR, 0o600)?;
+        let flags = if read_only {
+            OpenFlags::RDONLY
+        } else {
+            OpenFlags::RDWR
+        };
+        let f = self.fs.open_file(&path, flags, 0o600)?;
 
         let size = match f.size() {
             Ok(size) => size,
@@ -1199,6 +1227,11 @@ impl Journal {
         let _ = f.read_at(&mut data, 0);
 
         if data.len() < SEGMENT_HEADER_SIZE || check_segment_header(&data, id).is_err() {
+            if read_only {
+                self.adopt_file(id, f);
+                return Ok((SEGMENT_HEADER_SIZE as u32, data.len() as i64, true));
+            }
+
             if let Err(e) = f.truncate(0) {
                 let _ = f.close();
                 return Err(Box::new(e));
@@ -1220,7 +1253,7 @@ impl Journal {
                 Ok(decoded) => decoded,
                 Err(_) => {
                     if valid_batch_after(&data, pos + 1, id) {
-                        if let Err(e) = self.keep_damaged_tail(id, &data[pos..]) {
+                        if !read_only && let Err(e) = self.keep_damaged_tail(id, &data[pos..]) {
                             let _ = f.close();
                             return Err(Box::new(e));
                         }
@@ -1228,7 +1261,7 @@ impl Journal {
                     }
 
                     let truncated = (data.len() - pos) as i64;
-                    if let Err(e) = f.truncate(pos as u64) {
+                    if !read_only && let Err(e) = f.truncate(pos as u64) {
                         let _ = f.close();
                         return Err(Box::new(e));
                     }
@@ -1245,7 +1278,18 @@ impl Journal {
                 }
             }
 
-            if let Err(e) = apply(&mut recs) {
+            let at = BatchAt {
+                segment: id,
+                offset: pos as u32,
+                size: n as u32,
+                crc: u32::from_le_bytes([
+                    data[pos + 8],
+                    data[pos + 9],
+                    data[pos + 10],
+                    data[pos + 11],
+                ]),
+            };
+            if let Err(e) = apply(&mut recs, &at) {
                 let _ = f.close();
                 return Err(e);
             }

@@ -614,6 +614,11 @@ impl Engine {
                             crate::kv!["reason" => why.as_str()],
                         );
                     }
+                    if sm.name == durable::PREVIOUS_MANIFEST
+                        && let Some(h) = &self.opts.on_replay_batch
+                    {
+                        h(super::engine::ReplayEvent::PreviousCheckpoint);
+                    }
                 }
                 Some(c) => {
                     if c.previous != 0 && c.previous == m.lsn && m.format == MANIFEST_FORMAT_PAGES {

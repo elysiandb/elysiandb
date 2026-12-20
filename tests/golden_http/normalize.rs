@@ -35,9 +35,16 @@ fn match_uuid(b: &[u8], i: usize) -> Option<usize> {
     Some(p)
 }
 
+const TXID_KEY: &[u8] = br#""transaction_id":""#;
+
 fn match_txid(b: &[u8], i: usize) -> Option<usize> {
-    if digits(b, i, 14) && b.get(i + 14) == Some(&b'.') && digits(b, i + 15, 9) {
-        return Some(i + 24);
+    let end = i + 32;
+    if b[..i].ends_with(TXID_KEY)
+        && end <= b.len()
+        && b[i..end].iter().all(|&c| is_hex_lower(c))
+        && b.get(end) == Some(&b'"')
+    {
+        return Some(end);
     }
     None
 }

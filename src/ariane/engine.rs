@@ -103,6 +103,33 @@ pub(crate) static WRITE_FAILURES: Throttle = Throttle::new(Duration::from_secs(6
 pub type KvExpiredHook = Arc<dyn Fn(usize) + Send + Sync>;
 pub type CheckpointHook = Arc<dyn Fn(Option<&BoxError>) + Send + Sync>;
 pub type FreeSpaceProbe = Arc<dyn Fn() -> Result<i64, BoxError> + Send + Sync>;
+pub type ReplayHook = Arc<dyn Fn(ReplayEvent<'_>) -> ReplayStep + Send + Sync>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplayStep {
+    Apply,
+    Skip,
+}
+
+pub enum ReplayEvent<'a> {
+    Batch {
+        at: &'a journal::BatchAt,
+        recs: &'a [Record],
+    },
+    Failed {
+        at: &'a journal::BatchAt,
+        recs: &'a [Record],
+        cause: &'a str,
+    },
+    Skipped {
+        at: &'a journal::BatchAt,
+        recs: &'a [Record],
+    },
+    Done {
+        stats: &'a journal::ReplayStats,
+    },
+    PreviousCheckpoint,
+}
 
 #[derive(Clone, Default)]
 pub struct Options {
@@ -129,6 +156,10 @@ pub struct Options {
     pub free_space: Option<FreeSpaceProbe>,
     pub retired_file_grace: Duration,
     pub unlimited_references: bool,
+    #[doc(hidden)]
+    pub check_only: bool,
+    #[doc(hidden)]
+    pub on_replay_batch: Option<ReplayHook>,
 }
 
 static ENGINE_INSTANCES: AtomicU64 = AtomicU64::new(0);
@@ -339,10 +370,21 @@ pub fn open(mut opts: Options) -> Result<Arc<Engine>, BoxError> {
         opts.index_workers = 1;
     }
 
+    if opts.check_only {
+        refuse_check(&opts.folder)?;
+    }
+
     durable::OS.mkdir_all(&opts.folder, 0o755)?;
 
     let lock = lock_folder(&opts.folder)?;
     let mut lock = Some(lock);
+
+    if opts.check_only && crate::legacy::present(&opts.folder) {
+        unlock_file(&mut lock);
+        return Err(errors::new(
+            "the data folder holds 0.2.4 files, start the server once before checking it",
+        ));
+    }
 
     let manifests = durable::open_manifests(opts.fs.clone(), &opts.folder);
     let migrated = match super::migrate::migrate_if_needed(&opts, &manifests) {
@@ -436,6 +478,16 @@ pub fn open(mut opts: Options) -> Result<Arc<Engine>, BoxError> {
         return Err(err);
     }
 
+    if e.opts.check_only {
+        if e.upgrade_from.load(Ordering::SeqCst) != 0 {
+            e.abandon();
+            return Err(errors::new(
+                "the data folder uses an older format, start the server once before checking it",
+            ));
+        }
+        return Ok(e);
+    }
+
     if e.upgrade_from.load(Ordering::SeqCst) != 0
         && let Err(err) = e.finish_upgrade()
     {
@@ -455,6 +507,18 @@ pub fn open(mut opts: Options) -> Result<Arc<Engine>, BoxError> {
     );
 
     Ok(e)
+}
+
+fn refuse_check(folder: &Path) -> Result<(), BoxError> {
+    let lock = filepath::join(folder, LOCK_FILE);
+    if std::fs::symlink_metadata(&lock).is_err() {
+        return Err(errors::new(format!(
+            "{} is not a data folder opened by ElysianDB",
+            folder.display()
+        )));
+    }
+
+    Ok(())
 }
 
 fn lock_folder(folder: &Path) -> Result<std::fs::File, BoxError> {
@@ -556,6 +620,35 @@ pub(crate) fn report_failed_batch(
     );
 
     (first, last)
+}
+
+fn entity_names(recs: &[Record]) -> String {
+    let mut entities: Vec<&[u8]> = Vec::new();
+    for r in recs {
+        if !r.entity.is_empty() && !entities.contains(&r.entity.as_slice()) {
+            entities.push(&r.entity);
+        }
+    }
+    let names: Vec<Cow<'_, str>> = entities
+        .iter()
+        .map(|e| String::from_utf8_lossy(e))
+        .collect();
+
+    names.join(",")
+}
+
+fn report_skipped_batch(recs: &[Record], at: &journal::BatchAt) {
+    let (first, last) = journal::lsn_range(recs);
+    ENGINE_LOG.warn(
+        "a logged batch is skipped at replay",
+        crate::kv![
+            "entities" => entity_names(recs),
+            "lsn" => first,
+            "last_lsn" => last,
+            "segment" => at.segment,
+            "records" => recs.len(),
+        ],
+    );
 }
 
 impl Engine {
@@ -710,14 +803,40 @@ impl Engine {
             );
         }
 
+        let skipped = match journal::read_skipped(&*self.files(), self.journal().dir()) {
+            Ok(list) => list,
+            Err(err) => return Err(errors::wrap("cannot replay the log: ", err)),
+        };
+        let check = self.opts.check_only;
+        let hook = self.opts.on_replay_batch.clone();
         let mut last_note = began;
         let mut applied = 0usize;
-        let stats = self.journal().replay(from, |recs| {
+        let stats = self.journal().replay_batches(from, check, |recs, at| {
+            if !skipped.is_empty() && skipped.contains(&journal::SkippedBatch::of(at, recs)) {
+                report_skipped_batch(recs, at);
+                if let Some(h) = &hook {
+                    h(ReplayEvent::Skipped { at, recs });
+                }
+                return Ok(());
+            }
+            if let Some(h) = &hook
+                && h(ReplayEvent::Batch { at, recs }) == ReplayStep::Skip
+            {
+                return Ok(());
+            }
             let outcome = catch_unwind(AssertUnwindSafe(|| {
                 self.apply_batch(recs, None, true, &mut [], None)
             }));
             if let Err(payload) = outcome {
                 let (first, last) = report_failed_batch(recs, payload.as_ref());
+                if let Some(h) = &hook {
+                    let cause = failure_cause(payload.as_ref());
+                    h(ReplayEvent::Failed {
+                        at,
+                        recs,
+                        cause: &cause,
+                    });
+                }
                 let segment = recs.first().map_or(0, |r| r.loc.segment);
                 return Err(errors::new(format!(
                     "a logged batch could not be applied (lsn {first} to {last}, segment {segment}); restore a backup if this failure repeats"
@@ -748,6 +867,12 @@ impl Engine {
         self.stats
             .replayed_records
             .store(stats.records as i64, Ordering::SeqCst);
+        if let Some(h) = &hook {
+            h(ReplayEvent::Done { stats: &stats });
+        }
+        if check {
+            return Ok(());
+        }
         if stats.truncated > 0 {
             ENGINE_LOG.warn(
                 "torn batch dropped at the end of the log",

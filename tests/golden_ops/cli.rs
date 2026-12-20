@@ -21,7 +21,7 @@ pub(super) const USAGE: &str = "Usage: elysiandb [-config <path>] [<command> [<a
 Options:
   -config <path>  Path to configuration file (default \"elysian.yaml\")
 
-Commands: backup, change-password, create-user, delete-user, export-legacy, help, reset, restore, server (default).
+Commands: backup, change-password, create-user, delete-user, export-legacy, help, repair-log, reset, restore, server (default).
 Run \"elysiandb help\" to describe them.
 ";
 
@@ -73,12 +73,35 @@ const MARKERS: [(&str, &str, &str); 15] = [
     ("restore not gzip", GO_GZIP, "invalid gzip header"),
 ];
 
-const GO_TEXTS: [(&str, &str, &str, &str); 1] = [(
-    "restore missing file",
-    "stdout",
-    "open no-such.tar.gz: no such file or directory",
-    "open no-such.tar.gz: No such file or directory (os error 2)",
-)];
+const RESET_HELP: &str = "\x1b[1mreset\x1b[0m  Reset the database";
+const REPAIR_LOG_AND_RESET_HELP: &str = "\x1b[1mrepair-log\x1b[0m  Check that the log replays, or skip a batch of the log that cannot be applied: elysiandb repair-log --check | --lsn <first>-<last>\n  \x1b[1mreset\x1b[0m  Reset the database";
+
+const GO_TEXTS: [(&str, &str, &str, &str); 4] = [
+    (
+        "restore missing file",
+        "stdout",
+        "open no-such.tar.gz: no such file or directory",
+        "open no-such.tar.gz: No such file or directory (os error 2)",
+    ),
+    (
+        "unknown command",
+        "stdout",
+        RESET_HELP,
+        REPAIR_LOG_AND_RESET_HELP,
+    ),
+    (
+        "help command",
+        "stdout",
+        RESET_HELP,
+        REPAIR_LOG_AND_RESET_HELP,
+    ),
+    (
+        "config equals form",
+        "stdout",
+        RESET_HELP,
+        REPAIR_LOG_AND_RESET_HELP,
+    ),
+];
 
 const REWORDED: [(&str, &str); 4] = [
     (

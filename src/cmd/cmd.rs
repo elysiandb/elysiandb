@@ -14,6 +14,7 @@ use super::change_password::change_password;
 use super::create_user::create_user;
 use super::delete_user::delete_user;
 use super::export_legacy::export_legacy;
+use super::repair_log::repair_log;
 use super::reset::reset_all;
 use super::restore::restore;
 use super::server::start_server;
@@ -27,6 +28,7 @@ pub const RESET_COMMAND: &str = "reset";
 pub const BACKUP_COMMAND: &str = "backup";
 pub const RESTORE_COMMAND: &str = "restore";
 pub const EXPORT_LEGACY_COMMAND: &str = "export-legacy";
+pub const REPAIR_LOG_COMMAND: &str = "repair-log";
 
 pub type Handler = fn();
 pub type PrintfHook = Box<dyn FnMut(&[u8]) + Send>;
@@ -76,6 +78,10 @@ pub fn get_available_commands() -> BTreeMap<&'static str, &'static str> {
             EXPORT_LEGACY_COMMAND,
             "Write the data as a 0.2.4 data folder: elysiandb export-legacy --output <folder>",
         ),
+        (
+            REPAIR_LOG_COMMAND,
+            "Check that the log replays, or skip a batch of the log that cannot be applied: elysiandb repair-log --check | --lsn <first>-<last>",
+        ),
         (HELP_COMMAND, "List available commands"),
     ])
 }
@@ -90,6 +96,7 @@ pub fn get_handlers() -> BTreeMap<&'static str, Handler> {
         (BACKUP_COMMAND, backup as Handler),
         (RESTORE_COMMAND, restore as Handler),
         (EXPORT_LEGACY_COMMAND, export_legacy as Handler),
+        (REPAIR_LOG_COMMAND, repair_log as Handler),
         (HELP_COMMAND, print_help as Handler),
     ])
 }
@@ -98,7 +105,10 @@ pub fn opens_storage<S: AsRef<[u8]>>(args: &[S]) -> bool {
     let Some(first) = args.first().map(AsRef::as_ref) else {
         return true;
     };
-    if first == HELP_COMMAND.as_bytes() || first == RESTORE_COMMAND.as_bytes() {
+    if first == HELP_COMMAND.as_bytes()
+        || first == RESTORE_COMMAND.as_bytes()
+        || first == REPAIR_LOG_COMMAND.as_bytes()
+    {
         return false;
     }
     if super::backup_remote::runs_without_storage(args) {

@@ -673,7 +673,7 @@ fn test_refuses_a_transaction_holding_a_document_over_the_reference_limits() {
     let _setup = crate::hook::setup_with(open_config);
     write_plain("t0");
 
-    let tx = elysiandb::transaction::begin_transaction();
+    let tx = elysiandb::transaction::begin_transaction(b"anonymous").expect("begin");
     let reply = send(
         "POST",
         &format!("/api/tx/{}/entity/items", tx.id),
