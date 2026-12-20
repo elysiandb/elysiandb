@@ -2542,7 +2542,7 @@
     },
     "status": 200,
     "content_type": "application/json",
-    "body": "{\"country\":\"FR\",\"id\":\"a99\",\"name\":\"New Person\"}"
+    "body": "{\"_elysiandb_core_username\":\"admin\",\"country\":\"FR\",\"id\":\"a99\",\"name\":\"New Person\"}"
   },
   {
     "request": {
@@ -2551,7 +2551,7 @@
     },
     "status": 200,
     "content_type": "application/json",
-    "body": "{\"_elysiandb_core_username\":\"admin\",\"author\":{\"@entity\":\"author\",\"country\":\"FR\",\"id\":\"a99\",\"name\":\"New Person\"},\"id\":\"b99\",\"title\":\"Inline Author\",\"year\":2025}"
+    "body": "{\"_elysiandb_core_username\":\"admin\",\"author\":{\"@entity\":\"author\",\"_elysiandb_core_username\":\"admin\",\"country\":\"FR\",\"id\":\"a99\",\"name\":\"New Person\"},\"id\":\"b99\",\"title\":\"Inline Author\",\"year\":2025}"
   },
   {
     "request": {
@@ -2579,7 +2579,7 @@
     },
     "status": 200,
     "content_type": "application/json",
-    "body": "{\"id\":\"a98\",\"name\":\"Other\"}"
+    "body": "{\"_elysiandb_core_username\":\"admin\",\"id\":\"a98\",\"name\":\"Other\"}"
   },
   {
     "request": {
@@ -2957,7 +2957,7 @@
     },
     "status": 200,
     "content_type": "application/json",
-    "body": "[{\"_elysiandb_core_username\":\"admin\",\"author\":{\"@entity\":\"author\",\"country\":\"FR\",\"id\":\"a99\",\"name\":\"New Person\"},\"id\":\"b99\",\"status\":\"migrated\",\"title\":\"Inline Author\",\"year\":2025}]"
+    "body": "[{\"_elysiandb_core_username\":\"admin\",\"author\":{\"@entity\":\"author\",\"_elysiandb_core_username\":\"admin\",\"country\":\"FR\",\"id\":\"a99\",\"name\":\"New Person\"},\"id\":\"b99\",\"status\":\"migrated\",\"title\":\"Inline Author\",\"year\":2025}]"
   },
   {
     "request": {
