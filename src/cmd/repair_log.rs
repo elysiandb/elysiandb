@@ -602,10 +602,25 @@ fn report_check(r: &DryReplay, out: &Sink) -> i32 {
         out(b"The log is damaged before its end: the next start replays nothing after the damage and sets the rest aside.\n");
     }
 
-    match &r.opened {
-        Ok(e) if !check_pages(e, out) => EXIT_ERROR,
-        _ => EXIT_DONE,
+    let readable = match &r.opened {
+        Ok(e) => check_pages(e, out),
+        Err(_) => true,
+    };
+    if wrote_while_reading_pages(r, out) {
+        return EXIT_ERROR;
     }
+    if readable { EXIT_DONE } else { EXIT_ERROR }
+}
+
+fn wrote_while_reading_pages(r: &DryReplay, out: &Sink) -> bool {
+    let Some(op) = r.files.refused() else {
+        return false;
+    };
+    out(format!(
+        "{RED}The page check cannot go on without writing to the data folder ({op}).{RESET}\n"
+    )
+    .as_bytes());
+    true
 }
 
 #[doc(hidden)]
@@ -719,9 +734,14 @@ fn decide_and_write(
     }
 
     out(b"The rest of the log replays without these batches.\n");
-    if let Ok(e) = &r.opened
-        && !pages_let_the_server_start(e, out)
-    {
+    let start = match &r.opened {
+        Ok(e) => pages_let_the_server_start(e, out),
+        Err(_) => true,
+    };
+    if wrote_while_reading_pages(r, out) {
+        return EXIT_ERROR;
+    }
+    if !start {
         return EXIT_REFUSED;
     }
 

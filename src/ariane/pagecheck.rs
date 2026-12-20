@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use crate::durable::{self, split_page_id};
-use crate::gocompat::errors::BoxError;
+use crate::gocompat::errors::{self, BoxError};
 use crate::pagetree::{Page, Ref, Tree};
 
 use super::engine::Engine;
@@ -38,7 +38,11 @@ impl<F: FnMut(PageRead<'_>)> Walk<'_, F> {
         let mut highest_damage: Option<usize> = None;
         let mut stack: Vec<(Arc<Ref>, usize)> = vec![(root.clone(), 0)];
         while let Some((r, depth)) = stack.pop() {
-            let read = loader.peek(&r).unwrap_or_else(|| loader.load(&r));
+            let read = loader.peek(&r).unwrap_or_else(|| {
+                Err(errors::new(
+                    "pagetree: this loader cannot read a page without keeping it",
+                ))
+            });
             match &read {
                 Ok(p) if p.leaf() => leaves_at = Some(depth),
                 Ok(p) => stack.extend(p.kids().iter().rev().map(|kid| (kid.clone(), depth + 1))),
