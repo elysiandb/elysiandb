@@ -617,7 +617,7 @@ fn wrote_while_reading_pages(r: &DryReplay, out: &Sink) -> bool {
         return false;
     };
     out(format!(
-        "{RED}The page check cannot go on without writing to the data folder ({op}).{RESET}\n"
+        "{RED}The page check cannot go on without writing to the data folder ({op}). Nothing was changed.{RESET}\n"
     )
     .as_bytes());
     true
