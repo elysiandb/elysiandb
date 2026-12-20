@@ -150,14 +150,14 @@ fn assert_note(id: &str, owner: &str, title: &str) {
     }
 }
 
-fn begin() -> String {
-    let mut ctx = new_ctx(None, "POST", "/api/tx/begin", "");
+fn begin(username: &str) -> String {
+    let mut ctx = new_user_ctx(username, "POST", "/api/tx/begin", "");
     api_transaction::begin_transaction_controller(&mut ctx);
     text_field(&object(ctx.response.body_bytes()), "transaction_id").unwrap_or_default()
 }
 
-fn commit(tx_id: &str) {
-    let mut ctx = new_ctx(None, "POST", "/api/tx/commit", "");
+fn commit(username: &str, tx_id: &str) {
+    let mut ctx = new_user_ctx(username, "POST", "/api/tx/commit", "");
     ctx.set_param("txId", tx_id);
     api_transaction::commit_transaction_controller(&mut ctx);
     expect_status(&ctx, STATUS_OK);
@@ -600,7 +600,8 @@ fn setup_nested_transaction() -> crate::hook::Setup {
 fn transaction_nested_document_needs_access() {
     let _s = setup_nested_transaction();
 
-    let tx_id = begin();
+    let tx_id = begin("alice");
+    let bob_tx_id = begin("bob");
 
     let ctx = tx_write_note(
         "alice",
@@ -625,7 +626,7 @@ fn transaction_nested_document_needs_access() {
 
     let ctx = tx_write_note(
         "bob",
-        &tx_id,
+        &bob_tx_id,
         &format!(
             r#"{{"id":"3","tag":{}}}"#,
             nested("tags", "t-new", r#","name":"x""#)
@@ -633,7 +634,8 @@ fn transaction_nested_document_needs_access() {
     );
     expect_status(&ctx, STATUS_FORBIDDEN);
 
-    commit(&tx_id);
+    commit("alice", &tx_id);
+    commit("bob", &bob_tx_id);
 
     assert_absent("notes", "2");
     assert_absent("notes", "3");
@@ -646,7 +648,7 @@ fn transaction_nested_document_needs_access() {
 fn transaction_server_keeps_owner_of_nested_document() {
     let _s = setup_nested_transaction();
 
-    let tx_id = begin();
+    let tx_id = begin("alice");
 
     let ctx = tx_write_note(
         "alice",
@@ -677,7 +679,7 @@ fn transaction_server_keeps_owner_of_nested_document() {
     );
     expect_status(&ctx, STATUS_OK);
 
-    commit(&tx_id);
+    commit("alice", &tx_id);
 
     assert_tag("t-new", "alice", "x");
     assert_tag("t-alice", "alice", "v2");
@@ -688,12 +690,12 @@ fn transaction_update_keeps_owner_of_updated_document() {
     let _s = setup_nested_transaction();
     grant("dave", "notes", &[Permission::Update]);
 
-    let tx_id = begin();
+    let tx_id = begin("dave");
 
     let ctx = tx_update_note("dave", &tx_id, "1", r#"{"title":"v2"}"#);
     expect_status(&ctx, STATUS_OK);
 
-    commit(&tx_id);
+    commit("dave", &tx_id);
 
     assert_note("1", "alice", "v2");
 }
