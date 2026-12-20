@@ -7,7 +7,7 @@ use crate::query::Filters;
 
 use super::field::{NotAnObject, set_nested_field};
 use super::references::reference_limit;
-use super::storage::{list_entities, update_entity_by_id};
+use super::storage::{list_entities, log_write_error, update, update_entity_by_id_tx};
 
 json_struct! {
     #[derive(Clone, Debug, Default, PartialEq)]
@@ -148,6 +148,19 @@ fn first_reference_limit(
     })
 }
 
+fn write_migrated(entity: &[u8], id: &[u8], ent: &Map) -> bool {
+    let mut found = false;
+    let err = update(|tx| {
+        found = update_entity_by_id_tx(tx, entity, id, ent, None).is_some();
+        Ok(())
+    });
+    let written = found && err.is_ok();
+
+    log_write_error("update", entity, err);
+
+    written
+}
+
 fn execute_migration_set_action(
     entity: &[u8],
     properties: Option<&Map>,
@@ -182,8 +195,9 @@ fn execute_migration_set_action(
             return (updated, Err(MigrationError::MissingId));
         }
 
-        update_entity_by_id(entity, id.as_bytes(), &ent);
-        updated += 1;
+        if write_migrated(entity, id.as_bytes(), &ent) {
+            updated += 1;
+        }
     }
 
     (updated, Ok(()))

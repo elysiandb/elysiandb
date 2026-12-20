@@ -1081,6 +1081,25 @@ fn test_restored_documents_larger_than_a_batch_are_written() {
     }
 }
 
+#[test]
+fn test_a_failed_restore_counts_only_the_written_documents() {
+    let _setup = crate::hook::setup_with(open_config);
+    let written = BATCH_REFERENCE_KEYS / MAX_REFERENCES;
+    let mut docs: Vec<Map> = (0..written)
+        .map(|i| map(&many(&format!("p{i}"), MAX_REFERENCES)))
+        .collect();
+    docs.push(map(&many("over", MAX_REFERENCES + 1)));
+    docs.reverse();
+
+    let (count, result) = api::restore_entities(b"plans", &mut || Ok(docs.pop()));
+    assert!(result.is_err(), "the document over the limits was restored");
+    assert_eq!(count, written);
+    for i in 0..written {
+        assert!(stored(b"plans", &format!("p{i}")).is_some(), "p{i}");
+    }
+    assert!(stored(b"plans", "over").is_none());
+}
+
 #[derive(Clone, Default)]
 struct Captured(Arc<Mutex<Vec<u8>>>);
 

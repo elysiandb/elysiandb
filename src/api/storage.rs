@@ -857,7 +857,7 @@ pub fn update_entity_by_id_as(
     result
 }
 
-fn update_entity_by_id_tx(
+pub(crate) fn update_entity_by_id_tx(
     tx: &mut Tx<'_>,
     entity: &[u8],
     id: &[u8],
