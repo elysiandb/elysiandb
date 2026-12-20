@@ -93,26 +93,32 @@ fn test_startup_logs_describe_the_authentication_settings() {
 #[test]
 fn test_transaction_ids_follow_the_documented_form() {
     let _serial = crate::serial();
+    let owner: &[u8] = b"anonymous";
     let mut ids = Vec::new();
     for _ in 0..5000 {
-        ids.push(transaction::begin_transaction().id);
+        ids.push(transaction::begin_transaction(owner).expect("begin").id);
+    }
+    let workers: Vec<_> = (0..8)
+        .map(|_| {
+            std::thread::spawn(move || {
+                (0..500)
+                    .map(|_| transaction::begin_transaction(owner).expect("begin").id)
+                    .collect::<Vec<_>>()
+            })
+        })
+        .collect();
+    for w in workers {
+        ids.extend(w.join().expect("worker"));
     }
     for id in &ids {
-        let _ = transaction::rollback_transaction(id);
+        let _ = transaction::rollback_transaction(id, owner);
     }
 
     let unique: BTreeSet<&String> = ids.iter().collect();
     assert_eq!(unique.len(), ids.len());
-    for pair in ids.windows(2) {
-        assert!(pair[0] < pair[1], "{} then {}", pair[0], pair[1]);
-    }
     for id in &ids {
-        let (head, tail) = id.split_once('.').unwrap_or(("", ""));
         assert!(
-            head.len() == 14
-                && tail.len() == 9
-                && head.bytes().all(|b| b.is_ascii_digit())
-                && tail.bytes().all(|b| b.is_ascii_digit()),
+            id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
             "unexpected id form {id}"
         );
     }

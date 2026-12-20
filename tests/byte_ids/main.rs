@@ -309,9 +309,10 @@ fn owners_with_invalid_utf8_are_stored_as_in_go() {
         r#"{"_elysiandb_core_username":"\ufffd","id":"l1"}"#
     );
 
-    let tx = transaction::begin_transaction();
+    let tx = transaction::begin_transaction(b"anonymous").expect("begin");
     transaction::add_operation(
         &tx.id,
+        &tx.owner,
         TxOperation {
             kind: "write".to_string(),
             entity: b"own".to_vec(),
@@ -321,7 +322,7 @@ fn owners_with_invalid_utf8_are_stored_as_in_go() {
         },
     )
     .expect("add");
-    transaction::commit_transaction(&tx.id).expect("commit");
+    transaction::commit_transaction(&tx.id, &tx.owner).expect("commit");
 
     assert_eq!(
         stored(b"own"),

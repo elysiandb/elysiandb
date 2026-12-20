@@ -28,7 +28,7 @@ pub fn delete_transaction_controller(ctx: &mut RequestCtx) {
         ..TxOperation::default()
     };
 
-    if let Err(err) = transaction::add_operation(&tx_id, op) {
+    if let Err(err) = transaction::add_operation(&tx_id, &security::actor(ctx), op) {
         ctx.set_status_code(STATUS_BAD_REQUEST);
         ctx.set_body(error_body(&err));
 
