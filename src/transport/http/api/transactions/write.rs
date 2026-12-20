@@ -31,7 +31,9 @@ pub fn write_transaction_controller(ctx: &mut RequestCtx) {
     }
 
     let username = security::get_current_username(ctx);
-    if !acl::can_write_entity(&username, &entity, &payload) {
+    if !acl::can_write_entity(&username, &entity, &payload)
+        || !acl::can_write_nested_entities(&username, &payload)
+    {
         ctx.set_status_code(STATUS_FORBIDDEN);
         ctx.set_body_string(r#"{"error":"forbidden"}"#);
 

@@ -3,12 +3,14 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
+use crate::acl::USERNAME_FIELD;
 use crate::ariane::{self, Engine, Tx, decode_map};
 use crate::configuration::Config;
 use crate::globals;
 use crate::gocompat::errors::{self, BoxError};
 use crate::gocompat::json::{self, Encode, EncodeState, Map, Value};
 use crate::gocompat::utf8;
+use crate::journal;
 use crate::json_struct;
 use crate::kv;
 use crate::log::{self, Logger};
@@ -137,6 +139,7 @@ pub enum WriteFailure {
     Unencodable,
     ReferencePathTooLong,
     TooManyReferences,
+    TooLarge,
 }
 
 thread_local! {
@@ -163,7 +166,9 @@ fn failure_of(err: &BoxError) -> Option<WriteFailure> {
         return Some(WriteFailure::Unencodable);
     }
 
-    if err.downcast_ref::<NotOpen>().is_some() || ariane::is_error(err.as_ref(), ariane::ERR_CLOSED)
+    if err.downcast_ref::<NotOpen>().is_some()
+        || ariane::is_error(err.as_ref(), ariane::ERR_CLOSED)
+        || errors::is(err.as_ref(), &journal::ERR_CLOSED)
     {
         return Some(WriteFailure::Closed);
     }
@@ -178,6 +183,13 @@ fn failure_of(err: &BoxError) -> Option<WriteFailure> {
 
     if ariane::is_error(err.as_ref(), ariane::ERR_TOO_MANY_REFERENCES) {
         return Some(WriteFailure::TooManyReferences);
+    }
+
+    if matches!(
+        errors::find::<journal::Error>(err.as_ref()),
+        Some(journal::Error::TooLarge(_))
+    ) {
+        return Some(WriteFailure::TooLarge);
     }
 
     None
@@ -482,6 +494,15 @@ pub fn write_entity_bytes(
     data: &mut Map,
     fields: &ByteFields,
 ) -> Vec<ValidationError> {
+    write_entity_bytes_as(entity, data, fields, None)
+}
+
+pub fn write_entity_bytes_as(
+    entity: &[u8],
+    data: &mut Map,
+    fields: &ByteFields,
+    owner: Option<&[u8]>,
+) -> Vec<ValidationError> {
     let mut errs: Vec<ValidationError> = Vec::new();
     let mut result: Option<Map> = None;
 
@@ -489,7 +510,7 @@ pub fn write_entity_bytes(
     let source: &Map = data;
     let err = update(|tx| {
         let mut attempt = deep_copy_document(source);
-        errs = write_entity_tx(tx, entity, &mut attempt, true, fields);
+        errs = write_entity_tx_as(tx, entity, &mut attempt, true, fields, owner);
         if !errs.is_empty() {
             return Err(Box::new(ValidationFailed));
         }
@@ -538,6 +559,17 @@ fn write_entity_tx(
     check_inferred_schema: bool,
     fields: &ByteFields,
 ) -> Vec<ValidationError> {
+    write_entity_tx_as(tx, entity, data, check_inferred_schema, fields, None)
+}
+
+fn write_entity_tx_as(
+    tx: &mut Tx<'_>,
+    entity: &[u8],
+    data: &mut Map,
+    check_inferred_schema: bool,
+    fields: &ByteFields,
+    owner: Option<&[u8]>,
+) -> Vec<ValidationError> {
     let errors = validate_write(tx, entity, data, check_inferred_schema);
     if !errors.is_empty() {
         return errors;
@@ -548,7 +580,7 @@ fn write_entity_tx(
         data.insert("id".to_string(), Value::String(uuid::new_v7()));
     }
 
-    write_sub_entities(tx, entity, data);
+    write_sub_entities(tx, entity, data, owner);
 
     persist_entity(tx, entity, data, fields);
     update_schema_if_needed(tx, entity, data);
@@ -556,7 +588,7 @@ fn write_entity_tx(
     Vec::new()
 }
 
-fn write_sub_entities(tx: &mut Tx<'_>, entity: &[u8], data: &mut Map) {
+fn write_sub_entities(tx: &mut Tx<'_>, entity: &[u8], data: &mut Map, owner: Option<&[u8]>) {
     let subs = extract_sub_entities(entity, data);
     for mut sub in subs {
         let sub_entity = match sub.remove("@entity").as_ref() {
@@ -565,15 +597,32 @@ fn write_sub_entities(tx: &mut Tx<'_>, entity: &[u8], data: &mut Map) {
         };
         let id = string_field(&sub, "id").to_vec();
         let existing = tx.read(sub_entity.as_bytes(), &id);
+        let fields = sub_entity_owner_fields(&mut sub, existing.is_some(), owner);
         let mut merged = merge_with_existing(sub, existing);
-        write_entity_tx(
+        write_entity_tx_as(
             tx,
             sub_entity.as_bytes(),
             &mut merged,
             false,
-            &ByteFields::new(),
+            &fields,
+            owner,
         );
     }
+}
+
+fn sub_entity_owner_fields(sub: &mut Map, exists: bool, owner: Option<&[u8]>) -> ByteFields {
+    let Some(owner) = owner else {
+        return ByteFields::new();
+    };
+
+    sub.remove(USERNAME_FIELD);
+    if exists {
+        return ByteFields::new();
+    }
+
+    let fields = ByteFields::new().with(USERNAME_FIELD, owner);
+    fields.apply(sub);
+    fields
 }
 
 pub fn update_entity_schema(entity: &[u8], fields_raw: &Map) -> Map {
@@ -697,6 +746,15 @@ pub fn write_list_of_entities_bytes(
     list: &mut [Map],
     fields: &ByteFields,
 ) -> Vec<Vec<ValidationError>> {
+    write_list_of_entities_bytes_as(entity, list, fields, None)
+}
+
+pub fn write_list_of_entities_bytes_as(
+    entity: &[u8],
+    list: &mut [Map],
+    fields: &ByteFields,
+    owner: Option<&[u8]>,
+) -> Vec<Vec<ValidationError>> {
     let mut errors: Vec<Vec<ValidationError>> = Vec::new();
     let mut results: Vec<Option<Map>> = Vec::new();
 
@@ -711,7 +769,7 @@ pub fn write_list_of_entities_bytes(
         let mut invalid = false;
         for (i, data) in source.iter().enumerate() {
             let mut attempt = deep_copy_document(data);
-            let errs = write_entity_tx(tx, entity, &mut attempt, true, fields);
+            let errs = write_entity_tx_as(tx, entity, &mut attempt, true, fields, owner);
             if errs.is_empty() {
                 results[i] = Some(attempt);
             } else {
@@ -779,9 +837,18 @@ pub fn delete_all() {
 }
 
 pub fn update_entity_by_id(entity: &[u8], id: &[u8], updated: &Map) -> Option<Map> {
+    update_entity_by_id_as(entity, id, updated, None)
+}
+
+pub fn update_entity_by_id_as(
+    entity: &[u8],
+    id: &[u8],
+    updated: &Map,
+    owner: Option<&[u8]>,
+) -> Option<Map> {
     let mut result = None;
     let err = update(|tx| {
-        result = update_entity_by_id_tx(tx, entity, id, updated);
+        result = update_entity_by_id_tx(tx, entity, id, updated, owner);
         Ok(())
     });
 
@@ -790,13 +857,19 @@ pub fn update_entity_by_id(entity: &[u8], id: &[u8], updated: &Map) -> Option<Ma
     result
 }
 
-fn update_entity_by_id_tx(tx: &mut Tx<'_>, entity: &[u8], id: &[u8], updated: &Map) -> Option<Map> {
+fn update_entity_by_id_tx(
+    tx: &mut Tx<'_>,
+    entity: &[u8],
+    id: &[u8],
+    updated: &Map,
+    owner: Option<&[u8]>,
+) -> Option<Map> {
     let mut existing = tx.read(entity, id)?;
 
     existing.extend(deep_copy_document(updated));
     existing.insert("id".to_string(), Value::String(text_of(id)));
 
-    write_sub_entities(tx, entity, &mut existing);
+    write_sub_entities(tx, entity, &mut existing, owner);
 
     persist_entity(tx, entity, &existing, &ByteFields::id(id));
     update_schema_if_needed(tx, entity, &existing);
@@ -805,6 +878,14 @@ fn update_entity_by_id_tx(tx: &mut Tx<'_>, entity: &[u8], id: &[u8], updated: &M
 }
 
 pub fn update_list_of_entities(entity: &[u8], updates: &[Map]) -> Option<Vec<Map>> {
+    update_list_of_entities_as(entity, updates, None)
+}
+
+pub fn update_list_of_entities_as(
+    entity: &[u8],
+    updates: &[Map],
+    owner: Option<&[u8]>,
+) -> Option<Vec<Map>> {
     let mut results: Option<Vec<Map>> = None;
     let err = update(|tx| {
         let mut out = Vec::with_capacity(updates.len());
@@ -814,7 +895,7 @@ pub fn update_list_of_entities(entity: &[u8], updates: &[Map]) -> Option<Vec<Map
                 continue;
             }
 
-            if let Some(res) = update_entity_by_id_tx(tx, entity, id, upd) {
+            if let Some(res) = update_entity_by_id_tx(tx, entity, id, upd, owner) {
                 out.push(res);
             }
         }
@@ -1027,12 +1108,16 @@ pub fn commit_batch(ops: &[BatchOperation]) -> Result<(), BoxError> {
                 "write" => {
                     let mut data = deep_copy_document(&op.data);
                     op.fields.apply(&mut data);
-                    if !write_entity_tx(tx, &op.entity, &mut data, true, &op.fields).is_empty() {
+                    let owner = op.fields.get(USERNAME_FIELD);
+                    if !write_entity_tx_as(tx, &op.entity, &mut data, true, &op.fields, owner)
+                        .is_empty()
+                    {
                         return Err(Box::new(BatchError::Validation));
                     }
                 }
                 "update" => {
-                    if update_entity_by_id_tx(tx, &op.entity, &op.id, &op.data).is_none() {
+                    let owner = op.fields.get(USERNAME_FIELD);
+                    if update_entity_by_id_tx(tx, &op.entity, &op.id, &op.data, owner).is_none() {
                         return Err(Box::new(BatchError::Update));
                     }
                 }

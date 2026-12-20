@@ -1,4 +1,5 @@
 use crate::acl;
+use crate::api::ByteFields;
 use crate::engine;
 use crate::globals;
 use crate::gocompat::json::{self, Map};
@@ -37,7 +38,10 @@ pub fn update_transaction_controller(ctx: &mut RequestCtx) {
         return;
     };
 
-    if !acl::can_update_entity(&security::get_current_username(ctx), &entity, &id, &payload) {
+    let username = security::get_current_username(ctx);
+    if !acl::can_update_entity(&username, &entity, &id, &payload)
+        || !acl::can_write_nested_entities(&username, &payload)
+    {
         ctx.set_status_code(STATUS_FORBIDDEN);
         ctx.set_body_string(r#"{"error":"forbidden"}"#);
 
@@ -56,12 +60,17 @@ pub fn update_transaction_controller(ctx: &mut RequestCtx) {
         }
     }
 
+    let mut fields = ByteFields::new();
+    if security::user_authentication_is_enabled() {
+        fields = fields.with(acl::USERNAME_FIELD, &username);
+    }
+
     let op = TxOperation {
         kind: "update".to_string(),
         entity,
         id,
         data: payload,
-        ..TxOperation::default()
+        fields,
     };
 
     if let Err(err) = transaction::add_operation(&tx_id, &security::actor(ctx), op) {

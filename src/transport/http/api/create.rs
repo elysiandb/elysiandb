@@ -1,7 +1,6 @@
 use crate::acl;
 use crate::api::{self, ByteFields, encode_document};
 use crate::cache;
-use crate::engine;
 use crate::globals;
 use crate::gocompat::json::{self, Map, Value};
 use crate::httpd::{RequestCtx, STATUS_BAD_REQUEST, STATUS_FORBIDDEN, STATUS_OK};
@@ -86,6 +85,10 @@ fn owner_fields(username: &[u8]) -> ByteFields {
     ByteFields::new()
 }
 
+pub(crate) fn owner(username: &[u8]) -> Option<&[u8]> {
+    security::user_authentication_is_enabled().then_some(username)
+}
+
 fn ensure_id(data: &mut Map) {
     let has_id = matches!(data.get("id"), Some(Value::String(id)) if !id.is_empty());
     if !has_id {
@@ -103,7 +106,9 @@ fn handle_single_entity(ctx: &mut RequestCtx, entity: &[u8], body: &[u8]) -> boo
     };
 
     let username = security::get_current_username(ctx);
-    if !acl::can_write_entity(&username, entity, &data) {
+    if !acl::can_write_entity(&username, entity, &data)
+        || !acl::can_write_nested_entities(&username, &data)
+    {
         send_forbidden(ctx);
         return true;
     }
@@ -112,7 +117,7 @@ fn handle_single_entity(ctx: &mut RequestCtx, entity: &[u8], body: &[u8]) -> boo
 
     let fields = owner_fields(&username);
 
-    let errors = engine::write_entity_bytes(entity, &mut data, &fields);
+    let errors = api::write_entity_bytes_as(entity, &mut data, &fields, owner(&username));
     if !errors.is_empty() {
         let response = json::marshal(&errors).unwrap_or_default();
         ctx.response.header.set("Content-Type", "application/json");
@@ -152,7 +157,9 @@ fn handle_entity_list(ctx: &mut RequestCtx, entity: &[u8], body: &[u8]) -> bool 
     }
 
     let username = security::get_current_username(ctx);
-    if !acl::can_write_list_of_entities(&username, entity, &list) {
+    if !acl::can_write_list_of_entities(&username, entity, &list)
+        || !acl::can_write_nested_entities_of_list(&username, &list)
+    {
         send_forbidden(ctx);
         return true;
     }
@@ -163,7 +170,8 @@ fn handle_entity_list(ctx: &mut RequestCtx, entity: &[u8], body: &[u8]) -> bool 
         fields.apply(item);
     }
 
-    let validation_errors = engine::write_list_of_entities_bytes(entity, &mut list, &fields);
+    let validation_errors =
+        api::write_list_of_entities_bytes_as(entity, &mut list, &fields, owner(&username));
 
     if has_validation_errors(&validation_errors) {
         send_list_validation_errors(ctx, &validation_errors);

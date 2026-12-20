@@ -558,9 +558,25 @@ impl Fs for OsFs {
     fn sync_dir(&self, path: &Path) -> Result<(), FsError> {
         let d = stdfs::File::open(path).map_err(|e| FsError::new("open", path, e))?;
         let start = Instant::now();
-        let _ = fsync_fd(d.as_raw_fd());
+        let res = fsync_fd(d.as_raw_fd());
         note_sync(start);
-        Ok(())
+        dir_sync_result(path, res)
+    }
+}
+
+const DIR_SYNC_UNSUPPORTED: [i32; 3] = [libc::EINVAL, libc::ENOTSUP, libc::EOPNOTSUPP];
+
+#[doc(hidden)]
+pub fn dir_sync_result(path: &Path, res: io::Result<()>) -> Result<(), FsError> {
+    match res {
+        Ok(()) => Ok(()),
+        Err(e)
+            if e.raw_os_error()
+                .is_some_and(|code| DIR_SYNC_UNSUPPORTED.contains(&code)) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(FsError::new("sync", path, e)),
     }
 }
 
