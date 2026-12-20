@@ -9,7 +9,7 @@ pub use storage::{
     Hooks, JSON_DATA_FILE, MODE_SERVER, MODE_TOOL, OpenMode, checkpoint, checkpoint_patiently,
     clean_all_past_keys, clean_expirated_keys, clear_all, close, close_within,
     count_json_documents, count_keys, delete_by_key, delete_by_wildcard_key, delete_json_by_key,
-    dirty_flush_bytes, document_version, engine, get_by_key, get_by_wildcard_key,
+    dirty_flush_bytes, document_version, durability, engine, get_by_key, get_by_wildcard_key,
     get_by_wildcard_key_with_limit, get_json_by_key, get_json_by_key_no_copy, get_key_expiration,
     hooks, key_has_expired, list_json_keys, list_keys, load_db, load_json_db, note_refused_write,
     open, options, page_cache_bytes, parse_document_key, put_json_value, put_key_value,
