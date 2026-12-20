@@ -1,7 +1,9 @@
+use crate::api;
 use crate::engine;
 use crate::globals::CORE_FIELDS_PREFIX;
 use crate::gocompat::json::{Map, Value};
 use crate::security::{self, Role};
+use crate::storage::deep_copy_document;
 
 use super::init::{
     Acl, Permission, USERNAME_FIELD, default_permissions_for_role, get_acl_entity_for_username,
@@ -85,6 +87,42 @@ pub fn can_write_list_of_entities(username: &[u8], entity: &[u8], list: &[Map]) 
     }
 
     true
+}
+
+pub fn can_write_nested_entities(username: &[u8], data: &Map) -> bool {
+    can_write_nested_entities_of_list(username, std::slice::from_ref(data))
+}
+
+pub fn can_write_nested_entities_of_list(username: &[u8], list: &[Map]) -> bool {
+    if !security::user_authentication_is_enabled() {
+        return true;
+    }
+
+    for item in list {
+        let mut copy = deep_copy_document(item);
+        for mut sub in api::extract_sub_entities(b"", &mut copy) {
+            let entity = match sub.remove("@entity").as_ref() {
+                Some(Value::String(entity)) => entity.clone(),
+                _ => String::new(),
+            };
+            sub.remove(USERNAME_FIELD);
+
+            if !can_write_nested_entity(username, entity.as_bytes(), &sub) {
+                return false;
+            }
+        }
+    }
+
+    true
+}
+
+fn can_write_nested_entity(username: &[u8], entity: &[u8], sub: &Map) -> bool {
+    match string_of(sub, "id") {
+        Some(id) if !id.is_empty() && engine::entity_exists(entity, id.as_bytes()) => {
+            can_update_entity(username, entity, id.as_bytes(), sub)
+        }
+        _ => can_create_entity(username, entity),
+    }
 }
 
 pub fn can_delete_entity(username: &[u8], entity: &[u8], data: &Map) -> bool {

@@ -30,6 +30,7 @@ mod http_hook;
 mod ids;
 mod journal;
 mod limits;
+mod nested_writes;
 mod overload;
 mod overload_process;
 mod page_sync;
