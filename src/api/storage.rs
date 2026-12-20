@@ -9,6 +9,7 @@ use crate::globals;
 use crate::gocompat::errors::{self, BoxError};
 use crate::gocompat::json::{self, Encode, EncodeState, Map, Value};
 use crate::gocompat::utf8;
+use crate::journal;
 use crate::json_struct;
 use crate::kv;
 use crate::log::{self, Logger};
@@ -137,6 +138,7 @@ pub enum WriteFailure {
     Unencodable,
     ReferencePathTooLong,
     TooManyReferences,
+    TooLarge,
 }
 
 thread_local! {
@@ -163,7 +165,9 @@ fn failure_of(err: &BoxError) -> Option<WriteFailure> {
         return Some(WriteFailure::Unencodable);
     }
 
-    if err.downcast_ref::<NotOpen>().is_some() || ariane::is_error(err.as_ref(), ariane::ERR_CLOSED)
+    if err.downcast_ref::<NotOpen>().is_some()
+        || ariane::is_error(err.as_ref(), ariane::ERR_CLOSED)
+        || errors::is(err.as_ref(), &journal::ERR_CLOSED)
     {
         return Some(WriteFailure::Closed);
     }
@@ -178,6 +182,13 @@ fn failure_of(err: &BoxError) -> Option<WriteFailure> {
 
     if ariane::is_error(err.as_ref(), ariane::ERR_TOO_MANY_REFERENCES) {
         return Some(WriteFailure::TooManyReferences);
+    }
+
+    if matches!(
+        errors::find::<journal::Error>(err.as_ref()),
+        Some(journal::Error::TooLarge(_))
+    ) {
+        return Some(WriteFailure::TooLarge);
     }
 
     None

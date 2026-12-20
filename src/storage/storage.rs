@@ -9,11 +9,10 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwapOption;
 
 use crate::ariane::{self, Engine};
-use crate::configuration::Config;
+use crate::configuration::{Config, normalized};
 use crate::globals;
 use crate::gocompat::errors::{self, BoxError};
 use crate::gocompat::json::Map;
-use crate::gocompat::strings;
 use crate::gocompat::time::Time;
 use crate::journal;
 use crate::kv;
@@ -89,9 +88,10 @@ fn seconds(n: i64) -> Duration {
     Duration::from_nanos(ns as u64)
 }
 
-pub fn options(cfg: &Config, mode: OpenMode) -> ariane::Options {
-    let chosen = |v: &[u8]| strings::equal_fold(cfg.store.durability.as_bytes(), v);
-    let durability = if chosen(b"fsync") {
+pub fn durability(cfg: &Config) -> journal::Mode {
+    let value = normalized(&cfg.store.durability);
+    let chosen = |v: &[u8]| value.as_slice() == v;
+    if chosen(b"fsync") {
         journal::Mode::Sync
     } else if !cfg.store.crash_recovery.recovers() {
         journal::Mode::Background
@@ -99,7 +99,11 @@ pub fn options(cfg: &Config, mode: OpenMode) -> ariane::Options {
         journal::Mode::Write
     } else {
         journal::Mode::Sync
-    };
+    }
+}
+
+pub fn options(cfg: &Config, mode: OpenMode) -> ariane::Options {
+    let durability = durability(cfg);
 
     let interval = seconds(cfg.store.flush_interval_seconds);
 
