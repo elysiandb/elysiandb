@@ -15,6 +15,8 @@ use elysiandb::transport::tcp::tcp_routing::{self, Conn, Security};
 const ENTITY: &[u8] = b"books";
 const GAUGE_ON: &str = "elysiandb_checkpoints_stopped 1\n";
 const GAUGE_OFF: &str = "elysiandb_checkpoints_stopped 0\n";
+const REPLAY_MB: i64 = 1;
+const PAD: usize = 2000;
 
 struct Reply {
     status: u16,
@@ -154,13 +156,13 @@ fn stop_checkpoints_and_reach_a_bound(fs: &crate::page_sync::FailingSyncFs) {
     );
     assert_eq!(fs.sync_failures(), 3);
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    let most = (REPLAY_MB << 20) as usize / PAD + 1;
     let mut n = 0usize;
     while !storage::refuses_deletes() {
-        assert!(std::time::Instant::now() < deadline, "no bound was reached");
+        assert!(n < most, "no bound was reached after {n} writes");
         let mut doc = Map::from([
             ("id".to_string(), Value::String(format!("p{n}"))),
-            ("pad".to_string(), Value::String("p".repeat(2000))),
+            ("pad".to_string(), Value::String("p".repeat(PAD))),
         ]);
         api::write_entity(ENTITY, &mut doc);
         let _ = api::take_write_failure();
@@ -265,6 +267,7 @@ fn test_stopped_checkpoints_past_a_bound_refuse_writes_and_deletes() {
         storage::set_hooks(hooks);
         open_config(cfg);
         cfg.store.crash_recovery.enabled = Some(true);
+        cfg.store.crash_recovery.max_replay_mb = REPLAY_MB;
         cfg.store.durability = "write".to_string();
     });
     let _hooks = PreviousHooks(previous.clone());
