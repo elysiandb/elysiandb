@@ -7,6 +7,7 @@ use crate::cache;
 use crate::configuration::Config;
 use crate::globals;
 use crate::gocompat::time::Duration;
+use crate::journal;
 use crate::kv;
 use crate::log::{self, Logger, Value};
 use crate::metrics;
@@ -55,6 +56,7 @@ pub fn log_configuration(path: &[u8]) {
             "tcp" => tcp,
             "admin_ui" => cfg.admin_ui.enabled,
             "crash_recovery" => cfg.store.crash_recovery.recovers(),
+            "durability" => durability_name(storage::durability(&cfg)),
             "cache" => cfg.api.cache.enabled,
             "hooks" => cfg.api.hooks.enabled,
             "schema" => cfg.api.schema.enabled,
@@ -72,6 +74,14 @@ pub fn log_configuration(path: &[u8]) {
                 "hint" => "logs are now written immediately, remove the key",
             ],
         );
+    }
+}
+
+fn durability_name(mode: journal::Mode) -> &'static str {
+    match mode {
+        journal::Mode::Sync => "fsync",
+        journal::Mode::Write => "write",
+        journal::Mode::Background => "background",
     }
 }
 

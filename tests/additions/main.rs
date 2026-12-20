@@ -13,6 +13,7 @@ mod allocation;
 mod answers;
 mod batch;
 mod boot;
+mod boot_durability;
 mod build;
 mod cache;
 mod cached;
