@@ -682,3 +682,18 @@ fn transaction_server_keeps_owner_of_nested_document() {
     assert_tag("t-new", "alice", "x");
     assert_tag("t-alice", "alice", "v2");
 }
+
+#[test]
+fn transaction_update_keeps_owner_of_updated_document() {
+    let _s = setup_nested_transaction();
+    grant("dave", "notes", &[Permission::Update]);
+
+    let tx_id = begin();
+
+    let ctx = tx_update_note("dave", &tx_id, "1", r#"{"title":"v2"}"#);
+    expect_status(&ctx, STATUS_OK);
+
+    commit(&tx_id);
+
+    assert_note("1", "alice", "v2");
+}
