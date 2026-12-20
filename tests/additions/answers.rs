@@ -1,10 +1,14 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use elysiandb::api::{self, WriteFailure};
+use elysiandb::ariane::Tx;
 use elysiandb::boot;
 use elysiandb::configuration::Config;
+use elysiandb::gocompat::errors::{self, BoxError};
 use elysiandb::gocompat::json::{Map, Value};
-use elysiandb::httpd::{Request, RequestCtx};
+use elysiandb::httpd::{Handler, Request, RequestCtx};
+use elysiandb::journal;
 use elysiandb::storage;
 
 const ENTITY: &[u8] = b"shelves";
@@ -30,7 +34,10 @@ struct Reply {
 }
 
 fn post(path: &str, body: &str) -> Reply {
-    let h = boot::new_http_handler(boot::new_router());
+    post_to(&boot::new_http_handler(boot::new_router()), path, body)
+}
+
+fn post_to(h: &Handler, path: &str, body: &str) -> Reply {
     let mut req = Request::new();
     req.header.set_method("POST");
     req.set_request_uri(path);
@@ -174,4 +181,161 @@ fn test_shutdown_answers_follow_the_documented_form() {
     storage::load_db();
     assert!(api::read_entity_by_id(ENTITY, b"s1").is_none());
     assert!(api::read_entity_by_id(ENTITY, b"t1").is_none());
+}
+
+type Write = fn(&mut Tx<'_>) -> Result<(), BoxError>;
+
+fn write_on_a_closed_log(write: Write) -> Reply {
+    let next: Handler = Arc::new(move |_ctx: &mut RequestCtx| {
+        let Some(e) = storage::engine() else {
+            panic!("the storage engine is not open");
+        };
+        let err = e.update(|tx| {
+            write(tx)?;
+            e.abandon();
+            Ok(())
+        });
+        match err {
+            Ok(()) => panic!("the write went through a closed log"),
+            Err(err) => assert!(api::note_write_failure(&err), "{err}"),
+        }
+    });
+
+    post_to(
+        &boot::refuse_writes_without_disk(next),
+        "/api/shelves",
+        "{}",
+    )
+}
+
+fn value_of(id: &[u8]) -> Option<Value> {
+    api::read_entity_by_id(ENTITY, id).and_then(|d| d.get("value").cloned())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Seen {
+    version: u64,
+    len: usize,
+    s1: Option<u64>,
+    u1: Option<u64>,
+    d1: Option<u64>,
+}
+
+fn seen() -> Seen {
+    let Some(e) = storage::engine() else {
+        panic!("the storage engine is not open");
+    };
+    let s = e.snapshot(ENTITY);
+    Seen {
+        version: s.version(),
+        len: s.len(),
+        s1: s.get(b"s1").map(|d| d.lsn()),
+        u1: s.get(b"u1").map(|d| d.lsn()),
+        d1: s.get(b"d1").map(|d| d.lsn()),
+    }
+}
+
+fn assert_untouched_after_reload(case: &str) {
+    assert!(api::read_entity_by_id(ENTITY, b"s1").is_none(), "{case}");
+    assert_eq!(
+        value_of(b"u1"),
+        Some(Value::String("old".to_string())),
+        "{case}"
+    );
+    assert!(api::read_entity_by_id(ENTITY, b"d1").is_some(), "{case}");
+    assert_eq!(api::count_entities(ENTITY), 2, "{case}");
+}
+
+#[test]
+fn test_a_write_refused_by_a_closed_log_answers_shutdown_and_stays_invisible() {
+    let cases: [(&str, Write); 3] = [
+        ("put", |tx| {
+            tx.put(ENTITY, b"s1", &doc("s1", Value::String("new".to_string())))
+        }),
+        ("update", |tx| {
+            tx.put(ENTITY, b"u1", &doc("u1", Value::String("new".to_string())))
+        }),
+        ("delete", |tx| {
+            tx.delete(ENTITY, b"d1");
+            Ok(())
+        }),
+    ];
+
+    for (case, write) in cases {
+        let _setup = crate::hook::setup_with(open_config);
+        for id in ["u1", "d1"] {
+            let mut seed = doc(id, Value::String("old".to_string()));
+            api::write_entity(ENTITY, &mut seed);
+        }
+        assert_eq!(api::take_write_failure(), None, "{case}");
+        if let Some(e) = storage::engine()
+            && let Err(err) = e.flush_log()
+        {
+            panic!("the log could not be flushed: {err}");
+        }
+        let before = seen();
+        assert!(before.s1.is_none() && before.u1.is_some() && before.d1.is_some());
+
+        let reply = write_on_a_closed_log(write);
+        assert_eq!(reply.status, 503, "{case}: {}", reply.body);
+        assert_eq!(reply.body, r#"{"error":"server shutting down"}"#, "{case}");
+        assert_eq!(reply.retry_after, "1", "{case}");
+        assert_eq!(seen(), before, "{case}");
+
+        storage::load_db();
+        assert_untouched_after_reload(case);
+    }
+}
+
+#[test]
+fn test_a_closed_log_is_classified_as_a_shutdown_and_other_log_errors_are_not() {
+    api::take_write_failure();
+
+    let raw: BoxError = Box::new(journal::ERR_CLOSED);
+    assert!(api::note_write_failure(&raw));
+    assert_eq!(api::take_write_failure(), Some(WriteFailure::Closed));
+
+    let wrapped = errors::wrap("commit: ", Box::new(journal::ERR_CLOSED));
+    assert!(api::note_write_failure(&wrapped));
+    assert_eq!(api::take_write_failure(), Some(WriteFailure::Closed));
+
+    let corrupt: BoxError = Box::new(journal::ERR_CORRUPT);
+    assert!(!api::note_write_failure(&corrupt));
+    assert_eq!(api::take_write_failure(), None);
+}
+
+fn failing_write(err: fn() -> BoxError) -> Reply {
+    let next: Handler = Arc::new(move |_ctx: &mut RequestCtx| {
+        assert!(api::note_write_failure(&err()));
+    });
+
+    post_to(
+        &boot::refuse_writes_without_disk(next),
+        "/api/shelves",
+        "{}",
+    )
+}
+
+#[test]
+fn test_a_write_too_large_answers_insufficient_storage() {
+    let _setup = crate::hook::setup_with(open_config);
+    api::take_write_failure();
+
+    let raw: fn() -> BoxError = || Box::new(journal::Error::TooLarge(usize::MAX));
+    let wrapped: fn() -> BoxError =
+        || errors::wrap("commit: ", Box::new(journal::Error::TooLarge(usize::MAX)));
+
+    for (case, err) in [("raw", raw), ("wrapped", wrapped)] {
+        assert!(api::note_write_failure(&err()), "{case}");
+        assert_eq!(
+            api::take_write_failure(),
+            Some(WriteFailure::TooLarge),
+            "{case}"
+        );
+
+        let reply = failing_write(err);
+        assert_eq!(reply.status, 507, "{case}: {}", reply.body);
+        assert_eq!(reply.body, r#"{"error":"write too large"}"#, "{case}");
+        assert_eq!(reply.retry_after, "", "{case}");
+    }
 }
