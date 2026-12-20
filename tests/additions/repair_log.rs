@@ -22,8 +22,11 @@ const LOGGED: &str = "written-after-the-checkpoint";
 const HELPER: &str = "ELYSIANDB_REPAIR_LOG_HELPER";
 const FOLDER: &str = "ELYSIANDB_REPAIR_LOG_FOLDER";
 const ALLOWED: &str = "ELYSIANDB_REPAIR_LOG_ALLOWED";
+const MOMENT: &str = "ELYSIANDB_REPAIR_LOG_MOMENT";
+const NO_BATCH_NAMED: &str = "The check stopped (signal 9) outside the replay of a batch, for example while reading the log: no batch is named, because the check cannot tell which one is the cause. Run the check again; if memory ran out, give it more memory.";
 const MARK: &str = "\u{1e}repair-log ";
 const MARK_BATCH: &str = "\u{1e}repair-log batch ";
+const MARK_END: &str = "\u{1e}repair-log end";
 const BEFORE: &[u8] = b"before";
 const LATER: &[u8] = b"later";
 
@@ -36,6 +39,7 @@ struct PagesFs {
     manifest_unreadable: Arc<AtomicBool>,
     log_syncs_before_failure: Arc<AtomicI64>,
     log_syncs: Arc<AtomicI64>,
+    log_reads_before_kill: Arc<AtomicI64>,
 }
 
 impl PagesFs {
@@ -52,6 +56,7 @@ impl PagesFs {
             manifest_unreadable: Arc::new(AtomicBool::new(false)),
             log_syncs_before_failure: Arc::new(AtomicI64::new(-1)),
             log_syncs: Arc::new(AtomicI64::new(0)),
+            log_reads_before_kill: Arc::new(AtomicI64::new(-1)),
         }
     }
 
@@ -88,6 +93,7 @@ impl Fs for PagesFs {
         Ok(Arc::new(PagesFile {
             file,
             page: is_page_segment(path),
+            log: path.extension().is_some_and(|x| x == "seg"),
             manifest: path.file_name().is_some_and(|n| n == ariane::MANIFEST_FILE),
             fs: self.clone(),
         }))
@@ -133,6 +139,7 @@ impl Fs for PagesFs {
 struct PagesFile {
     file: Arc<dyn File>,
     page: bool,
+    log: bool,
     manifest: bool,
     fs: PagesFs,
 }
@@ -150,6 +157,9 @@ impl File for PagesFile {
                 0,
                 Some(FsError::bare(io::Error::other("manifest read refused"))),
             );
+        }
+        if self.log && self.fs.log_reads_before_kill.fetch_sub(1, Ordering::SeqCst) == 0 {
+            kill_self();
         }
         if self.page {
             let done = self.fs.reads.fetch_add(1, Ordering::SeqCst);
@@ -644,6 +654,114 @@ fn test_check_names_the_batch_when_the_replay_is_killed() {
         folder_state(dir.path()) == before,
         "the check changed the data folder"
     );
+}
+
+fn killed_at() -> Option<(PathBuf, String, i64)> {
+    let moment = std::env::var(MOMENT).ok()?;
+    let folder = std::env::var_os(FOLDER).unwrap_or_else(|| panic!("the helper has no folder"));
+    let (what, n) = moment
+        .split_once(':')
+        .unwrap_or_else(|| panic!("the helper has no moment: {moment}"));
+    let n = n
+        .parse()
+        .unwrap_or_else(|e| panic!("the helper has no moment: {e}"));
+    Some((PathBuf::from(folder), what.to_string(), n))
+}
+
+fn check_killed(folder: &Path, what: &str, n: i64) -> ! {
+    let fs = PagesFs::new();
+    if what == "read" {
+        fs.log_reads_before_kill.store(n, Ordering::SeqCst);
+    }
+    let ends = AtomicI64::new(0);
+    let kill_on_end = what == "end";
+    let out = stdout_sink();
+    let sink: cmd::Sink = Arc::new(move |b: &[u8]| {
+        out(b);
+        if kill_on_end
+            && b.starts_with(MARK_END.as_bytes())
+            && ends.fetch_add(1, Ordering::SeqCst) + 1 == n
+        {
+            kill_self();
+        }
+    });
+    let code = cmd::check_worker(options(folder, &fs, true), sink);
+    std::process::exit(code);
+}
+
+fn supervise_killed(name: &str, folder: &Path, moment: &str) -> (i32, String) {
+    let exe = std::env::current_exe().unwrap_or_else(|e| panic!("test binary: {e}"));
+    let mut helper = Command::new(exe);
+    helper
+        .args([name, "--exact", "--test-threads=1", "--nocapture"])
+        .env(MOMENT, moment)
+        .env(FOLDER, folder)
+        .env_remove("RUST_BACKTRACE");
+
+    let captured = Captured::default();
+    let previous = cmd::set_stdout(Some(Box::new(captured.clone())));
+    let code = cmd::supervise(helper);
+    cmd::set_stdout(previous);
+    (code, captured.text())
+}
+
+fn assert_no_batch_named(dir: &Path, name: &str, moment: &str) {
+    let before = folder_state(dir);
+    let (code, text) = supervise_killed(name, dir, moment);
+    assert_eq!(code, cmd::EXIT_ERROR, "{moment}: {text}");
+    assert!(text.contains(NO_BATCH_NAMED), "{moment}: {text}");
+    assert!(!text.contains("lsn"), "{moment}: {text}");
+    assert!(!text.contains("To skip it"), "{moment}: {text}");
+    assert!(!text.contains(MARK), "{moment}: {text}");
+    assert_no_document_data(&text);
+    assert!(
+        folder_state(dir) == before,
+        "{moment}: the check changed the data folder"
+    );
+}
+
+fn seed_segments(dir: &Path, fs: &PagesFs) -> usize {
+    seed(dir, fs);
+    let e = open(dir, fs);
+    for i in 0..120 {
+        put(&e, &[id_of(i)], "second");
+    }
+    e.abandon();
+    let replayed = batches(dir, fs).len();
+    assert!(replayed > 120, "only {replayed} batches are replayed");
+    replayed
+}
+
+#[test]
+fn test_check_names_no_batch_when_killed_while_reading_the_log() {
+    const NAME: &str = "repair_log::test_check_names_no_batch_when_killed_while_reading_the_log";
+    if let Some((folder, what, n)) = killed_at() {
+        check_killed(&folder, &what, n);
+    }
+
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let fs = PagesFs::new();
+    seed_segments(dir.path(), &fs);
+    for moment in ["read:1", "read:0"] {
+        assert_no_batch_named(dir.path(), NAME, moment);
+    }
+}
+
+#[test]
+fn test_check_names_no_batch_when_killed_between_batches() {
+    const NAME: &str = "repair_log::test_check_names_no_batch_when_killed_between_batches";
+    if let Some((folder, what, n)) = killed_at() {
+        check_killed(&folder, &what, n);
+    }
+
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let fs = PagesFs::new();
+    let replayed = seed_segments(dir.path(), &fs);
+    for moment in ["end:2".to_string(), format!("end:{replayed}")] {
+        assert_no_batch_named(dir.path(), NAME, &moment);
+    }
 }
 
 fn write_config(dir: &Path, folder: &Path) -> PathBuf {

@@ -821,6 +821,7 @@ elysiandb --config elysian.yaml repair-log --check
 * `The log replays cleanly: …` and exit code `0` when every batch applies; a torn end of the log or damage before its end, which the next start handles as described in Durability, is reported too;
 * `Batch lsn <first> to <last> (segment …, offset …, … records, entities …) could not be applied: <cause>.` and exit code `3` when a batch fails;
 * `The check stopped (signal …) while applying batch lsn <first> to <last> …` and exit code `3` when the system stops the replay, for example when memory runs out: the batch named is the one that was being applied;
+* `The check stopped (signal …) outside the replay of a batch …` and exit code `1` when the system stops it at another moment, for example while it reads the log: no batch is named, and none should be skipped. If memory ran out, run the check again with more memory;
 * exit code `2` when another ElysianDB process holds the data folder, and `1` for any other error, such as a folder that still holds 0.2.4 files or that was never opened by ElysianDB.
 
 The output names the range, the position and the entities of the batch, never its content.
