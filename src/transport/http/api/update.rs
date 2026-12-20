@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::acl;
-use crate::api::{ByteFields, encode_document};
+use crate::api::{self, ByteFields, encode_document};
 use crate::engine;
 use crate::globals;
 use crate::gocompat::json::{self, Map, Value};
@@ -10,7 +10,7 @@ use crate::schema;
 use crate::security;
 
 use super::core_entity::{references_core_entity, send_core_entity_forbidden};
-use super::create::{nested_entity_types_in_body, purge_cache, send_validation_errors};
+use super::create::{nested_entity_types_in_body, owner, purge_cache, send_validation_errors};
 
 fn strict_schema() -> bool {
     globals::config().is_some_and(|cfg| cfg.api.schema.strict)
@@ -147,14 +147,17 @@ fn handle_single_update(ctx: &mut RequestCtx, entity: &[u8], id: &[u8], body: &[
         return false;
     };
 
-    if !acl::can_update_entity(&security::get_current_username(ctx), entity, id, &single) {
+    let username = security::get_current_username(ctx);
+    if !acl::can_update_entity(&username, entity, id, &single)
+        || !acl::can_write_nested_entities(&username, &single)
+    {
         ctx.set_status_code(STATUS_FORBIDDEN);
         ctx.set_body(br#"{"error":"forbidden"}"#);
 
         return true;
     }
 
-    let data = engine::update_entity_by_id(entity, id, &single);
+    let data = api::update_entity_by_id_as(entity, id, &single, owner(&username));
 
     let response = match &data {
         Some(data) => encode_document(data, &ByteFields::id(id)).unwrap_or_default(),
@@ -166,14 +169,17 @@ fn handle_single_update(ctx: &mut RequestCtx, entity: &[u8], id: &[u8], body: &[
 }
 
 fn handle_batch_update(ctx: &mut RequestCtx, entity: &[u8], list: &[Map]) {
-    if !acl::can_update_list_of_entities(&security::get_current_username(ctx), entity, list) {
+    let username = security::get_current_username(ctx);
+    if !acl::can_update_list_of_entities(&username, entity, list)
+        || !acl::can_write_nested_entities_of_list(&username, list)
+    {
         ctx.set_status_code(STATUS_FORBIDDEN);
         ctx.set_body(br#"{"error":"forbidden"}"#);
 
         return;
     }
 
-    let data = engine::update_list_of_entities(entity, list);
+    let data = api::update_list_of_entities_as(entity, list, owner(&username));
     let response = json::marshal(&data).unwrap_or_default();
     send_json_response(ctx, response);
 }

@@ -121,6 +121,32 @@ pub fn crash_recovery_unset(yaml: &[u8]) -> bool {
     !sets_crash_recovery(yaml)
 }
 
+pub fn durability_unset(yaml: &[u8]) -> bool {
+    let mut probe = elysiandb::configuration::Config::default();
+    if elysiandb::yaml::unmarshal(yaml, &mut probe).is_err() {
+        return true;
+    }
+    probe.store.durability.is_empty()
+}
+
+pub fn with_durability_shown(go: &str, mode: &str) -> String {
+    let shown = "crash_recovery=true";
+    let mut out = String::with_capacity(go.len());
+    for line in go.split_inclusive('\n') {
+        if line.contains("msg=\"configuration loaded\"") {
+            assert_eq!(
+                line.matches(shown).count(),
+                1,
+                "one {shown} in the configuration line {line}"
+            );
+            out.push_str(&line.replacen(shown, &format!("{shown} durability={mode}"), 1));
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
 pub fn with_crash_recovery_shown(go: &str, unset: bool) -> String {
     if !unset {
         return go.to_string();

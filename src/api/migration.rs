@@ -151,7 +151,7 @@ fn first_reference_limit(
 fn write_migrated(entity: &[u8], id: &[u8], ent: &Map) -> bool {
     let mut found = false;
     let err = update(|tx| {
-        found = update_entity_by_id_tx(tx, entity, id, ent).is_some();
+        found = update_entity_by_id_tx(tx, entity, id, ent, None).is_some();
         Ok(())
     });
     let written = found && err.is_ok();

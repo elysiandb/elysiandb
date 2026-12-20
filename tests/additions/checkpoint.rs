@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use elysiandb::ariane::{self, INDEX_SORT, IndexSpec};
 use elysiandb::configuration::Config;
+use elysiandb::durable::{self, DirEntry, File, Fs, FsError, OpenFlags, OsFs};
 use elysiandb::globals;
 use elysiandb::gocompat::errors::BoxError;
 use elysiandb::gocompat::json::{Map, Value};
@@ -334,4 +335,170 @@ fn test_index_pages_read_back_after_a_checkpoint() {
         ids, expected,
         "the index does not list the documents in order"
     );
+}
+
+const FALLBACK: &str = "the last checkpoint is unreadable, the previous one is used";
+
+struct ManifestEio;
+
+impl Fs for ManifestEio {
+    fn open_file(
+        &self,
+        path: &Path,
+        flags: OpenFlags,
+        mode: u32,
+    ) -> Result<Arc<dyn File>, FsError> {
+        if path
+            .file_name()
+            .is_some_and(|n| n == durable::MANIFEST_FILE)
+        {
+            return Err(FsError::new(
+                "open",
+                path,
+                io::Error::from_raw_os_error(libc::EIO),
+            ));
+        }
+        OsFs.open_file(path, flags, mode)
+    }
+
+    fn remove(&self, path: &Path) -> Result<(), FsError> {
+        OsFs.remove(path)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> Result<(), FsError> {
+        OsFs.rename(from, to)
+    }
+
+    fn read_dir(&self, path: &Path) -> Result<Vec<DirEntry>, FsError> {
+        OsFs.read_dir(path)
+    }
+
+    fn mkdir_all(&self, path: &Path, mode: u32) -> Result<(), FsError> {
+        OsFs.mkdir_all(path, mode)
+    }
+
+    fn sync_dir(&self, path: &Path) -> Result<(), FsError> {
+        OsFs.sync_dir(path)
+    }
+}
+
+fn open_at(dir: &Path, fs: Option<Arc<dyn Fs>>) -> Arc<ariane::Engine> {
+    ariane::open(ariane::Options {
+        folder: dir.to_path_buf(),
+        shards: 2,
+        durability: journal::Mode::Write,
+        fs,
+        ..ariane::Options::default()
+    })
+    .unwrap_or_else(|err| panic!("cannot open the engine: {err}"))
+}
+
+fn two_checkpoints(dir: &Path) {
+    let e = open_at(dir, None);
+    for value in [b"one".as_slice(), b"two".as_slice()] {
+        e.kv_put(b"key", value, 0)
+            .unwrap_or_else(|err| panic!("cannot write the key: {err}"));
+        e.checkpoint()
+            .unwrap_or_else(|err| panic!("the checkpoint failed: {err}"));
+    }
+    e.close()
+        .unwrap_or_else(|err| panic!("cannot close the engine: {err}"));
+    for name in [durable::MANIFEST_FILE, durable::PREVIOUS_MANIFEST] {
+        assert!(dir.join(name).is_file(), "{name} is missing");
+    }
+}
+
+fn reopened(dir: &Path, fs: Option<Arc<dyn Fs>>) -> String {
+    let captured = Captured::default();
+    let _ = log::configure(&LogOptions::default());
+    log::set_output(Some(Box::new(captured.clone())), false);
+    let _restore = RestoreLog;
+    let e = open_at(dir, fs);
+    let text = captured.text();
+    e.close()
+        .unwrap_or_else(|err| panic!("cannot close the engine: {err}"));
+    text
+}
+
+fn fallback_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .filter(|l| l.contains(FALLBACK))
+        .map(|l| match l.find("level=") {
+            Some(at) => l[at..].to_string(),
+            None => l.to_string(),
+        })
+        .collect()
+}
+
+fn expected_line(reason: &str) -> String {
+    format!("level=WARN msg=\"{FALLBACK}\" component=storage reason=\"{reason}\"")
+}
+
+#[test]
+fn test_a_missing_manifest_reports_the_previous_checkpoint() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    two_checkpoints(dir.path());
+    let manifest = dir.path().join(durable::MANIFEST_FILE);
+    std::fs::remove_file(&manifest).unwrap_or_else(|err| panic!("{err}"));
+
+    let lines = fallback_lines(&reopened(dir.path(), None));
+    let reason = format!(
+        "MANIFEST: open {}: No such file or directory (os error 2)",
+        manifest.display()
+    );
+    assert_eq!(lines, vec![expected_line(&reason)]);
+    assert!(lines[0].contains("reason=\"MANIFEST: "), "{lines:?}");
+}
+
+#[test]
+fn test_an_unreadable_manifest_file_reports_the_previous_checkpoint() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    two_checkpoints(dir.path());
+    let manifest = dir.path().join(durable::MANIFEST_FILE);
+
+    let lines = fallback_lines(&reopened(dir.path(), Some(Arc::new(ManifestEio))));
+    let reason = format!(
+        "MANIFEST: open {}: Input/output error (os error 5)",
+        manifest.display()
+    );
+    assert_eq!(lines, vec![expected_line(&reason)]);
+}
+
+#[test]
+fn test_a_corrupt_manifest_still_reports_the_previous_checkpoint() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    two_checkpoints(dir.path());
+    std::fs::write(dir.path().join(durable::MANIFEST_FILE), b"garbage")
+        .unwrap_or_else(|err| panic!("{err}"));
+
+    let lines = fallback_lines(&reopened(dir.path(), None));
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].starts_with(&format!(
+            "level=WARN msg=\"{FALLBACK}\" component=storage reason=\"MANIFEST: cannot read MANIFEST: "
+        )),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn test_readable_manifests_report_nothing() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    two_checkpoints(dir.path());
+
+    let lines = fallback_lines(&reopened(dir.path(), None));
+    assert!(lines.is_empty(), "{lines:?}");
+}
+
+#[test]
+fn test_a_first_start_reports_nothing() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+
+    let lines = fallback_lines(&reopened(dir.path(), None));
+    assert!(lines.is_empty(), "{lines:?}");
 }

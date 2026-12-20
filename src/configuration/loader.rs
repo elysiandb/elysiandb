@@ -458,7 +458,7 @@ fn warn_ignored_keys(path: &Path, err: &yaml::Error) {
     log::warn("unknown configuration keys are ignored", &attrs);
 }
 
-fn normalized(s: &str) -> Vec<u8> {
+pub(crate) fn normalized(s: &str) -> Vec<u8> {
     to_lower(trim_space(s.as_bytes()))
 }
 
@@ -539,10 +539,10 @@ pub fn validate(cfg: &mut Config) -> Result<(), LoadError> {
     }
 
     match normalized(&cfg.store.durability).as_slice() {
-        b"" | b"default" | b"fsync" => {}
+        b"" | b"default" | b"write" | b"fsync" => {}
         _ => {
             return invalid(format!(
-                "unknown store.durability {}: use default or fsync",
+                "unknown store.durability {}: use default, write or fsync",
                 quote_text(cfg.store.durability.as_bytes())
             ));
         }

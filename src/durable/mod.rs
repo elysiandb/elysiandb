@@ -25,8 +25,8 @@ pub use gentle_other::run_gently;
 
 pub use disk::{IoStats, free_bytes, preallocate, stats, trim_preallocated};
 pub use fs::{
-    BufferedWriter, DirEntry, File, Fs, FsError, OS, OpenFlags, OsFile, OsFs, filepath, find_errno,
-    or, read_file, write_file_atomic,
+    BufferedWriter, DirEntry, File, Fs, FsError, OS, OpenFlags, OsFile, OsFs, dir_sync_result,
+    filepath, find_errno, or, read_file, write_file_atomic,
 };
 pub use kvfile::{
     ERR_CORRUPT_FILE, ERR_PAGE_CHECKSUM, Error, KvRecord, read_kv_file, write_kv_file,

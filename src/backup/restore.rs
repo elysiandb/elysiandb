@@ -368,9 +368,12 @@ fn restore_keys<R: Read>(
 
     let mut keys = KvReader::new(&mut archive.tr, KV_PATH);
     let now = Time::now().unix();
+    let mut last: Option<storage::KeyWrite> = None;
+    let mut staged = 0usize;
+    let mut staged_bytes = 0usize;
     loop {
         let Some((entry, value)) = keys.next()? else {
-            return Ok(());
+            break;
         };
 
         if entry.expires_at > 0 && entry.expires_at <= now {
@@ -378,13 +381,35 @@ fn restore_keys<R: Read>(
             continue;
         }
 
-        storage::put_key_value_with_expiration(entry.key.as_bytes(), &value, entry.expires_at)?;
+        if let Some(w) =
+            storage::put_key_value_deferred(entry.key.as_bytes(), &value, entry.expires_at)?
+        {
+            last = Some(w);
+            staged += 1;
+            staged_bytes += entry.key.as_bytes().len() + value.len();
+        }
 
         report.kv_keys += 1;
+
+        if (staged >= RESTORE_KEY_BATCH || staged_bytes >= RESTORE_KEY_BATCH_BYTES)
+            && let Some(w) = last.take()
+        {
+            storage::wait_key_value(&w)?;
+            staged = 0;
+            staged_bytes = 0;
+        }
     }
+
+    if let Some(w) = last {
+        storage::wait_key_value(&w)?;
+    }
+
+    Ok(())
 }
 
 const RESTORING_MARKER: &str = "RESTORING";
+const RESTORE_KEY_BATCH: usize = 1000;
+const RESTORE_KEY_BATCH_BYTES: usize = 8 << 20;
 const UPLOAD_PREFIX: &str = ".restore-upload-";
 
 fn config() -> Arc<Config> {
@@ -403,12 +428,23 @@ fn restoring_path() -> PathBuf {
 }
 
 fn mark_restoring() -> Result<(), BoxError> {
-    durable::OS.mkdir_all(&store_folder(), 0o755)?;
+    let files = durable::or(storage::hooks().fs);
+    let folder = store_folder();
+    files.mkdir_all(&folder, 0o755)?;
 
+    let marked = files
+        .read_dir(&folder)?
+        .iter()
+        .any(|e| e.name() == RESTORING_MARKER);
     let stamp = format!("{}\n", Time::now().utc().format(RFC3339));
-    durable::write_file_atomic(&durable::OS, &restoring_path(), |w| {
-        w.write(stamp.as_bytes())
-    })?;
+    if let Err(err) =
+        durable::write_file_atomic(&*files, &restoring_path(), |w| w.write(stamp.as_bytes()))
+    {
+        if !marked {
+            let _ = files.remove(&restoring_path());
+        }
+        return Err(err.into());
+    }
 
     Ok(())
 }
