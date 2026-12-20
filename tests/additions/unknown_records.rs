@@ -117,7 +117,12 @@ fn folder_state(dir: &Path) -> State {
                 .unwrap_or_else(|err| panic!("cannot stat {path:?}: {err}"))
                 .permissions()
                 .mode();
-            out.insert(path.clone(), (mode, read(&path)));
+            let data = if mode & 0o400 == 0 {
+                Vec::new()
+            } else {
+                read(&path)
+            };
+            out.insert(path, (mode, data));
         }
     }
     out
@@ -129,6 +134,11 @@ fn read(path: &Path) -> Vec<u8> {
 
 fn write(path: &Path, data: &[u8]) {
     std::fs::write(path, data).unwrap_or_else(|err| panic!("cannot write {path:?}: {err}"));
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    std::fs::set_permissions(path, Permissions::from_mode(mode))
+        .unwrap_or_else(|err| panic!("cannot change {path:?}: {err}"));
 }
 
 fn renamed(path: &Path, suffix: &str) -> PathBuf {
@@ -193,8 +203,13 @@ fn segments(dir: &Path) -> Vec<u32> {
 fn set_unknown_type(b: &Logged) {
     let mut data = read(&b.path);
     let payload = b.offset + BATCH_HEADER;
-    data[payload] = UNKNOWN;
-    let sum = crc32c::checksum(&data[payload..b.offset + b.size]);
+    let end = b.offset + b.size;
+    let record = data[payload + 1..end]
+        .windows(8)
+        .position(|w| w == b.lsn.to_le_bytes())
+        .unwrap_or_else(|| panic!("no record of lsn {}", b.lsn));
+    data[payload + record] = UNKNOWN;
+    let sum = crc32c::checksum(&data[payload..end]);
     data[b.offset + 8..b.offset + 12].copy_from_slice(&sum.to_le_bytes());
     write(&b.path, &data);
 }
@@ -331,6 +346,58 @@ fn test_an_unknown_record_type_refuses_the_start() {
 }
 
 #[test]
+fn test_an_unknown_record_type_inside_a_batch_refuses_the_start() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    seed(dir.path(), 5);
+    let e = open(dir.path());
+    e.update(|tx| {
+        for id in ["a", "b", "c"] {
+            let doc = Map::from([("id".to_string(), Value::String(id.to_string()))]);
+            tx.put(ITEMS, id.as_bytes(), &doc)?;
+        }
+        Ok(())
+    })
+    .unwrap_or_else(|err| panic!("the write failed: {err}"));
+    flush(&e);
+    e.abandon();
+
+    let last = batches(dir.path(), 1)
+        .pop()
+        .unwrap_or_else(|| panic!("the log has no batch"));
+    let second = Logged {
+        lsn: last.lsn + 1,
+        ..last
+    };
+    set_unknown_type(&second);
+
+    assert_refused_without_change(dir.path(), &second, "second record of a batch");
+}
+
+#[test]
+fn test_an_unknown_record_type_far_after_damage_refuses_before_any_change() {
+    let _serial = crate::serial();
+    for between in ["whole segment", "empty segment", "unreadable segment"] {
+        let dir = TempDir::new();
+        seed(dir.path(), 220);
+        let ids = segments(dir.path());
+        assert!(ids.len() >= 4, "too few segments {ids:?}");
+        let damaged = batches(dir.path(), ids[1])[2].clone();
+        let target = batches(dir.path(), ids[3])[3].clone();
+        set_unknown_type(&target);
+        damage(&damaged.path, damaged.offset + BATCH_HEADER + 3);
+        let next = segment(dir.path(), ids[2]);
+        match between {
+            "empty segment" => write(&next, b""),
+            "unreadable segment" => set_mode(&next, 0o000),
+            _ => {}
+        }
+
+        assert_refused_without_change(dir.path(), &target, between);
+    }
+}
+
+#[test]
 fn test_an_unknown_record_type_after_damage_refuses_before_any_change() {
     let _serial = crate::serial();
     for (name, broken_header, broken_later_header, in_damaged_segment) in [
@@ -396,10 +463,6 @@ fn test_a_damaged_log_is_handled_as_before() {
         }
 
         let later = segment(dir.path(), ids[2]);
-        let set_mode = |path: &Path, mode: u32| {
-            std::fs::set_permissions(path, Permissions::from_mode(mode))
-                .unwrap_or_else(|err| panic!("cannot change {path:?}: {err}"));
-        };
         let later_mode = expected[&renamed(&later, ".damaged")].0;
         if unreadable {
             set_mode(&later, 0o000);
