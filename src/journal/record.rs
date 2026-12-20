@@ -19,6 +19,12 @@ pub const KIND_KV_MOVE: Kind = Kind(10);
 pub const KIND_KV_RESET: Kind = Kind(11);
 pub const KIND_CLEAR_ALL: Kind = Kind(12);
 
+impl Kind {
+    pub fn is_known(&self) -> bool {
+        (KIND_DOC_PUT..=KIND_CLEAR_ALL).contains(self)
+    }
+}
+
 impl fmt::Display for Kind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let name = match *self {
@@ -38,6 +44,31 @@ impl fmt::Display for Kind {
         };
         f.write_str(name)
     }
+}
+
+pub(crate) fn check_kinds(recs: &[Record], segment: u32, offset: u32) -> Result<(), Error> {
+    match recs.iter().find(|r| !r.kind.is_known()) {
+        Some(r) => Err(Error::UnknownKind {
+            kind: r.kind,
+            lsn: r.lsn,
+            segment,
+            offset,
+        }),
+        None => Ok(()),
+    }
+}
+
+pub(crate) fn check_batches(data: &[u8], segment: u32) -> Result<(), Error> {
+    let mut pos = SEGMENT_HEADER_SIZE;
+    while pos < data.len() {
+        let Ok((recs, n)) = decode_batch(&data[pos..], segment, pos as u32) else {
+            break;
+        };
+        check_kinds(&recs, segment, pos as u32)?;
+        pos += n;
+    }
+
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -88,12 +119,25 @@ pub enum Error {
     Corrupt,
     TornBatch,
     BadSegment,
-    SegmentMismatch { header: u32, file: u32 },
+    SegmentMismatch {
+        header: u32,
+        file: u32,
+    },
     TooLarge(usize),
-    ShortWrite { segment: u32, n: usize, len: usize },
+    ShortWrite {
+        segment: u32,
+        n: usize,
+        len: usize,
+    },
     ShortRead(u32),
     StillActive(u32),
     UnwrittenAtClose,
+    UnknownKind {
+        kind: Kind,
+        lsn: u64,
+        segment: u32,
+        offset: u32,
+    },
 }
 
 pub const ERR_CLOSED: Error = Error::Closed;
@@ -124,6 +168,16 @@ impl fmt::Display for Error {
                 write!(f, "journal: segment {segment} is still active")
             }
             Error::UnwrittenAtClose => f.write_str("journal: unwritten data at close"),
+            Error::UnknownKind {
+                kind,
+                lsn,
+                segment,
+                offset,
+            } => write!(
+                f,
+                "journal: unknown record type {} at lsn {lsn} (segment {segment}, offset {offset}): this version cannot read this log, start the version that wrote it",
+                kind.0
+            ),
         }
     }
 }
