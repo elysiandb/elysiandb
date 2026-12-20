@@ -261,12 +261,25 @@ fn setup_ownership() -> Store {
     store
 }
 
-fn begin() -> String {
-    begin_id()
+fn begin(username: &str) -> String {
+    let mut ctx = new_ctx("POST", "/api/tx/begin", "");
+    ctx.set_user_value(security::USERNAME_KEY, username.as_bytes().to_vec());
+    api_transaction::begin_transaction_controller(&mut ctx);
+
+    text_field(&object(ctx.response.body_bytes()), "transaction_id").unwrap_or_default()
 }
 
-fn commit(tx_id: &str) {
-    let ctx = commit_ctx(tx_id);
+fn commit_as(username: &str, tx_id: &str) -> RequestCtx {
+    let mut ctx = new_ctx("POST", &format!("/api/tx/{tx_id}/commit"), "");
+    ctx.set_user_value(security::USERNAME_KEY, username.as_bytes().to_vec());
+    ctx.set_param("txId", tx_id);
+    api_transaction::commit_transaction_controller(&mut ctx);
+
+    ctx
+}
+
+fn commit(username: &str, tx_id: &str) {
+    let ctx = commit_as(username, tx_id);
 
     if status(&ctx) != 200 {
         panic!("commit failed: {}", status(&ctx));
@@ -331,7 +344,7 @@ fn stored_note(id: &str) -> Map {
 fn transaction_update_owning_update_rejects_other_users_entity() {
     let _s = setup_ownership();
 
-    let tx_id = begin();
+    let tx_id = begin("bob");
 
     let ctx = tx_update_note(
         "bob",
@@ -343,7 +356,7 @@ fn transaction_update_owning_update_rejects_other_users_entity() {
         panic!("expected 403, got {}", status(&ctx));
     }
 
-    commit(&tx_id);
+    commit("bob", &tx_id);
 
     let stored = stored_note("1");
     if text_field(&stored, "title").as_deref() != Some("alice")
@@ -357,14 +370,14 @@ fn transaction_update_owning_update_rejects_other_users_entity() {
 fn transaction_update_owner_allowed() {
     let _s = setup_ownership();
 
-    let tx_id = begin();
+    let tx_id = begin("alice");
 
     let ctx = tx_update_note("alice", &tx_id, "1", r#"{"title":"v2"}"#);
     if status(&ctx) != 200 {
         panic!("expected 200, got {}", status(&ctx));
     }
 
-    commit(&tx_id);
+    commit("alice", &tx_id);
 
     let stored = stored_note("1");
     if text_field(&stored, "title").as_deref() != Some("v2")
@@ -378,14 +391,14 @@ fn transaction_update_owner_allowed() {
 fn transaction_delete_owning_delete_rejects_other_users_entity() {
     let _s = setup_ownership();
 
-    let tx_id = begin();
+    let tx_id = begin("bob");
 
     let ctx = tx_delete_note("bob", &tx_id, "1");
     if status(&ctx) != STATUS_FORBIDDEN {
         panic!("expected 403, got {}", status(&ctx));
     }
 
-    commit(&tx_id);
+    commit("bob", &tx_id);
 
     if api::read_entity_by_id(b"notes", b"1").is_none() {
         panic!("note was deleted");
@@ -396,14 +409,14 @@ fn transaction_delete_owning_delete_rejects_other_users_entity() {
 fn transaction_delete_owner_allowed() {
     let _s = setup_ownership();
 
-    let tx_id = begin();
+    let tx_id = begin("alice");
 
     let ctx = tx_delete_note("alice", &tx_id, "1");
     if status(&ctx) != 200 {
         panic!("expected 200, got {}", status(&ctx));
     }
 
-    commit(&tx_id);
+    commit("alice", &tx_id);
 
     if api::read_entity_by_id(b"notes", b"1").is_some() {
         panic!("note was not deleted");
@@ -414,7 +427,7 @@ fn transaction_delete_owner_allowed() {
 fn transaction_write_stamps_owner() {
     let _s = setup_ownership();
 
-    let tx_id = begin();
+    let tx_id = begin("alice");
 
     let ctx = tx_write_note(
         "alice",
@@ -428,7 +441,7 @@ fn transaction_write_stamps_owner() {
         panic!("expected 200, got {}", status(&ctx));
     }
 
-    commit(&tx_id);
+    commit("alice", &tx_id);
 
     let stored = stored_note("2");
     if text_field(&stored, "title").as_deref() != Some("new")
@@ -442,14 +455,14 @@ fn transaction_write_stamps_owner() {
 fn transaction_write_existing_id_of_other_user_is_forbidden() {
     let _s = setup_ownership();
 
-    let tx_id = begin();
+    let tx_id = begin("bob");
 
     let ctx = tx_write_note("bob", &tx_id, r#"{"id":"1","title":"bob"}"#);
     if status(&ctx) != STATUS_FORBIDDEN {
         panic!("expected 403, got {}", status(&ctx));
     }
 
-    commit(&tx_id);
+    commit("bob", &tx_id);
 
     let stored = stored_note("1");
     if text_field(&stored, "title").as_deref() != Some("alice")
@@ -472,14 +485,14 @@ fn transaction_write_requires_create_permission() {
     };
     api::write_entity(acl::ACL_ENTITY.as_bytes(), &mut a.to_data_map());
 
-    let tx_id = begin();
+    let tx_id = begin("carol");
 
     let ctx = tx_write_note("carol", &tx_id, r#"{"id":"3","title":"carol"}"#);
     if status(&ctx) != STATUS_FORBIDDEN {
         panic!("expected 403, got {}", status(&ctx));
     }
 
-    commit(&tx_id);
+    commit("carol", &tx_id);
 
     if api::read_entity_by_id(b"notes", b"3").is_some() {
         panic!("note was created");
@@ -490,7 +503,7 @@ fn transaction_write_requires_create_permission() {
 fn transaction_write_null_payload() {
     let _s = setup();
 
-    let tx_id = begin();
+    let tx_id = begin("");
 
     let mut ctx = new_tx_ctx(
         "",
@@ -530,18 +543,18 @@ fn transaction_commit_purges_cache() {
         }
     }
 
-    let tx_id = begin();
+    let tx_id = begin("");
     tx_update_note("", &tx_id, "1", r#"{"title":"v2"}"#);
-    commit(&tx_id);
+    commit("", &tx_id);
 
     let obj = object(get_note("1").response.body_bytes());
     if text_field(&obj, "title").as_deref() != Some("v2") {
         panic!("expected updated document after commit, got {obj:?}");
     }
 
-    let tx_id = begin();
+    let tx_id = begin("");
     tx_delete_note("", &tx_id, "1");
-    commit(&tx_id);
+    commit("", &tx_id);
 
     let ctx = get_note("1");
     if status(&ctx) != STATUS_NOT_FOUND {

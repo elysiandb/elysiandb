@@ -1,13 +1,13 @@
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::collections::btree_map::Entry;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use crate::api::{self, BatchOperation, ByteFields, WriteSimulation};
+use crate::crypto::rand;
 use crate::engine;
 use crate::gocompat::errors::{self, BoxError};
 use crate::gocompat::json::Map;
-use crate::gocompat::time::Time;
 use crate::schema::ValidationError;
 use crate::sync::{Mutex, RwLock};
 
@@ -23,6 +23,7 @@ pub struct TxOperation {
 #[derive(Clone, Debug)]
 pub struct Transaction {
     pub id: String,
+    pub owner: Vec<u8>,
     pub ops: Vec<TxOperation>,
     pub started_at: Instant,
 }
@@ -140,19 +141,25 @@ fn not_found() -> BoxError {
     errors::new("transaction not found")
 }
 
-pub fn begin_transaction() -> Transaction {
-    let mut txs = TX_MANAGER.lock();
+const TX_ID_ATTEMPTS: usize = 4;
 
-    let tx_id = generate_tx_id();
-    let tx = Transaction {
-        id: tx_id.clone(),
-        ops: Vec::new(),
-        started_at: Instant::now(),
-    };
+pub fn begin_transaction(owner: &[u8]) -> Result<Transaction, BoxError> {
+    for _ in 0..TX_ID_ATTEMPTS {
+        let tx_id = generate_tx_id()?;
+        if let Entry::Vacant(slot) = TX_MANAGER.lock().entry(tx_id.clone()) {
+            let tx = Transaction {
+                id: tx_id,
+                owner: owner.to_vec(),
+                ops: Vec::new(),
+                started_at: Instant::now(),
+            };
+            slot.insert(tx.clone());
 
-    txs.insert(tx_id, tx.clone());
+            return Ok(tx);
+        }
+    }
 
-    tx
+    Err(errors::new("cannot allocate a transaction id"))
 }
 
 pub fn open_transactions() -> (usize, Duration) {
@@ -170,34 +177,55 @@ pub fn open_transactions() -> (usize, Duration) {
     (txs.len(), oldest)
 }
 
-static LAST_TX_NANOS: AtomicI64 = AtomicI64::new(i64::MIN);
+fn generate_tx_id() -> Result<String, BoxError> {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
 
-fn generate_tx_id() -> String {
-    let mut nanos = Time::now().unix_nano();
-    let last = LAST_TX_NANOS.load(Ordering::SeqCst);
-    if nanos <= last {
-        nanos = last.wrapping_add(1);
+    let mut b = [0u8; 16];
+    rand::os_random(&mut b).map_err(|e| errors::new(format!("cannot read random bytes: {e}")))?;
+
+    let mut id = String::with_capacity(b.len() * 2);
+    for x in b {
+        id.push(char::from(DIGITS[usize::from(x >> 4)]));
+        id.push(char::from(DIGITS[usize::from(x & 0x0f)]));
     }
-    LAST_TX_NANOS.store(nanos, Ordering::SeqCst);
 
-    Time::from_unix(0, nanos).format("20060102150405.000000000")
+    Ok(id)
 }
 
-pub fn get_transaction(tx_id: &str) -> Result<Transaction, BoxError> {
-    TX_MANAGER.lock().get(tx_id).cloned().ok_or_else(not_found)
+fn owned_by<'a>(
+    txs: &'a mut BTreeMap<String, Transaction>,
+    tx_id: &str,
+    owner: &[u8],
+) -> Option<&'a mut Transaction> {
+    txs.get_mut(tx_id).filter(|tx| tx.owner == owner)
 }
 
-pub fn add_operation(tx_id: &str, op: TxOperation) -> Result<(), BoxError> {
+fn take_owned(tx_id: &str, owner: &[u8]) -> Option<Transaction> {
     let mut txs = TX_MANAGER.lock();
-    let tx = txs.get_mut(tx_id).ok_or_else(not_found)?;
+    owned_by(&mut txs, tx_id, owner)?;
+
+    txs.remove(tx_id)
+}
+
+pub fn get_transaction(tx_id: &str, owner: &[u8]) -> Result<Transaction, BoxError> {
+    let mut txs = TX_MANAGER.lock();
+
+    owned_by(&mut txs, tx_id, owner)
+        .cloned()
+        .ok_or_else(not_found)
+}
+
+pub fn add_operation(tx_id: &str, owner: &[u8], op: TxOperation) -> Result<(), BoxError> {
+    let mut txs = TX_MANAGER.lock();
+    let tx = owned_by(&mut txs, tx_id, owner).ok_or_else(not_found)?;
 
     tx.ops.push(op);
 
     Ok(())
 }
 
-pub fn commit_transaction(tx_id: &str) -> Result<(), BoxError> {
-    let tx = TX_MANAGER.lock().remove(tx_id).ok_or_else(not_found)?;
+pub fn commit_transaction(tx_id: &str, owner: &[u8]) -> Result<(), BoxError> {
+    let tx = take_owned(tx_id, owner).ok_or_else(not_found)?;
 
     let storage = storage_impl();
     if let Some(preflighter) = storage.as_preflighter() {
@@ -237,8 +265,8 @@ pub fn commit_transaction(tx_id: &str) -> Result<(), BoxError> {
     Ok(())
 }
 
-pub fn rollback_transaction(tx_id: &str) -> Result<(), BoxError> {
-    TX_MANAGER.lock().remove(tx_id);
+pub fn rollback_transaction(tx_id: &str, owner: &[u8]) -> Result<(), BoxError> {
+    take_owned(tx_id, owner);
 
     Ok(())
 }

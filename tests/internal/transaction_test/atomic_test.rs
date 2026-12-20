@@ -26,7 +26,7 @@ fn s(v: &str) -> Value {
 }
 
 fn commit_three_operations() {
-    let tx = transaction::begin_transaction();
+    let tx = transaction::begin_transaction(b"anonymous").expect("begin");
     for op in [
         TxOperation {
             kind: "write".to_string(),
@@ -50,11 +50,11 @@ fn commit_three_operations() {
             ..TxOperation::default()
         },
     ] {
-        if let Err(err) = transaction::add_operation(&tx.id, op) {
+        if let Err(err) = transaction::add_operation(&tx.id, &tx.owner, op) {
             panic!("{err}");
         }
     }
-    if let Err(err) = transaction::commit_transaction(&tx.id) {
+    if let Err(err) = transaction::commit_transaction(&tx.id, &tx.owner) {
         panic!("{err}");
     }
 }

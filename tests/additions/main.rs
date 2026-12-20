@@ -51,6 +51,7 @@ mod stopped_checkpoints;
 mod storage;
 mod streams;
 mod tcp_routing;
+mod transactions;
 mod version_header;
 mod workers;
 mod writes;

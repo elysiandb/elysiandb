@@ -155,7 +155,7 @@ fn test_an_entity_without_sequence_numbers_left_refuses_new_documents() {
 #[test]
 fn test_shutdown_answers_follow_the_documented_form() {
     let _setup = crate::hook::setup_with(open_config);
-    let tx = elysiandb::transaction::begin_transaction();
+    let tx = elysiandb::transaction::begin_transaction(b"anonymous").expect("begin");
     let op = elysiandb::transaction::TxOperation {
         kind: "write".to_string(),
         entity: ENTITY.to_vec(),
@@ -163,7 +163,7 @@ fn test_shutdown_answers_follow_the_documented_form() {
         data: doc("t1", Value::String("pending".to_string())),
         fields: api::ByteFields::new(),
     };
-    if let Err(err) = elysiandb::transaction::add_operation(&tx.id, op) {
+    if let Err(err) = elysiandb::transaction::add_operation(&tx.id, &tx.owner, op) {
         panic!("cannot add the operation: {err}");
     }
     let _ = storage::close();

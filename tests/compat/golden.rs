@@ -115,10 +115,6 @@ fn hex_run(b: &[u8], at: usize, n: usize) -> bool {
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
 }
 
-fn digit_run(b: &[u8], at: usize, n: usize) -> bool {
-    b.len() >= at + n && b[at..at + n].iter().all(u8::is_ascii_digit)
-}
-
 fn uuid_at(b: &[u8], at: usize) -> bool {
     let mut i = at;
     for (k, n) in [8usize, 4, 4, 4, 12].into_iter().enumerate() {
@@ -137,8 +133,10 @@ fn uuid_at(b: &[u8], at: usize) -> bool {
     true
 }
 
+const TX_KEY: &[u8] = br#""transaction_id":""#;
+
 fn tx_at(b: &[u8], at: usize) -> bool {
-    digit_run(b, at, 14) && b.get(at + 14) == Some(&b'.') && digit_run(b, at + 15, 9)
+    b[..at].ends_with(TX_KEY) && hex_run(b, at, 32) && b.get(at + 32) == Some(&b'"')
 }
 
 fn replace_matches(
@@ -171,7 +169,7 @@ pub fn normalize_body(r: &FixtureRequest, body: &[u8]) -> String {
     }
 
     let out = replace_matches(body, 36, b"<uuid>", uuid_at);
-    let out = replace_matches(&out, 24, b"<tx>", tx_at);
+    let out = replace_matches(&out, 32, b"<tx>", tx_at);
 
     String::from_utf8_lossy(&out).into_owned()
 }

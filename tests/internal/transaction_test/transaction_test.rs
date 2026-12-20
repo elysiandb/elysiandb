@@ -2,7 +2,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use elysiandb::gocompat::json::{Map, Value};
-use elysiandb::gocompat::time::Time;
 use elysiandb::schema::ValidationError;
 use elysiandb::transaction::{self, Storage, TxOperation};
 
@@ -55,6 +54,12 @@ fn use_fake(f: Arc<FakeStorage>) -> Restore {
     Restore(orig)
 }
 
+const OWNER: &[u8] = b"alice";
+
+fn begin() -> transaction::Transaction {
+    transaction::begin_transaction(OWNER).expect("begin")
+}
+
 fn op(kind: &str, entity: &str, id: &str, data: &[(&str, i64)]) -> TxOperation {
     TxOperation {
         kind: kind.to_string(),
@@ -71,7 +76,7 @@ fn op(kind: &str, entity: &str, id: &str, data: &[(&str, i64)]) -> TxOperation {
 #[test]
 fn begin_transaction() {
     let _s = serial();
-    let tx = transaction::begin_transaction();
+    let tx = begin();
     if tx.id.is_empty() {
         panic!("empty id");
     }
@@ -80,8 +85,8 @@ fn begin_transaction() {
 #[test]
 fn get_transaction_ok() {
     let _s = serial();
-    let tx = transaction::begin_transaction();
-    match transaction::get_transaction(&tx.id) {
+    let tx = begin();
+    match transaction::get_transaction(&tx.id, OWNER) {
         Ok(got) if got.id == tx.id => {}
         Ok(_) => panic!("wrong tx"),
         Err(err) => panic!("unexpected err {err}"),
@@ -91,7 +96,7 @@ fn get_transaction_ok() {
 #[test]
 fn get_transaction_not_found() {
     let _s = serial();
-    match transaction::get_transaction("missing") {
+    match transaction::get_transaction("missing", OWNER) {
         Err(err) if err.to_string() == "transaction not found" => {}
         other => panic!("expected error, got {:?}", other.map(|t| t.id)),
     }
@@ -100,11 +105,11 @@ fn get_transaction_not_found() {
 #[test]
 fn add_operation_ok() {
     let _s = serial();
-    let tx = transaction::begin_transaction();
-    if let Err(err) = transaction::add_operation(&tx.id, op("write", "x", "", &[("a", 1)])) {
+    let tx = begin();
+    if let Err(err) = transaction::add_operation(&tx.id, OWNER, op("write", "x", "", &[("a", 1)])) {
         panic!("unexpected err {err}");
     }
-    let got = transaction::get_transaction(&tx.id).map(|t| t.ops.len());
+    let got = transaction::get_transaction(&tx.id, OWNER).map(|t| t.ops.len());
     if !matches!(got, Ok(1)) {
         panic!("op not added");
     }
@@ -113,7 +118,7 @@ fn add_operation_ok() {
 #[test]
 fn add_operation_not_found() {
     let _s = serial();
-    if transaction::add_operation("missing", TxOperation::default()).is_ok() {
+    if transaction::add_operation("missing", OWNER, TxOperation::default()).is_ok() {
         panic!("expected error");
     }
 }
@@ -121,11 +126,11 @@ fn add_operation_not_found() {
 #[test]
 fn rollback_transaction_ok() {
     let _s = serial();
-    let tx = transaction::begin_transaction();
-    if let Err(err) = transaction::rollback_transaction(&tx.id) {
+    let tx = begin();
+    if let Err(err) = transaction::rollback_transaction(&tx.id, OWNER) {
         panic!("unexpected err {err}");
     }
-    if transaction::get_transaction(&tx.id).is_ok() {
+    if transaction::get_transaction(&tx.id, OWNER).is_ok() {
         panic!("should be removed");
     }
 }
@@ -133,7 +138,7 @@ fn rollback_transaction_ok() {
 #[test]
 fn rollback_transaction_not_found() {
     let _s = serial();
-    if transaction::rollback_transaction("missing").is_err() {
+    if transaction::rollback_transaction("missing", OWNER).is_err() {
         panic!("unexpected err");
     }
 }
@@ -147,10 +152,10 @@ fn commit_transaction_write_validation_fails() {
     });
     let _restore = use_fake(f);
 
-    let tx = transaction::begin_transaction();
-    let _ = transaction::add_operation(&tx.id, op("write", "x", "", &[("a", 1)]));
+    let tx = begin();
+    let _ = transaction::add_operation(&tx.id, OWNER, op("write", "x", "", &[("a", 1)]));
 
-    match transaction::commit_transaction(&tx.id) {
+    match transaction::commit_transaction(&tx.id, OWNER) {
         Err(err) if err.to_string() == "validation error" => {}
         other => panic!("expected error, got {other:?}"),
     }
@@ -165,10 +170,10 @@ fn commit_transaction_update_fails() {
     });
     let _restore = use_fake(f);
 
-    let tx = transaction::begin_transaction();
-    let _ = transaction::add_operation(&tx.id, op("update", "x", "1", &[("a", 1)]));
+    let tx = begin();
+    let _ = transaction::add_operation(&tx.id, OWNER, op("update", "x", "1", &[("a", 1)]));
 
-    match transaction::commit_transaction(&tx.id) {
+    match transaction::commit_transaction(&tx.id, OWNER) {
         Err(err) if err.to_string() == "update failed" => {}
         other => panic!("expected error, got {other:?}"),
     }
@@ -180,10 +185,10 @@ fn commit_transaction_delete_ok() {
     let f = Arc::new(FakeStorage::default());
     let _restore = use_fake(f.clone());
 
-    let tx = transaction::begin_transaction();
-    let _ = transaction::add_operation(&tx.id, op("delete", "x", "1", &[]));
+    let tx = begin();
+    let _ = transaction::add_operation(&tx.id, OWNER, op("delete", "x", "1", &[]));
 
-    if let Err(err) = transaction::commit_transaction(&tx.id) {
+    if let Err(err) = transaction::commit_transaction(&tx.id, OWNER) {
         panic!("unexpected err {err}");
     }
     if !f.delete_hit.load(Ordering::SeqCst) {
@@ -194,7 +199,7 @@ fn commit_transaction_delete_ok() {
 #[test]
 fn commit_transaction_not_found() {
     let _s = serial();
-    if transaction::commit_transaction("missing").is_ok() {
+    if transaction::commit_transaction("missing", OWNER).is_ok() {
         panic!("expected error");
     }
 }
@@ -205,11 +210,11 @@ fn commit_transaction_write_and_update_success() {
     let f = Arc::new(FakeStorage::default());
     let _restore = use_fake(f.clone());
 
-    let tx = transaction::begin_transaction();
-    let _ = transaction::add_operation(&tx.id, op("write", "a", "", &[("x", 1)]));
-    let _ = transaction::add_operation(&tx.id, op("update", "a", "1", &[("y", 2)]));
+    let tx = begin();
+    let _ = transaction::add_operation(&tx.id, OWNER, op("write", "a", "", &[("x", 1)]));
+    let _ = transaction::add_operation(&tx.id, OWNER, op("update", "a", "1", &[("y", 2)]));
 
-    if let Err(err) = transaction::commit_transaction(&tx.id) {
+    if let Err(err) = transaction::commit_transaction(&tx.id, OWNER) {
         panic!("unexpected err {err}");
     }
 
@@ -221,8 +226,7 @@ fn commit_transaction_write_and_update_success() {
 #[test]
 fn generate_tx_id() {
     let _s = serial();
-    let _id = Time::now().format("20060102150405.000000000");
-    let got = transaction::begin_transaction();
+    let got = begin();
     if got.id.is_empty() {
         panic!("missing id");
     }
