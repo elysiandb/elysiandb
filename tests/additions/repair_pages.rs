@@ -424,6 +424,53 @@ fn test_a_certain_stop_wins_over_other_damage() {
 }
 
 #[test]
+fn test_a_damaged_root_page_stops_both_commands_without_writing() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    seed_with_a_log(dir.path(), USERS);
+    let root = pages_of(dir.path(), USERS, "documents", Level::Root).swap_remove(0);
+    damage(dir.path(), &root);
+    let failure = format!(
+        "no readable checkpoint: MANIFEST: page {:x}: durable: page checksum mismatch",
+        (u64::from(root.segment) << 32) | root.offset
+    );
+
+    let before = folder_state(dir.path());
+
+    let (code, text) = check(dir.path(), 0);
+    assert_eq!(code, cmd::EXIT_ERROR, "{text}");
+    assert!(
+        text.contains(&format!("The check failed: {failure}")),
+        "{text}"
+    );
+
+    assert!(
+        folder_state(dir.path()) == before,
+        "the check changed the folder"
+    );
+
+    let captured = Captured::default();
+    let mut input = Cursor::new(b"1-1\n".to_vec());
+    let code = cmd::skip_batches(
+        options(dir.path(), 0),
+        &[(1, 1)],
+        &mut input,
+        captured.sink(),
+    );
+    let text = captured.text();
+    assert_eq!(code, cmd::EXIT_ERROR, "{text}");
+    assert!(
+        text.contains(&format!("The repair failed: {failure}")),
+        "{text}"
+    );
+    assert!(!text.contains(SECRET), "{text}");
+    assert!(
+        folder_state(dir.path()) == before,
+        "the repair changed the folder"
+    );
+}
+
+#[test]
 fn test_check_ignores_unused_pages() {
     let _serial = crate::serial();
     let dir = TempDir::new();
