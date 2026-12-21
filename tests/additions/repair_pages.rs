@@ -424,7 +424,7 @@ fn test_a_certain_stop_wins_over_other_damage() {
 }
 
 #[test]
-fn test_check_ignores_pages_no_longer_used() {
+fn test_check_ignores_unused_pages() {
     let _serial = crate::serial();
     let dir = TempDir::new();
     seed(dir.path(), ITEMS, 400);
