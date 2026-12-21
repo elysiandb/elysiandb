@@ -74,6 +74,15 @@ fn options(dir: &Path, fs: Arc<dyn Fs>, segment: i64) -> Options {
     }
 }
 
+const BUILD_SEGMENT: i64 = 256 << 20;
+
+fn building(opts: &Options) -> Options {
+    Options {
+        page_segment_size: BUILD_SEGMENT,
+        ..opts.clone()
+    }
+}
+
 fn open(opts: &Options, fs: &LoadFs) -> Arc<Engine> {
     let e = ariane::open(opts.clone()).unwrap_or_else(|err| panic!("{err}"));
     *fs.engine.lock().unwrap_or_else(|p| p.into_inner()) = Arc::downgrade(&e);
@@ -235,7 +244,8 @@ fn cold_entity(
     quiet: usize,
 ) -> (Options, BTreeMap<usize, Option<String>>) {
     let opts = options(tmp.path(), Arc::new(fs.clone()), segment);
-    let e = open(&opts, fs);
+    let build = building(&opts);
+    let e = open(&build, fs);
     for start in (0..quiet).step_by(50) {
         e.update(|tx| {
             tx.ensure_type(b"b");
@@ -250,7 +260,7 @@ fn cold_entity(
     if quiet > 0 {
         e.close().unwrap_or_else(|err| panic!("{err}"));
     }
-    let e = if quiet > 0 { open(&opts, fs) } else { e };
+    let e = if quiet > 0 { open(&build, fs) } else { e };
     e.ensure_index(b"a", &IndexSpec::new(INDEX_SORT, "v"));
     let mut want = BTreeMap::new();
     for round in 0..4 {
@@ -261,6 +271,14 @@ fn cold_entity(
             want.insert(i, Some(format!("{v}-{i}")));
         }
     }
+    e.close().unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(
+        page_segments(tmp.path()).len(),
+        1 + usize::from(quiet > 0),
+        "the preparation did not fit in one page segment"
+    );
+
+    let e = open(&opts, fs);
     for i in (0..docs).step_by(3) {
         let v = format!("last-{i}");
         let key = id(i);
@@ -268,7 +286,6 @@ fn cold_entity(
             .unwrap_or_else(|err| panic!("{err}"));
         want.insert(i, Some(v));
     }
-    e.checkpoint().unwrap_or_else(|err| panic!("{err}"));
     e.close().unwrap_or_else(|err| panic!("{err}"));
     (opts, want)
 }
@@ -301,9 +318,16 @@ fn relocation_loads_no_page_under_the_entity_lock() {
 
     let e = open(&opts, &fs);
     let before = e.page_stats().loads;
-    let removed = clean(&e);
+    let segments = page_segments(tmp.path());
+    clean(&e);
 
-    assert!(removed > 0, "no page segment was cleaned");
+    assert!(
+        segments
+            .difference(&page_segments(tmp.path()))
+            .next()
+            .is_some(),
+        "no page segment was cleaned"
+    );
     assert!(
         e.page_stats().loads > before && fs.loads.load(Ordering::SeqCst) > 0,
         "the cleaning read no page from the disk"
@@ -598,7 +622,7 @@ fn every_index_kind_stays_exact_through_a_relocation() {
     let specs = rich_specs();
     let docs = 3_000;
 
-    let e = open(&opts, &fs);
+    let e = open(&building(&opts), &fs);
     for round in 0..4 {
         for start in (0..docs).step_by(50) {
             e.update(|tx| {
@@ -619,12 +643,19 @@ fn every_index_kind_stays_exact_through_a_relocation() {
         }
         e.checkpoint().unwrap_or_else(|err| panic!("{err}"));
     }
+    e.close().unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(
+        page_segments(tmp.path()).len(),
+        1,
+        "the preparation did not fit in one page segment"
+    );
+
+    let e = open(&opts, &fs);
     for i in (0..docs).step_by(3) {
         let key = id(i);
         e.update(|tx| tx.put(b"a", key.as_bytes(), &rich(&key, i, 9)))
             .unwrap_or_else(|err| panic!("{err}"));
     }
-    e.checkpoint().unwrap_or_else(|err| panic!("{err}"));
     e.close().unwrap_or_else(|err| panic!("{err}"));
 
     let e = open(&opts, &fs);
@@ -741,7 +772,7 @@ fn an_index_that_ends_its_pass_during_the_relocation_is_not_read_under_the_lock(
     let opts = options(tmp.path(), Arc::new(fs.clone()), 1 << 20);
     let spec = IndexSpec::new(INDEX_SORT, "v");
     let mut want = BTreeMap::new();
-    let e = open(&opts, &fs);
+    let e = open(&building(&opts), &fs);
     let value_of = |i: usize, round: usize| {
         if round >= 1 && i < docs * 3 / 5 {
             format!("z-{i:06}")
@@ -778,6 +809,14 @@ fn an_index_that_ends_its_pass_during_the_relocation_is_not_read_under_the_lock(
     for i in 0..docs {
         want.insert(i, Some(value_of(i, 3)));
     }
+    e.close().unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(
+        page_segments(tmp.path()).len(),
+        1,
+        "the preparation did not fit in one page segment"
+    );
+
+    let e = open(&opts, &fs);
     e.update(|tx| {
         for i in (0..docs).step_by(1000) {
             let key = id(i);
@@ -788,7 +827,6 @@ fn an_index_that_ends_its_pass_during_the_relocation_is_not_read_under_the_lock(
         Ok(())
     })
     .unwrap_or_else(|err| panic!("{err}"));
-    e.checkpoint().unwrap_or_else(|err| panic!("{err}"));
     e.close().unwrap_or_else(|err| panic!("{err}"));
     let opts = Options {
         background: true,
