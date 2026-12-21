@@ -22,6 +22,7 @@ use crate::sync::Mutex;
 use super::cmd::{
     REPAIR_LOG_COMMAND, command_args, exit, os_args, print, printf, with_stdin, write_fd,
 };
+use super::repair_pages::{check_pages, pages_let_the_server_start};
 
 pub type Sink = Arc<dyn Fn(&[u8]) + Send + Sync>;
 
@@ -29,7 +30,7 @@ const CHECK_WORKER_ENV: &str = "ELYSIANDB_REPAIR_LOG_CHECK";
 const MARK: &[u8] = b"\x1erepair-log ";
 const MARK_BATCH: &[u8] = b"batch ";
 const MARK_END: &[u8] = b"end";
-const PROGRESS_EVERY: Duration = Duration::from_secs(5);
+pub(super) const PROGRESS_EVERY: Duration = Duration::from_secs(5);
 
 pub const EXIT_DONE: i32 = 0;
 pub const EXIT_ERROR: i32 = 1;
@@ -357,7 +358,7 @@ impl DryReplay {
     }
 }
 
-fn printable(text: &[u8]) -> String {
+pub(super) fn printable(text: &[u8]) -> String {
     String::from_utf8_lossy(text)
         .chars()
         .map(|c| if c.is_control() { '?' } else { c })
@@ -547,11 +548,15 @@ fn failure_line(f: &Failure) -> String {
 
 #[doc(hidden)]
 pub fn check_worker(opts: ariane::Options, out: Sink) -> i32 {
-    out(b"Replaying the log without writing to the data folder.\n");
+    out(b"Replaying the log, then reading every data page, without writing to the data folder. This can take time on a large folder.\n");
     let r = dry_replay(opts, &out, &[], true);
+    let code = report_check(&r, &out);
     r.close();
+    code
+}
 
-    if let Some(code) = refusal(&r, &out) {
+fn report_check(r: &DryReplay, out: &Sink) -> i32 {
+    if let Some(code) = refusal(r, out) {
         return code;
     }
 
@@ -597,7 +602,25 @@ pub fn check_worker(opts: ariane::Options, out: Sink) -> i32 {
         out(b"The log is damaged before its end: the next start replays nothing after the damage and sets the rest aside.\n");
     }
 
-    EXIT_DONE
+    let readable = match &r.opened {
+        Ok(e) => check_pages(e, out),
+        Err(_) => true,
+    };
+    if wrote_while_reading_pages(r, out) {
+        return EXIT_ERROR;
+    }
+    if readable { EXIT_DONE } else { EXIT_ERROR }
+}
+
+fn wrote_while_reading_pages(r: &DryReplay, out: &Sink) -> bool {
+    let Some(op) = r.files.refused() else {
+        return false;
+    };
+    out(format!(
+        "{RED}The page check cannot go on without writing to the data folder ({op}). Nothing was changed.{RESET}\n"
+    )
+    .as_bytes());
+    true
 }
 
 #[doc(hidden)]
@@ -610,7 +633,7 @@ pub fn skip_batches(
     let base: Arc<dyn Fs> = durable::or(opts.fs.clone());
     let log_dir = filepath::join(&opts.folder, LOG_FOLDER);
 
-    out(b"Replaying the log without the batches to skip, without writing to the data folder.\n");
+    out(b"Replaying the log without the batches to skip, then reading every data page, without writing to the data folder. This can take time on a large folder.\n");
     let r = dry_replay(opts, &out, ranges, false);
     let code = decide_and_write(&r, ranges, input, &out, &*base, &log_dir);
     r.close();
@@ -711,6 +734,17 @@ fn decide_and_write(
     }
 
     out(b"The rest of the log replays without these batches.\n");
+    let start = match &r.opened {
+        Ok(e) => pages_let_the_server_start(e, out),
+        Err(_) => true,
+    };
+    if wrote_while_reading_pages(r, out) {
+        return EXIT_ERROR;
+    }
+    if !start {
+        return EXIT_REFUSED;
+    }
+
     let mut answers = BufReader::new(input);
     for t in &targets {
         let b = &t.batch;

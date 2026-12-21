@@ -812,17 +812,17 @@ The conversion of the data folder at the first start and the end of a restore al
 
 When a batch of the log cannot be applied at the start, the server refuses to open the data folder with `a logged batch could not be applied (lsn <first> to <last>, segment <n>)`, after an `ERROR` `a batch could not be applied` that gives the same range. A start can also be stopped by the system during the replay, without this line.
 
-`elysiandb repair-log --check` names the batch, while ElysianDB is stopped. It replays the log as a start would, with the same configuration and memory budget, and writes nothing in the data folder:
+`elysiandb repair-log --check` names the batch, while ElysianDB is stopped. It replays the log as a start would, with the same configuration and memory budget, then reads every data page, and writes nothing in the data folder:
 
 ```bash
 elysiandb --config elysian.yaml repair-log --check
 ```
 
-* `The log replays cleanly: …` and exit code `0` when every batch applies; a torn end of the log or damage before its end, which the next start handles as described in Durability, is reported too;
+* `The log replays cleanly: …` and exit code `0` when every batch applies and every data page can be read; a torn end of the log or damage before its end, which the next start handles as described in Durability, is reported too;
 * `Batch lsn <first> to <last> (segment …, offset …, … records, entities …) could not be applied: <cause>.` and exit code `3` when a batch fails;
 * `The check stopped (signal …) while applying batch lsn <first> to <last> …` and exit code `3` when the system stops the replay, for example when memory runs out: the batch named is the one that was being applied;
 * `The check stopped (signal …) outside the replay of a batch …` and exit code `1` when the system stops it at another moment, for example while it reads the log: no batch is named, and none should be skipped. If memory ran out, run the check again with more memory;
-* exit code `2` when another ElysianDB process holds the data folder, and `1` for any other error, such as a folder that still holds 0.2.4 files or that was never opened by ElysianDB.
+* exit code `2` when another ElysianDB process holds the data folder, and `1` for any other error, such as a data page that cannot be read (see below), a folder that still holds 0.2.4 files or that was never opened by ElysianDB.
 
 The output names the range, the position and the entities of the batch, never its content.
 
@@ -841,9 +841,12 @@ Before it asks, the command replays the whole log without the batches to skip, a
 * another batch still cannot be applied without the ones to skip: the message names it, add `--lsn` with its range;
 * the batch resets, creates or drops an entity, and later records write to that entity before it is reset, created or dropped again: skipping the batch would drop or change those writes, so restore a backup instead. A batch that resets the key-value store is not refused for this reason, since its later writes do not depend on it;
 * the last checkpoint cannot be read and the replay starts from the previous one, which `--check` reports too;
+* a data page is damaged and the server would stop, or can stop, at the start because of it (see below);
 * the range typed again does not match (`Skip aborted.`).
 
-`--check` and `--lsn` only read the data pages that the replay needs: a damaged page can remain after an exit code `0`, and the server then stops right after the start with `fatal error: pagetree: cannot load page …` or, with `store.memory.limitMB` set, answers `500` to the requests that read it; skipping a batch does not repair a page, so restore a backup.
+Once the log replays, both commands read every data page that the next start uses, without writing anything, which can take time on a large folder. A page that cannot be read is named by its entity, its kind (`documents`, `ids` or `index`) and its place in `pages/`, never by its content. `--check` then exits with code `1`. `--lsn` refuses with code `4` when the server would stop at the start anyway, on a damaged page of documents without `store.memory.limitMB`, and when the server can stop at the start, on any damaged page of the accounts, ACLs, hooks or schemas. Otherwise it warns before it asks: the server starts, and answers `500` to the requests that read the page, and the page cleaning of each checkpoint can fail with an `ERROR` `a background task failed, it will run again`, so the space of old pages is no longer given back. The documents themselves are in the log, and are not read by this check.
+
+Skipping a batch does not repair a page. Keep a copy of the data folder first. When only pages of `ids` or `index` are damaged, outside the accounts, ACLs, hooks and schemas, no document is lost: make a backup with `elysiandb backup`, then restore it, which rebuilds these pages. Before restoring it, check that each entity has as many documents in the backup as in the database: the `documents` of each entity in the `manifest.json` of the archive, and `GET /api/<entity>/count` on the server started on the damaged folder. Count with an account that can read every document, and write nothing between the two counts. This does not cover the accounts and the ACLs, which have no count. Otherwise, restore a backup made before the damage. After the restore, every session ends, and the indexes are built again as requests use them, so the first requests can be slower.
 
 When the answers match, the command keeps an exact copy of each batch in `<folder>/log/skipped-<first>-<last>.batch`, then records the batches in `<folder>/log/skipped-batches`, both readable by the owner only (`0600`) and written whole under a temporary name. A cut at any moment leaves the folder as it was or with the batches skipped, and running the command again completes it. The batches stay in the log, untouched: the next starts do not apply them and log a `WARN` `a logged batch is skipped at replay` with their range, segment and entities. After a checkpoint has passed them, a start does not replay them, and the next `repair-log --lsn` drops them from `skipped-batches`. A `skipped-batches` file that cannot be read stops the start. The copies are kept for analysis: they hold the data of the batch and never serve a start. `elysiandb reset` deletes the whole data folder, `skipped-batches` and the copies included; otherwise the copies stay, a restore included, until they are removed by hand.
 
