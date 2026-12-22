@@ -244,6 +244,11 @@ fn test_an_export_with_an_unreadable_document_is_cut_and_names_it() {
     let _ = log::configure(&LogOptions::default());
     log::set_output(Some(Box::new(captured.clone())), false);
     let _restore = RestoreLog;
+    log::info("capture probe", &[]);
+    assert!(
+        captured.text().contains("capture probe"),
+        "the log is not captured"
+    );
 
     let running = Running::serve(boot::new_http_server());
     damage.armed.store(true, Ordering::SeqCst);
@@ -253,6 +258,13 @@ fn test_an_export_with_an_unreadable_document_is_cut_and_names_it() {
     damage.armed.store(false, Ordering::SeqCst);
 
     eprintln!("export: received {:?}", String::from_utf8_lossy(&raw));
+    let text = captured.text();
+    eprintln!(
+        "export: errors logged {:?}",
+        text.lines()
+            .filter(|line| line.contains("level=ERROR"))
+            .collect::<Vec<_>>()
+    );
     assert!(
         damage.refused.load(Ordering::SeqCst) >= 1,
         "the document was not refused, the test proves nothing"
@@ -261,7 +273,6 @@ fn test_an_export_with_an_unreadable_document_is_cut_and_names_it() {
         dechunk(&raw).is_none(),
         "the export ended as a complete response without the document"
     );
-    let text = captured.text();
     assert!(
         text.lines().any(|line| line.contains("level=ERROR")
             && line.contains("a document cannot be read, the export was cut")
