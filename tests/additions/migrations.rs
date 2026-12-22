@@ -2,6 +2,7 @@ use std::thread;
 
 use elysiandb::api::{self, BatchOperation, ByteFields};
 use elysiandb::gocompat::json::{self, Map, Value};
+use elysiandb::schema::SCHEMA_ENTITY;
 use elysiandb::storage;
 
 fn map(text: &str) -> Map {
@@ -302,6 +303,39 @@ fn an_empty_set_rewrites_documents_with_links() {
         "t1",
         &format!(r#"{{"id":"t1","members":[{}]}}"#, link("person", "p1")),
     );
+}
+
+#[test]
+fn an_empty_set_repairs_the_type_of_a_list_of_links() {
+    let _s = setup();
+    write("person", r#"{"id":"p1"}"#);
+    seed(
+        "team",
+        "t1",
+        r#"{"id":"t1","members":[{"@entity":"person","id":"p1","name":"Old"}]}"#,
+    );
+    seed(
+        SCHEMA_ENTITY,
+        "team",
+        r#"{"id":"team","fields":{"members":{"name":"members","required":false,"type":"[]map[string]interface {}"}}}"#,
+    );
+    let added = format!(r#"{{"id":"t2","members":[{}]}}"#, link("person", "p1"));
+    assert!(!api::write_entity(b"team", &mut map(&added)).is_empty());
+
+    migrate("team", r#"[{"set":[{}]}]"#);
+
+    let schema = stored(SCHEMA_ENTITY, "team").expect("the schema");
+    let Some(Value::Object(fields)) = schema.get("fields") else {
+        panic!("{schema:?}");
+    };
+    assert_eq!(
+        fields.get("members"),
+        Some(&Value::Object(map(
+            r#"{"name":"members","required":false,"type":"array"}"#
+        )))
+    );
+    assert!(api::write_entity(b"team", &mut map(&added)).is_empty());
+    assert!(stored("team", "t2").is_some());
 }
 
 #[test]

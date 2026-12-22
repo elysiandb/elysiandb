@@ -1455,7 +1455,7 @@ ElysianDB automatically traverses the JSON hierarchy, creating intermediate maps
 
 ### Links in a migration
 
-A path can go through a link: `{ "set": [{ "author.name": "X" }] }` changes the `name` of the linked author and keeps its other fields. The document that holds the link is not changed. A path cannot go through a list.
+A path can go through a link: `{ "set": [{ "author.name": "X" }] }` changes the `name` of the linked author and keeps its other fields. The document that holds the link is not changed. A document that has no `author` gets an ordinary object with that field. A path that goes through a list, a `null` or another plain value fails the request with `500`.
 
 * When the linked document does not exist, nothing is written for that path. The migration still answers `200` and logs one `WARN` with the entity and the number of paths skipped.
 * To change a link, replace it as a whole: `{ "set": [{ "author": { "@entity": "author", "id": "p2" } }] }`. The linked document is not read or changed, and does not have to exist. Other fields in the object are written to the linked document, as in a nested write.
