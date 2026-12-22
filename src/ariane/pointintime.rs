@@ -25,7 +25,25 @@ pub struct PointInTime {
     once: Once,
 }
 
+pub struct HeldFiles {
+    e: Arc<Engine>,
+}
+
+impl Drop for HeldFiles {
+    fn drop(&mut self) {
+        self.e.journal().release();
+        self.e.pages.release();
+    }
+}
+
 impl Engine {
+    pub fn hold_files(&self) -> HeldFiles {
+        self.journal().hold();
+        self.pages.hold();
+
+        HeldFiles { e: self.arc() }
+    }
+
     pub fn point_in_time(&self) -> PointInTime {
         self.journal().hold();
         self.pages.hold();

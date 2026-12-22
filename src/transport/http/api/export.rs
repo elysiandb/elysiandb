@@ -37,6 +37,7 @@ fn stream_export(ctx: &mut RequestCtx) {
         return;
     };
 
+    let held = e.hold_files();
     let snaps = e.snapshot_all();
     let mut skipped: BTreeSet<&[u8]> = BTreeSet::new();
     skipped.insert(schema::SCHEMA_ENTITY.as_bytes());
@@ -56,6 +57,7 @@ fn stream_export(ctx: &mut RequestCtx) {
     let conn = ctx.conn().cloned();
 
     ctx.set_body_stream_writer(move |w| {
+        let _held = held;
         let mut position = Position::default();
         let written = catch_unwind(AssertUnwindSafe(|| {
             write_export(w, &snaps, &names, &mut position)

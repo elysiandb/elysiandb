@@ -1,11 +1,13 @@
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use elysiandb::api;
+use elysiandb::ariane::{self, Engine, Options};
 use elysiandb::boot;
 use elysiandb::configuration::Config;
 use elysiandb::durable::{DirEntry, File, Fs, FsError, OpenFlags, OsFs};
@@ -21,6 +23,7 @@ use crate::long_transfers::{
     KeptStore, Running, dechunk, documents, fill, read_until_len, reopen, store_with, text,
     write_document,
 };
+use crate::tempdir::TempDir;
 
 const DOCUMENTS: usize = 400;
 const BYTES: usize = 64 << 10;
@@ -862,4 +865,307 @@ impl Fs for CountingFs {
     fn sync_dir(&self, path: &Path) -> Result<(), FsError> {
         OsFs.sync_dir(path)
     }
+}
+
+#[derive(Clone, Default)]
+struct Tracked {
+    open: Arc<Mutex<BTreeMap<PathBuf, usize>>>,
+    removed: Arc<Mutex<Vec<PathBuf>>>,
+    fail_pages: Arc<AtomicBool>,
+    refused: Arc<AtomicUsize>,
+}
+
+impl Tracked {
+    fn held(&self, extension: &str) -> usize {
+        let open = self.open.lock();
+        self.removed
+            .lock()
+            .iter()
+            .filter(|path| path.extension().is_some_and(|x| x == extension))
+            .filter(|path| open.get(*path).is_some_and(|&n| n > 0))
+            .count()
+    }
+
+    fn removed(&self, extension: &str) -> usize {
+        self.removed
+            .lock()
+            .iter()
+            .filter(|path| path.extension().is_some_and(|x| x == extension))
+            .count()
+    }
+
+    fn wait_released(&self, mut write: impl FnMut()) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while self.held("seg") + self.held("pgs") > 0 {
+            assert!(
+                Instant::now() < deadline,
+                "{} log files and {} page files are still held",
+                self.held("seg"),
+                self.held("pgs")
+            );
+            write();
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+struct TrackedFile {
+    file: Arc<dyn File>,
+    path: PathBuf,
+    tracked: Tracked,
+}
+
+impl Drop for TrackedFile {
+    fn drop(&mut self) {
+        if let Some(n) = self.tracked.open.lock().get_mut(&self.path) {
+            *n -= 1;
+        }
+    }
+}
+
+impl File for TrackedFile {
+    fn read_at(&self, buf: &mut [u8], off: u64) -> (usize, Option<FsError>) {
+        if self.path.extension().is_some_and(|x| x == "pgs")
+            && self.tracked.fail_pages.load(Ordering::SeqCst)
+        {
+            self.tracked.refused.fetch_add(1, Ordering::SeqCst);
+            return (
+                0,
+                Some(FsError::bare(io::Error::other("injected page failure"))),
+            );
+        }
+        self.file.read_at(buf, off)
+    }
+
+    fn write_at(&self, buf: &[u8], off: u64) -> (usize, Option<FsError>) {
+        self.file.write_at(buf, off)
+    }
+
+    fn sync(&self) -> Result<(), FsError> {
+        self.file.sync()
+    }
+
+    fn truncate(&self, size: u64) -> Result<(), FsError> {
+        self.file.truncate(size)
+    }
+
+    fn close(&self) -> Result<(), FsError> {
+        self.file.close()
+    }
+
+    fn size(&self) -> Result<u64, FsError> {
+        self.file.size()
+    }
+}
+
+struct TrackedFs {
+    tracked: Tracked,
+}
+
+impl Fs for TrackedFs {
+    fn open_file(
+        &self,
+        path: &Path,
+        flags: OpenFlags,
+        mode: u32,
+    ) -> Result<Arc<dyn File>, FsError> {
+        let file = OsFs.open_file(path, flags, mode)?;
+        *self
+            .tracked
+            .open
+            .lock()
+            .entry(path.to_path_buf())
+            .or_default() += 1;
+        Ok(Arc::new(TrackedFile {
+            file,
+            path: path.to_path_buf(),
+            tracked: self.tracked.clone(),
+        }))
+    }
+
+    fn remove(&self, path: &Path) -> Result<(), FsError> {
+        self.tracked.removed.lock().push(path.to_path_buf());
+        OsFs.remove(path)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> Result<(), FsError> {
+        OsFs.rename(from, to)
+    }
+
+    fn read_dir(&self, path: &Path) -> Result<Vec<DirEntry>, FsError> {
+        OsFs.read_dir(path)
+    }
+
+    fn mkdir_all(&self, path: &Path, mode: u32) -> Result<(), FsError> {
+        OsFs.mkdir_all(path, mode)
+    }
+
+    fn sync_dir(&self, path: &Path) -> Result<(), FsError> {
+        OsFs.sync_dir(path)
+    }
+}
+
+fn tracked_store(tracked: &Tracked) -> KeptStore {
+    store_with(|hooks| {
+        hooks.fs = Some(Arc::new(TrackedFs {
+            tracked: tracked.clone(),
+        }));
+        hooks.retired_file_grace = Some(Duration::from_millis(1));
+        hooks.segment_size = Some(1 << 20);
+        hooks.value_cache_bytes = Some(Arc::new(|_: &Config| 1));
+        hooks.page_cache_bytes = Some(Arc::new(|_: &Config| 1));
+    })
+}
+
+#[test]
+fn test_an_interrupted_export_leaves_no_file_held() {
+    let _setup = crate::hook::setup_with(|cfg| {
+        cfg.api.hooks.enabled = false;
+        cfg.server.http.write_timeout_seconds = 120;
+    });
+    let tracked = Tracked::default();
+    let _store = tracked_store(&tracked);
+    fill(DOCUMENTS, BYTES);
+    checkpoint();
+    reopen();
+    let (captured, _restore) = capture();
+    let running = Running::serve(boot::new_http_server());
+
+    tracked.fail_pages.store(true, Ordering::SeqCst);
+    assert_cut(&read_all(&running, HTTP_11));
+    running.wait_closed();
+    tracked.fail_pages.store(false, Ordering::SeqCst);
+    assert!(tracked.refused.load(Ordering::SeqCst) >= 1);
+    assert_eq!(lines(&captured, UNREADABLE_PAGE).len(), 1);
+
+    store_raw(b"items", &id(200), BROKEN);
+    assert_cut(&read_all(&running, HTTP_11));
+    running.wait_closed();
+    write_document(&id(200), text(200, BYTES));
+    assert_eq!(lines(&captured, UNREADABLE_DOCUMENT).len(), 1);
+
+    let mut conn = running.get("/api/export");
+    read_until_len(&mut conn, &mut Vec::new(), 1 << 20);
+    drop(conn);
+    running.wait_closed();
+
+    let mut ctx = RequestCtx::new();
+    http_api::export_controller(&mut ctx);
+    drop(ctx);
+
+    rewrite_compact_and_retire();
+    assert!(tracked.removed("seg") > 0, "no log file was removed");
+    tracked.wait_released(|| write_document(&id(1), "after".to_string()));
+}
+
+#[test]
+fn test_an_export_keeps_its_files_after_another_one_has_stopped() {
+    let _setup = crate::hook::setup_with(|cfg| {
+        cfg.api.hooks.enabled = false;
+        cfg.server.http.write_timeout_seconds = 120;
+    });
+    let tracked = Tracked::default();
+    let _store = tracked_store(&tracked);
+    fill(DOCUMENTS, BYTES);
+    let running = Running::serve(boot::new_http_server());
+
+    let mut first = running.get("/api/export");
+    read_until_len(&mut first, &mut Vec::new(), 1 << 20);
+    let mut second = running.get("/api/export");
+    let mut raw = Vec::new();
+    read_until_len(&mut second, &mut raw, 1 << 20);
+
+    drop(first);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while running.server.open_connections() != 1 {
+        assert!(Instant::now() < deadline, "the first export did not stop");
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    rewrite_compact_and_retire();
+    assert!(
+        tracked.held("seg") > 0,
+        "nothing is held for the second export"
+    );
+    second
+        .read_to_end(&mut raw)
+        .expect("the rest of the export");
+    let exported = documents(&dechunk(&raw).expect("the export was cut"));
+    assert_eq!(exported.len(), DOCUMENTS);
+    for i in 0..DOCUMENTS {
+        assert!(
+            exported.get(&id(i)) == Some(&text(i, BYTES)),
+            "document {i} is not the one of the start of the export"
+        );
+    }
+    running.wait_closed();
+    tracked.wait_released(|| write_document(&id(1), "after".to_string()));
+}
+
+fn put(e: &Engine, count: usize, v: &str) {
+    e.update(|tx| {
+        tx.ensure_type(b"items");
+        for i in 0..count {
+            let key = id(i);
+            let doc = Map::from([
+                ("id".to_string(), Value::String(key.clone())),
+                ("v".to_string(), Value::String(v.to_string())),
+            ]);
+            tx.put(b"items", key.as_bytes(), &doc)?;
+        }
+        Ok(())
+    })
+    .unwrap_or_else(|err| panic!("cannot write: {err}"));
+}
+
+#[test]
+fn test_held_log_and_page_files_are_closed_once_every_hold_is_dropped() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let tracked = Tracked::default();
+    let e = ariane::open(Options {
+        folder: dir.path().to_path_buf(),
+        shards: 4,
+        durability: journal::Mode::Write,
+        segment_size: 4 << 10,
+        page_segment_size: 32 << 10,
+        page_cache_bytes: 64 << 20,
+        cache_bytes: 1,
+        retired_file_grace: Duration::from_millis(1),
+        background: true,
+        fs: Some(Arc::new(TrackedFs {
+            tracked: tracked.clone(),
+        })),
+        ..Options::default()
+    })
+    .unwrap_or_else(|err| panic!("cannot open the engine: {err}"));
+    put(&e, 2000, "old");
+    e.checkpoint().expect("checkpoint");
+
+    let first = e.hold_files();
+    let second = e.hold_files();
+    for round in 0..6 {
+        put(&e, 2000, &format!("round {round}"));
+        e.checkpoint().expect("checkpoint");
+        e.compact(1000).expect("compact");
+        e.compact_pages().expect("compact the pages");
+    }
+    thread::sleep(Duration::from_millis(50));
+    put(&e, 1, "after");
+
+    for extension in ["seg", "pgs"] {
+        assert!(tracked.removed(extension) > 0, "no {extension} was removed");
+    }
+    let held = (tracked.held("seg"), tracked.held("pgs"));
+    assert!(held.0 > 0 && held.1 > 0, "nothing is held: {held:?}");
+
+    drop(first);
+    thread::sleep(Duration::from_millis(100));
+    put(&e, 1, "one hold left");
+    assert!(tracked.held("seg") >= held.0 && tracked.held("pgs") >= held.1);
+
+    drop(second);
+    tracked.wait_released(|| put(&e, 1, "released"));
+    e.close()
+        .unwrap_or_else(|err| panic!("cannot close: {err}"));
 }
