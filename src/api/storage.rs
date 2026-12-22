@@ -224,7 +224,8 @@ fn failure_message(err: &BoxError) -> String {
         Some(WriteFailure::ReferencePathTooLong) => "reference path too long",
         Some(WriteFailure::TooManyReferences) => "too many references",
         Some(WriteFailure::TooLarge) => "write too large",
-        None => return err.to_string(),
+        None if stops_import(err) => return err.to_string(),
+        None => "Error processing request",
     };
 
     message.to_string()
@@ -1212,4 +1213,24 @@ pub fn commit_batch(ops: &[BatchOperation]) -> Result<(), BoxError> {
 
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_only_known_failures_are_described() {
+        let message = |err: BoxError| failure_message(&err);
+        assert_eq!(
+            message(errors::new("open /srv/data/log/000001.seg: broken")),
+            "Error processing request"
+        );
+        assert_eq!(message(Box::new(ariane::ERR_DISK_FULL)), "disk full");
+        assert_eq!(
+            message(Box::new(ariane::ERR_WRITE_FAILED)),
+            "storage write failed"
+        );
+        assert_eq!(message(Box::new(NotOpen)), "server shutting down");
+    }
 }
