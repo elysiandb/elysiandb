@@ -760,6 +760,8 @@ fn an_import_that_meets_an_unreadable_document_says_so() {
     let _s = setup();
     write("person", r#"{"id":"p1","name":"Ann"}"#);
     damage("person", "p1");
+    write("book", r#"{"id":"b0"}"#);
+    let kept = bytes("book", "b0");
     let book = r#"{"id":"b1","author":{"@entity":"person","id":"p1","name":"Bob"}}"#;
 
     assert_failed(send(
@@ -778,6 +780,23 @@ fn an_import_that_meets_an_unreadable_document_says_so() {
         .collect();
     assert_eq!(messages, ["Error processing request"]);
     assert_eq!(bytes("book", "b1"), None);
+    assert_eq!(bytes("book", "b0"), kept);
+}
+
+#[test]
+fn an_import_reads_only_what_it_writes() {
+    let _s = setup();
+    write("person", r#"{"id":"p1","name":"Ann"}"#);
+    damage("_elysiandb_core_schema", "person");
+    write("author", r#"{"id":"a1","name":"Ann"}"#);
+    damage("author", "a1");
+
+    let link = r#"{"book":[{"id":"b1","by":{"@entity":"person","id":"p1"}}]}"#;
+    assert_eq!(send("POST", "/api/import", link).0, 200);
+
+    let replaced = r#"{"author":[{"id":"a2"}],"book":[{"id":"b2","by":{"@entity":"author","id":"a1","name":"Bob"}}]}"#;
+    assert_eq!(send("POST", "/api/import", replaced).0, 200);
+    assert!(bytes("book", "b2").is_some());
 }
 
 #[test]
