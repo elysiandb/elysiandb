@@ -529,6 +529,47 @@ fn test_a_small_export_with_a_damaged_document_is_cut() {
 }
 
 #[test]
+fn test_an_unreadable_hook_is_deleted_and_created_again_with_the_same_id() {
+    let _setup = crate::hook::setup_with(|_| {});
+    let _store = small_cache_store();
+    fill(3, 20);
+    let (captured, _restore) = capture();
+    let running = Running::serve(boot::new_http_server());
+    let hook = br#"{"id":"hk","name":"audit","event":"post_read","language":"javascript","script":"function postRead(ctx) { return ctx.entity; }","priority":1,"enabled":false}"#;
+    let (status, body) = post(&running, "/api/hook/items", hook);
+    assert!(status.contains(" 200 "), "{status} {body}");
+    let good = complete_export(&running);
+    assert!(find(&good, br#""id":"hk""#).is_some());
+
+    store_raw(b"_elysiandb_core_hook", "hk", BROKEN);
+    assert_cut(&read_all(&running, HTTP_11));
+    running.wait_closed();
+    let logged = lines(&captured, UNREADABLE_DOCUMENT);
+    assert_eq!(logged.len(), 1);
+    assert_eq!(field(&logged[0], "entity"), "_elysiandb_core_hook");
+    assert_eq!(field(&logged[0], "id"), "hk");
+
+    let delete = b"DELETE /api/hook/items/hk HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n";
+    let answer = read_all(&running, delete);
+    assert!(
+        answer.starts_with(b"HTTP/1.1 200 "),
+        "{}",
+        String::from_utf8_lossy(&answer)
+    );
+    let (status, body) = post(&running, "/api/hook/items", hook);
+    assert!(status.contains(" 200 "), "{status} {body}");
+    assert!(
+        complete_export(&running) == good,
+        "the hook was not put back"
+    );
+
+    drop(running);
+    reopen();
+    let running = Running::serve(boot::new_http_server());
+    assert!(complete_export(&running) == good, "lost by the restart");
+}
+
+#[test]
 fn test_a_document_that_is_not_an_object_cuts_the_export() {
     let _setup = without_hooks();
     let _store = small_cache_store();
