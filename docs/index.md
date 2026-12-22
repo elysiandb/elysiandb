@@ -429,7 +429,7 @@ A document write (`POST`, `PUT` or `DELETE` under `/api/<entity>`, or `POST /api
 
 **A `503` or a `507` does not always mean that nothing changed.** With crash recovery on, or `store.durability: fsync`, a write is applied first, then written to the log, and answered once the log has it. If writing the log fails and still fails after 2 seconds of retries, the answer is `503` `storage write failed` or `507` `disk full` (see Degraded cases); if the server shuts down during those retries, it is `503` `server shutting down`. The write has then been applied: reads already return it, and it may or may not still be there after a restart (the server keeps trying to write it while it runs). The answer is the same as for a write refused before being applied, so read the data back before concluding that it failed or sending it again: a `POST` without an `id` sent twice can create two documents.
 
-An import is not all or nothing: each entity of the dump is emptied, then written in batches of 1,000 documents, each batch on its own. An import refused with one of these answers can leave entities replaced, partly replaced or emptied, and the answer gives the first error met. On a `500` or a `507`, the import goes on with the other batches and entities. On a `503`, nothing more is written once the storage has closed for the shutdown: the entities written before stay replaced, the entity in progress can be left emptied or partly written, and the next ones are left as they were. Run the import again once the cause is gone.
+An import is not all or nothing: each entity of the dump is emptied, then written in batches of 1,000 documents, each batch on its own. An import refused with one of these answers can leave entities replaced, partly replaced or emptied, and the answer gives the first error met. When the disk is full, a write fails, or the storage is closed for the shutdown, the import stops: the entities written before stay replaced, the entity in progress can be left emptied or partly written, and the next ones are left as they were. Any other refusal skips its batch, and the import goes on with the other batches and entities. Each erase and each batch is a write of its own, so one that failed with `503`, or with `507` `disk full`, may already have been applied. Run the import again once the cause is gone.
 
 A full disk and a failing log disk refuse writes as well (see Degraded cases). Deletions are served while free space is under `store.minFreeDiskMB`, and refused during a disk error on the log. Stopped checkpoints that reach one of their bounds refuse both writes and deletions: `DELETE` under `/api/` and `/kv/` gets the same `503` as a write, and TCP answers `ERR` to `SET`, `DEL` and `RESET` (see Stopped checkpoints).
 
@@ -1217,6 +1217,8 @@ curl -X POST http://localhost:8089/api/book \
 # Schema API
 
 ElysianDB provides two complementary schema systems: **automatic inference** and **manual strict schemas**, both now supporting **required fields**.
+
+If your application forwards data from its own users to ElysianDB, check it first: accept only the fields and types you expect, and reject everything else. ElysianDB does not know what each of your users is allowed to set.
 
 ---
 
@@ -2678,6 +2680,8 @@ curl http://localhost:8089/kv/foo
 curl -X PUT "http://localhost:8089/kv/foo?ttl=10" -d 'bar'
 ```
 
+A `PUT` without `ttl` (or with `ttl=0`) on a key that has not expired yet replaces the value and keeps the expiration date; once the key has expired, it is stored as a new key without expiration.
+
 ---
 
 ## TCP Protocol (Redis‑style)
@@ -2698,6 +2702,8 @@ RESET               → OK (deletes every KV key, REST API documents are kept)
 SAVE                → OK (flush to disk)
 EXIT                → Goodbye! (closes the connection)
 ```
+
+`SET` without `TTL=` (or with `TTL=0`) on a key that has not expired yet keeps its expiration date; once the key has expired, it is stored as a new key without expiration.
 
 A command line is at most `server.tcp.maxLineKB` long, 128 KB by default, newline included. A longer line closes the connection, and is logged at `warn` as `connection error` with `err="line longer than 131072 bytes"`, the number being the limit in bytes.
 

@@ -216,6 +216,27 @@ pub fn note_write_failure(err: &BoxError) -> bool {
     true
 }
 
+fn failure_message(err: &BoxError) -> String {
+    let message = match failure_of(err) {
+        Some(WriteFailure::Closed) => "server shutting down",
+        Some(WriteFailure::EntityFull) => "entity cannot hold more documents",
+        Some(WriteFailure::Unencodable) => "cannot encode the document",
+        Some(WriteFailure::ReferencePathTooLong) => "reference path too long",
+        Some(WriteFailure::TooManyReferences) => "too many references",
+        Some(WriteFailure::TooLarge) => "write too large",
+        None if stops_import(err) => return err.to_string(),
+        None => "Error processing request",
+    };
+
+    message.to_string()
+}
+
+fn stops_import(err: &BoxError) -> bool {
+    failure_of(err) == Some(WriteFailure::Closed)
+        || ariane::is_error(err.as_ref(), ariane::ERR_DISK_FULL)
+        || ariane::is_error(err.as_ref(), ariane::ERR_WRITE_FAILED)
+}
+
 pub(crate) fn log_write_error(op: &str, entity: &[u8], err: Result<(), BoxError>) {
     let Err(err) = err else {
         return;
@@ -429,15 +450,15 @@ pub fn count_entities_per_type() -> BTreeMap<Vec<u8>, usize> {
     counts
 }
 
+fn reset_documents(entity: &[u8]) -> Result<(), BoxError> {
+    update(|tx| {
+        tx.reset_entity(entity);
+        Ok(())
+    })
+}
+
 pub fn delete_entity_documents(entity: &[u8]) {
-    log_write_error(
-        "delete_documents",
-        entity,
-        update(|tx| {
-            tx.reset_entity(entity);
-            Ok(())
-        }),
-    );
+    log_write_error("delete_documents", entity, reset_documents(entity));
 }
 
 #[derive(Debug)]
@@ -1023,27 +1044,57 @@ pub fn new_import_rejection(
 
 const IMPORT_BATCH: usize = 1000;
 
+fn unwritten_rejection<T: ImportItem>(
+    entity: &[u8],
+    index: usize,
+    item: &T,
+    message: &str,
+) -> ImportRejection {
+    let empty = Map::new();
+    let errs = vec![ValidationError::new("", message.to_string())];
+    new_import_rejection(entity, index, item.document().unwrap_or(&empty), errs)
+}
+
 pub fn import_all<T: ImportItem>(data: &mut BTreeMap<Vec<u8>, Vec<T>>) -> Vec<ImportRejection> {
     let mut rejections = Vec::new();
+    let mut stopped: Option<String> = None;
     for (entity, items) in data.iter_mut() {
-        delete_entity_documents(entity);
+        if stopped.is_none()
+            && let Some(err) = storage::write_refusal()
+        {
+            storage::note_refused_write();
+            stopped = Some(err.to_string());
+        }
+        let mut abandoned = stopped.clone();
+        if abandoned.is_none()
+            && let Err(err) = reset_documents(entity)
+        {
+            abandoned = Some(failure_message(&err));
+            if stops_import(&err) {
+                stopped.clone_from(&abandoned);
+            }
+            log_write_error("delete_documents", entity, Err(err));
+        }
 
+        let mut written = 0;
         let mut start = 0;
-        while start < items.len() {
+        while abandoned.is_none() && start < items.len() {
             let end = batch_end(start, items.len(), IMPORT_BATCH, |i| {
                 items[i]
                     .document()
                     .map_or(0, |doc| reference_count(entity, doc))
             });
-            let mut batch: Vec<ImportRejection> = Vec::new();
-            let err = update(|tx| {
-                batch = Vec::new();
-                for (index, item) in items.iter_mut().enumerate().take(end).skip(start) {
-                    let Some(item) = item.document_mut() else {
+            let mut invalid: Vec<ImportRejection> = Vec::new();
+            let mut attempts: Vec<(usize, Map)> = Vec::new();
+            let result = update(|tx| {
+                invalid = Vec::new();
+                attempts = Vec::new();
+                for (index, item) in items.iter().enumerate().take(end).skip(start) {
+                    let Some(item) = item.document() else {
                         let empty = Map::new();
                         let errs = validate_write(tx, entity, &empty, false);
                         if !errs.is_empty() {
-                            batch.push(new_import_rejection(entity, index, &empty, errs));
+                            invalid.push(new_import_rejection(entity, index, &empty, errs));
                             continue;
                         }
                         std::panic::panic_any(NULL_DOCUMENT_PANIC.to_string());
@@ -1051,21 +1102,55 @@ pub fn import_all<T: ImportItem>(data: &mut BTreeMap<Vec<u8>, Vec<T>>) -> Vec<Im
                     let mut attempt = deep_copy_document(item);
                     let errs = write_entity_tx(tx, entity, &mut attempt, false, &ByteFields::new());
                     if !errs.is_empty() {
-                        batch.push(new_import_rejection(entity, index, item, errs));
+                        invalid.push(new_import_rejection(entity, index, item, errs));
                         continue;
                     }
-                    replace_contents(item, attempt);
+                    attempts.push((index, attempt));
                 }
                 Ok(())
             });
-            log_write_error("import", entity, err);
-            rejections.append(&mut batch);
+
+            match result {
+                Ok(()) => {
+                    written += attempts.len();
+                    for (index, attempt) in attempts {
+                        if let Some(item) = items[index].document_mut() {
+                            replace_contents(item, attempt);
+                        }
+                    }
+                    rejections.append(&mut invalid);
+                }
+                Err(err) => {
+                    let message = failure_message(&err);
+                    if stops_import(&err) {
+                        stopped = Some(message.clone());
+                        abandoned = Some(message.clone());
+                    }
+                    log_write_error("import", entity, Err(err));
+                    let mut invalid = invalid.into_iter().peekable();
+                    for (index, item) in items.iter().enumerate().take(end).skip(start) {
+                        rejections.push(
+                            invalid
+                                .next_if(|r| r.index == index as i64)
+                                .unwrap_or_else(|| {
+                                    unwritten_rejection(entity, index, item, &message)
+                                }),
+                        );
+                    }
+                }
+            }
             start = end;
+        }
+
+        if let Some(message) = &abandoned {
+            for (index, item) in items.iter().enumerate().skip(start) {
+                rejections.push(unwritten_rejection(entity, index, item, message));
+            }
         }
 
         log::debug(
             "entity type imported",
-            kv!["component" => "api", "entity" => entity.as_slice(), "documents" => items.len() as i64],
+            kv!["component" => "api", "entity" => entity.as_slice(), "documents" => written as i64],
         );
     }
 
@@ -1128,4 +1213,24 @@ pub fn commit_batch(ops: &[BatchOperation]) -> Result<(), BoxError> {
 
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_only_known_failures_are_described() {
+        let message = |err: BoxError| failure_message(&err);
+        assert_eq!(
+            message(errors::new("open /srv/data/log/000001.seg: broken")),
+            "Error processing request"
+        );
+        assert_eq!(message(Box::new(ariane::ERR_DISK_FULL)), "disk full");
+        assert_eq!(
+            message(Box::new(ariane::ERR_WRITE_FAILED)),
+            "storage write failed"
+        );
+        assert_eq!(message(Box::new(NotOpen)), "server shutting down");
+    }
 }

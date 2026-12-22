@@ -57,8 +57,7 @@ pub(super) fn wildcard_lines(pattern: &[u8]) -> Option<Vec<u8>> {
 }
 
 pub(super) fn single_value(key: &[u8]) -> Option<Vec<u8>> {
-    if storage::key_has_expired(key) {
-        storage::delete_by_key(key);
+    if storage::drop_expired_key(key) {
         record_miss();
         return None;
     }

@@ -13,7 +13,7 @@ use elysiandb::transport::tcp::tcp_routing;
 
 use super::common::{self, str_field};
 use super::tempdir::TempDir;
-use super::{Capture, Restore, log_state};
+use super::{Capture, Restore, log_state, wait_for_the_next_second};
 
 const ROWS: usize = 46;
 const GO_TCP_IO: &str = "err=\u{27e8}go:tcp-io\u{27e9}";
@@ -251,6 +251,9 @@ fn play(row: &Value, conn: &mut TcpStream) {
     let steps = row.get("steps").and_then(Value::as_array).expect("steps");
     for (i, step) in steps.iter().enumerate() {
         let send = step_send(step);
+        if (mode, name) == ("off", "ttl expiry") && i == 1 {
+            wait_for_the_next_second();
+        }
         if !send.is_empty() {
             let _ = conn.write_all(&send);
         }
