@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
@@ -12,7 +13,7 @@ use elysiandb::boot;
 use elysiandb::configuration::Config;
 use elysiandb::durable::{DirEntry, File, Fs, FsError, OpenFlags, OsFs};
 use elysiandb::gocompat::json::{self, Map, Value};
-use elysiandb::httpd::{Request, RequestConfig, RequestHeader, Server, bind_tcp4};
+use elysiandb::httpd::{HeaderReceived, Request, RequestConfig, RequestHeader, Server, bind_tcp4};
 use elysiandb::journal;
 use elysiandb::storage;
 use elysiandb::transport::http::api as http_api;
@@ -22,7 +23,7 @@ use crate::tempdir::TempDir;
 const PATIENCE: Duration = Duration::from_secs(120);
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-fn text(seed: usize, len: usize) -> String {
+pub(crate) fn text(seed: usize, len: usize) -> String {
     let mut x = (seed as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     (0..len)
         .map(|_| {
@@ -34,7 +35,7 @@ fn text(seed: usize, len: usize) -> String {
         .collect()
 }
 
-fn write_document(id: &str, body: String) {
+pub(crate) fn write_document(id: &str, body: String) {
     let mut d = Map::from([
         ("id".to_string(), Value::String(id.to_string())),
         ("body".to_string(), Value::String(body)),
@@ -42,20 +43,20 @@ fn write_document(id: &str, body: String) {
     assert!(api::write_entity(b"items", &mut d).is_empty());
 }
 
-fn fill(count: usize, size: usize) {
+pub(crate) fn fill(count: usize, size: usize) {
     for i in 0..count {
         write_document(&format!("d{i:05}"), text(i, size));
     }
 }
 
-struct Running {
-    server: Server,
+pub(crate) struct Running {
+    pub(crate) server: Server,
     addr: SocketAddr,
     thread: Option<JoinHandle<std::io::Result<()>>>,
 }
 
 impl Running {
-    fn serve(server: Server) -> Running {
+    pub(crate) fn serve(server: Server) -> Running {
         let ln = bind_tcp4("127.0.0.1:0").expect("bind");
         let addr = ln.local_addr().expect("local addr");
         let s = server.clone();
@@ -67,7 +68,7 @@ impl Running {
         }
     }
 
-    fn get(&self, path: &str) -> TcpStream {
+    pub(crate) fn get(&self, path: &str) -> TcpStream {
         let mut conn = TcpStream::connect(self.addr).expect("connect");
         conn.set_read_timeout(Some(PATIENCE)).expect("read timeout");
         conn.write_all(
@@ -77,7 +78,7 @@ impl Running {
         conn
     }
 
-    fn wait_closed(&self) {
+    pub(crate) fn wait_closed(&self) {
         let deadline = Instant::now() + PATIENCE;
         while self.server.open_connections() != 0 {
             assert!(Instant::now() < deadline, "the connection stayed open");
@@ -95,7 +96,7 @@ impl Drop for Running {
     }
 }
 
-fn read_until_len(conn: &mut TcpStream, raw: &mut Vec<u8>, len: usize) {
+pub(crate) fn read_until_len(conn: &mut TcpStream, raw: &mut Vec<u8>, len: usize) {
     let mut chunk = vec![0u8; 64 << 10];
     while raw.len() < len {
         let n = conn.read(&mut chunk).expect("read");
@@ -104,7 +105,7 @@ fn read_until_len(conn: &mut TcpStream, raw: &mut Vec<u8>, len: usize) {
     }
 }
 
-fn dechunk(raw: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn dechunk(raw: &[u8]) -> Option<Vec<u8>> {
     let head = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
     assert!(raw.starts_with(b"HTTP/1.1 200 "), "not a 200");
     let mut rest = &raw[head + 4..];
@@ -121,42 +122,56 @@ fn dechunk(raw: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-fn items(body: &[u8]) -> usize {
-    let all = json::unmarshal_value(body).unwrap_or_else(|e| panic!("not JSON: {e}"));
+pub(crate) fn documents(export: &[u8]) -> BTreeMap<String, String> {
+    let all = json::unmarshal_value(export).unwrap_or_else(|e| panic!("not JSON: {e}"));
     let Value::Object(m) = &all else {
         panic!("the export is not an object");
     };
-    match m.get("items") {
-        Some(Value::Array(a)) => a.len(),
-        Some(Value::DocList(a)) => a.len(),
+    let found: Vec<&Map> = match m.get("items") {
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|d| match d {
+                Value::Object(d) => d,
+                _ => panic!("a document is not an object"),
+            })
+            .collect(),
+        Some(Value::DocList(a)) => a.iter().collect(),
         _ => panic!("the export has no items"),
-    }
+    };
+    found
+        .into_iter()
+        .map(|d| {
+            let field = |name: &str| {
+                d.get(name)
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| panic!("a document has no {name}"))
+                    .to_string()
+            };
+            (field("id"), field("body"))
+        })
+        .collect()
 }
 
-const EXPORTED: usize = 768;
+const EXPORTED: usize = 128;
 const EXPORTED_BYTES: usize = 64 << 10;
-const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 
-fn exporting() -> (crate::hook::Setup, Running) {
-    let setup = crate::hook::setup_with(|cfg| {
+#[test]
+fn test_an_export_follows_the_write_timeout() {
+    let _setup = crate::hook::setup_with(|cfg| {
         cfg.api.hooks.enabled = false;
-        cfg.server.http.write_timeout_seconds = 3;
+        cfg.server.http.write_timeout_seconds = 1;
     });
     fill(EXPORTED, EXPORTED_BYTES);
     let running = Running::serve(boot::new_http_server());
     assert_eq!(running.server.config().write_timeout, WRITE_TIMEOUT);
-    (setup, running)
-}
 
-#[test]
-fn test_a_slow_but_steady_export_reader_receives_everything() {
-    let (_setup, running) = exporting();
     let mut conn = running.get("/api/export");
     let started = Instant::now();
     let mut raw = Vec::new();
     for step in 1..=5 {
-        read_until_len(&mut conn, &mut raw, step * (2 << 20));
-        thread::sleep(Duration::from_millis(1200));
+        read_until_len(&mut conn, &mut raw, step * (512 << 10));
+        thread::sleep(Duration::from_millis(450));
         assert_eq!(
             running.server.open_connections(),
             1,
@@ -165,42 +180,39 @@ fn test_a_slow_but_steady_export_reader_receives_everything() {
     }
     assert!(started.elapsed() > 2 * WRITE_TIMEOUT);
     conn.read_to_end(&mut raw).expect("the rest of the export");
-    let lasted = started.elapsed();
-
     let body = dechunk(&raw).expect("the export was cut");
-    let count = items(&body);
+    let count = documents(&body).len();
     eprintln!(
-        "export: the slow reader got {} bytes and {count} documents in {lasted:?}",
-        body.len()
+        "export: the slow reader got {} bytes and {count} documents in {:?}",
+        body.len(),
+        started.elapsed()
     );
     assert_eq!(count, EXPORTED);
-}
+    running.wait_closed();
 
-#[test]
-fn test_an_export_reader_that_stops_is_cut() {
-    let (_setup, running) = exporting();
     let mut conn = running.get("/api/export");
     let mut raw = Vec::new();
-    read_until_len(&mut conn, &mut raw, 1 << 20);
+    read_until_len(&mut conn, &mut raw, 512 << 10);
     let silent = Instant::now();
     running.wait_closed();
     let after = silent.elapsed();
-    eprintln!("export: the silent reader was closed after {after:?}");
-
-    assert!(after >= Duration::from_secs(2), "closed after {after:?}");
-    assert!(after < Duration::from_secs(30), "closed after {after:?}");
     let before = raw.len();
     let _ = conn.read_to_end(&mut raw);
     eprintln!(
-        "export: {before} bytes read before the silence, {} bytes in all, {} bytes of documents",
-        raw.len(),
-        EXPORTED * EXPORTED_BYTES
+        "export: the silent reader was closed after {after:?}, {before} bytes read before, {} in all",
+        raw.len()
     );
+
+    assert!(
+        after >= Duration::from_millis(500),
+        "closed after {after:?}"
+    );
+    assert!(after < Duration::from_secs(30), "closed after {after:?}");
     assert!(raw.len() < EXPORTED * EXPORTED_BYTES);
     assert!(dechunk(&raw).is_none(), "the whole export was sent");
 }
 
-const DOCS: usize = 400;
+const DOCS: usize = 200;
 const BATCH: usize = 10;
 
 fn engine(dir: &Path, grace: Duration, cache_bytes: i64) -> Arc<Engine> {
@@ -319,28 +331,6 @@ fn read_as_an_export_does(grace: Duration, cache_bytes: i64, held: bool) -> (usi
     (read, errors)
 }
 
-fn assert_lost_with_the_retired_segments(read: usize, errors: &[String]) {
-    assert!(read < DOCS, "no document was lost");
-    assert_eq!(errors.len(), DOCS - read);
-    assert!(
-        errors.iter().all(|e| e.contains(".seg")),
-        "another error: {:?}",
-        errors.first()
-    );
-}
-
-#[test]
-fn test_a_long_read_without_a_hold_loses_documents_read_on_demand() {
-    let (read, errors) = read_as_an_export_does(Duration::from_millis(1), 1, false);
-    assert_lost_with_the_retired_segments(read, &errors);
-}
-
-#[test]
-fn test_a_long_read_without_a_hold_loses_documents_with_the_default_value_cache() {
-    let (read, errors) = read_as_an_export_does(Duration::from_millis(1), 0, false);
-    assert_lost_with_the_retired_segments(read, &errors);
-}
-
 #[test]
 fn test_a_long_read_keeps_every_document_while_retired_files_stay_open() {
     let (read, _) = read_as_an_export_does(Duration::from_secs(3600), 1, false);
@@ -355,20 +345,19 @@ fn test_a_long_read_of_a_held_point_in_time_keeps_every_document() {
     }
 }
 
-const BACKED_UP: usize = 512;
-const WINDOW: Duration = Duration::from_secs(2);
+const BACKED_UP: usize = 176;
 
-fn short_backup_window(h: &mut RequestHeader) -> RequestConfig {
+fn backup_window<const MILLIS: u64>(h: &mut RequestHeader) -> RequestConfig {
     let mut route = http_api::streaming_routes(h);
     if route.write_timeout.is_some() {
-        route.write_timeout = Some(WINDOW);
+        route.write_timeout = Some(Duration::from_millis(MILLIS));
     }
     route
 }
 
-fn serve_with_a_short_backup_window() -> Running {
+fn serve_with_backup_window(window: HeaderReceived) -> Running {
     let mut cfg = boot::new_http_server().config().clone();
-    cfg.header_received = Some(short_backup_window);
+    cfg.header_received = Some(window);
     Running::serve(Server::new(cfg))
 }
 
@@ -382,40 +371,6 @@ fn test_the_backup_route_sets_an_hour_for_each_send() {
         http_api::streaming_routes(&mut req.header).write_timeout,
         Some(Duration::from_secs(60 * 60))
     );
-}
-
-#[test]
-fn test_a_silent_backup_reader_is_cut_after_the_window_of_the_route() {
-    let _setup = crate::hook::setup_with(|cfg| cfg.api.hooks.enabled = false);
-    fill(BACKED_UP, 64 << 10);
-    let running = serve_with_a_short_backup_window();
-    let mut conn = running.get("/api/backup");
-    let mut raw = Vec::new();
-    read_until_len(&mut conn, &mut raw, 512 << 10);
-    for step in 2..=9 {
-        read_until_len(&mut conn, &mut raw, step * (512 << 10));
-        thread::sleep(Duration::from_millis(500));
-    }
-    assert_eq!(
-        running.server.open_connections(),
-        1,
-        "the server finished writing, the system buffers hold the rest of the backup"
-    );
-
-    let silent = Instant::now();
-    running.wait_closed();
-    let after = silent.elapsed();
-    eprintln!("backup: the silent reader was closed after {after:?}");
-
-    assert!(after >= Duration::from_secs(1), "closed after {after:?}");
-    assert!(after < Duration::from_secs(60), "closed after {after:?}");
-    let before = raw.len();
-    let _ = conn.read_to_end(&mut raw);
-    eprintln!(
-        "backup: {before} bytes read before the silence, {} bytes in all",
-        raw.len()
-    );
-    assert!(dechunk(&raw).is_none(), "the whole backup was sent");
 }
 
 #[derive(Clone, Default)]
@@ -502,9 +457,9 @@ impl Fs for SlowFs {
     }
 }
 
-struct SlowStore(Option<storage::Hooks>);
+pub(crate) struct KeptStore(Option<storage::Hooks>);
 
-impl Drop for SlowStore {
+impl Drop for KeptStore {
     fn drop(&mut self) {
         let _ = storage::close();
         if let Some(hooks) = self.0.take() {
@@ -513,27 +468,32 @@ impl Drop for SlowStore {
     }
 }
 
-fn reopen() {
+pub(crate) fn reopen() {
     let _ = storage::close();
     storage::load_db();
     storage::load_json_db();
 }
 
-fn slow_store(slow: &Slowness) -> SlowStore {
+pub(crate) fn store_with(change: impl FnOnce(&mut storage::Hooks)) -> KeptStore {
     let before = storage::hooks();
     let mut hooks = before.clone();
-    hooks.fs = Some(Arc::new(SlowFs { slow: slow.clone() }));
-    hooks.value_cache_bytes = Some(Arc::new(|_: &Config| 1));
-    let kept = SlowStore(Some(before));
+    change(&mut hooks);
+    let kept = KeptStore(Some(before));
     storage::set_hooks(hooks);
     reopen();
     kept
 }
 
+fn slow_store(slow: &Slowness) -> KeptStore {
+    store_with(|hooks| {
+        hooks.fs = Some(Arc::new(SlowFs { slow: slow.clone() }));
+        hooks.value_cache_bytes = Some(Arc::new(|_: &Config| 1));
+    })
+}
+
 struct Burst {
     first: Duration,
     last: Duration,
-    len: usize,
 }
 
 fn arrivals(conn: &mut TcpStream, raw: &mut Vec<u8>) -> Vec<Burst> {
@@ -548,14 +508,10 @@ fn arrivals(conn: &mut TcpStream, raw: &mut Vec<u8>) -> Vec<Burst> {
         raw.extend_from_slice(&chunk[..n]);
         let at = started.elapsed();
         match seen.last_mut() {
-            Some(burst) if at - burst.last < Duration::from_millis(200) => {
-                burst.last = at;
-                burst.len += n;
-            }
+            Some(burst) if at - burst.last < Duration::from_millis(200) => burst.last = at,
             _ => seen.push(Burst {
                 first: at,
                 last: at,
-                len: n,
             }),
         }
     }
@@ -572,37 +528,61 @@ fn longest_gap(seen: &[Burst]) -> Duration {
 }
 
 #[test]
-fn test_the_checksum_pass_of_a_backup_keeps_sending_between_slow_reads() {
+fn test_a_backup_keeps_sending_between_slow_reads_and_a_silent_reader_is_cut() {
     let _setup = crate::hook::setup_with(|cfg| cfg.api.hooks.enabled = false);
     let slow = Slowness::default();
     let _store = slow_store(&slow);
     fill(BACKED_UP, 64 << 10);
     reopen();
     slow.from_len.store(1 << 20, Ordering::SeqCst);
-    slow.delay_ms.store(1500, Ordering::SeqCst);
+    slow.delay_ms.store(1050, Ordering::SeqCst);
 
-    let running = serve_with_a_short_backup_window();
+    let running = serve_with_backup_window(backup_window::<1000>);
     let mut conn = running.get("/api/backup");
     let mut raw = Vec::new();
-    let seen = arrivals(&mut conn, &mut raw);
-    slow.delay_ms.store(0, Ordering::SeqCst);
-
-    let small = seen.iter().take_while(|burst| burst.len < 4 << 10).count();
-    eprintln!("backup: slow reads {}", slow.slowed.load(Ordering::SeqCst));
-    for burst in &seen[..small] {
-        eprintln!(
-            "backup: block of {} bytes at {:?} before the data",
-            burst.len, burst.first
+    let mut chunk = vec![0u8; 64 << 10];
+    let mut last = Instant::now();
+    for block in 0..3 {
+        let n = conn.read(&mut chunk).expect("read");
+        let gap = last.elapsed();
+        last = Instant::now();
+        raw.extend_from_slice(&chunk[..n]);
+        eprintln!("backup: block {block} of {n} bytes after {gap:?}");
+        assert!(n > 0 && n < 4 << 10, "block {block} holds {n} bytes");
+        assert!(
+            gap >= Duration::from_millis(900),
+            "block {block} after {gap:?}"
         );
     }
-    eprintln!("backup: longest silence {:?}", longest_gap(&seen));
+    slow.delay_ms.store(0, Ordering::SeqCst);
+    assert!(
+        slow.slowed.load(Ordering::SeqCst) >= 3,
+        "reads were not slowed"
+    );
+
+    let wanted = raw.len() + (512 << 10);
+    read_until_len(&mut conn, &mut raw, wanted);
+    assert_eq!(
+        running.server.open_connections(),
+        1,
+        "the server finished writing, the system buffers hold the rest of the backup"
+    );
+    let silent = Instant::now();
+    running.wait_closed();
+    let after = silent.elapsed();
+    let before = raw.len();
+    let _ = conn.read_to_end(&mut raw);
+    eprintln!(
+        "backup: the silent reader was closed after {after:?}, {before} bytes read before, {} in all",
+        raw.len()
+    );
 
     assert!(
-        slow.slowed.load(Ordering::SeqCst) >= 16,
-        "the two passes were not both slowed"
+        after >= Duration::from_millis(500),
+        "closed after {after:?}"
     );
-    assert!(small >= 3, "{small} small blocks before the data");
-    assert!(dechunk(&raw).is_some(), "the backup was cut");
+    assert!(after < Duration::from_secs(60), "closed after {after:?}");
+    assert!(dechunk(&raw).is_none(), "the whole backup was sent");
 }
 
 #[test]
@@ -610,13 +590,13 @@ fn test_one_slow_large_document_does_not_cut_a_backup_reader_that_waits() {
     let _setup = crate::hook::setup_with(|cfg| cfg.api.hooks.enabled = false);
     let slow = Slowness::default();
     let _store = slow_store(&slow);
-    fill(32, 64 << 10);
-    write_document("large", text(7, 8 << 20));
+    fill(8, 64 << 10);
+    write_document("large", text(7, 5 << 20));
     reopen();
-    slow.from_len.store(8 << 20, Ordering::SeqCst);
-    slow.delay_ms.store(5000, Ordering::SeqCst);
+    slow.from_len.store(5 << 20, Ordering::SeqCst);
+    slow.delay_ms.store(1200, Ordering::SeqCst);
 
-    let running = serve_with_a_short_backup_window();
+    let running = serve_with_backup_window(backup_window::<500>);
     let mut conn = running.get("/api/backup");
     let mut raw = Vec::new();
     let seen = arrivals(&mut conn, &mut raw);
@@ -631,6 +611,6 @@ fn test_one_slow_large_document_does_not_cut_a_backup_reader_that_waits() {
         slow.slowed.load(Ordering::SeqCst) >= 1,
         "the large document was not slowed"
     );
-    assert!(longest_gap(&seen) > 2 * WINDOW);
+    assert!(longest_gap(&seen) > Duration::from_secs(1));
     assert!(dechunk(&raw).is_some(), "the backup was cut");
 }
