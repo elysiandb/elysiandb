@@ -441,7 +441,11 @@ A full disk and a failing log disk refuse writes as well (see Degraded cases). D
 
 `GET /api/export` returns the documents of every entity type as `{ "<entity>": [ <document>, ... ] }`, hooks (`_elysiandb_core_hook`) included. `POST /api/import` takes the same format. Its body is limited by `api.import.maxBodyMB`, by default the 4 MB of `server.http.maxRequestBodyMB`: a larger dump is answered `400` with the plain-text body `request body too large`, and nothing is written.
 
-An export keeps the log and page files of its instant until it ends. On an almost full disk, a very long export can therefore cause writes to be refused with `507`. Stopping it frees that space a few minutes later.
+A document stored as `null` is left out of the export. An export started while a restore or an import is running can hold part of the data. If a document cannot be read, the export is cut: the connection is closed before the end of the file and the server logs an error. Only import a file that was received in full.
+
+If a document cannot be read, the export stops there: the connection is closed before the end of the response, although the status was already `200`. Check that the download completed (`curl` exits with a non-zero code) and discard the partial file. The log names the entity and, when it is known, the document. Sending that document again with `POST` and the same `id` replaces it.
+
+An export keeps the log and page files of its instant until it ends. On an almost full disk, a very long export can therefore cause writes to be refused with `507`. Stopping it frees that space a few minutes later, once no other export or backup is running.
 
 **Export and import are not a backup.** They exchange documents, and never include:
 
