@@ -2675,6 +2675,8 @@ The KV API is a minimal interface for basic key–value operations.
 | `GET`    | `/health`                 | Liveness check, no credentials needed |
 | `GET`    | `/ready`                  | Readiness check, no credentials needed |
 
+`PUT` stores the key exactly as it is written in the URL, while `GET` and `DELETE` decode percent-encoded characters first. Use keys that need no encoding: `user:1` works with all three, but a value stored with `PUT /kv/user%3A1` is not found by `GET /kv/user%3A1`.
+
 ### Example
 
 ```bash
