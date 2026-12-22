@@ -1,14 +1,17 @@
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 
+use elysiandb::acl;
 use elysiandb::api;
 use elysiandb::ariane::MAX_REFERENCES;
 use elysiandb::boot;
 use elysiandb::gocompat::json::{self, Map, Value};
 use elysiandb::httpd::{Request, RequestCtx};
 use elysiandb::log;
+use elysiandb::security;
 use elysiandb::storage;
 use elysiandb::transaction;
+use elysiandb::transport;
 
 const PRESENT: &str = r#"{"@entity":"person","id":"p1","name":"Old"}"#;
 const MISSING: &str = r#"{"@entity":"person","id":"p2","name":"Gone"}"#;
@@ -106,9 +109,37 @@ fn request(method: &str, path: &str, body: &str) -> (u16, String) {
     )
 }
 
-fn update(body: &str) {
+fn update(body: &str) -> Map {
     let reply = request("PUT", "/api/team/t1", body);
     assert_eq!(reply.0, 200, "{}", reply.1);
+
+    map(&reply.1)
+}
+
+fn assert_written_again() {
+    assert_eq!(
+        stored("person", "p1"),
+        Some(map(r#"{"id":"p1","name":"Old"}"#))
+    );
+    assert_eq!(
+        stored("person", "p2"),
+        Some(map(r#"{"id":"p2","name":"Gone"}"#))
+    );
+}
+
+fn put_as(username: &str, body: &str) -> u16 {
+    let mut req = Request::new();
+    req.header.set_method("PUT");
+    req.set_request_uri("/api/team/t1");
+    req.set_body(body.as_bytes());
+    let mut ctx = RequestCtx::new();
+    ctx.init(&req, None);
+    ctx.set_user_value(security::USERNAME_KEY, username.as_bytes().to_vec());
+    ctx.set_param("entity", "team");
+    ctx.set_param("id", "t1");
+    transport::http::api::update_by_id_controller(&mut ctx);
+
+    ctx.response.status_code()
 }
 
 fn migrate(properties: &str) {
@@ -208,6 +239,128 @@ fn replacing_a_field_with_links_removes_the_copy() {
 }
 
 #[test]
+fn a_document_sent_back_unchanged_recreates_nothing() {
+    let _s = setup();
+
+    let reply = update(&team("Core", MISSING, PRESENT));
+
+    assert_eq!(reply, map(&team("Core", MISSING, LINK)));
+    assert_team(&team("Core", MISSING, LINK));
+    assert_nothing_recreated();
+}
+
+#[test]
+fn a_field_sent_unchanged_is_answered_as_stored() {
+    let fields = [
+        format!(r#"{{"lead":{MISSING}}}"#),
+        format!(r#"{{"members":[{PRESENT},{MISSING}]}}"#),
+    ];
+    for body in &fields {
+        let _s = setup();
+
+        let reply = update(body);
+
+        assert_eq!(reply, map(&team("Core", MISSING, LINK)), "{body}");
+        assert_nothing_recreated();
+    }
+}
+
+#[test]
+fn a_value_is_unchanged_whatever_its_order_and_spacing() {
+    let _s = setup();
+
+    update(
+        r#"{ "members" : [ {"name":"Old","id":"p1","@entity":"person"} ,
+            { "name" : "Gone" , "@entity":"person","id":"p2"} ],
+          "lead": {"id":"p2","name":"Gone","@entity":"person"} }"#,
+    );
+
+    assert_team(&team("Core", MISSING, LINK));
+    assert_nothing_recreated();
+}
+
+#[test]
+fn a_field_sent_twice_recreates_nothing() {
+    let _s = setup();
+    let body = format!(r#"{{"lead":{MISSING}}}"#);
+
+    update(&body);
+    update(&body);
+
+    assert_team(&team("Core", MISSING, LINK));
+    assert_nothing_recreated();
+}
+
+#[test]
+fn the_same_document_sent_twice_writes_its_documents_again() {
+    let _s = setup();
+    let body = team("Core", MISSING, PRESENT);
+    update(&body);
+    assert_nothing_recreated();
+
+    update(&body);
+
+    assert_written_again();
+}
+
+#[test]
+fn a_changed_list_element_writes_the_whole_list() {
+    let _s = setup();
+
+    update(&format!(
+        r#"{{"members":[{PRESENT},{{"@entity":"person","id":"p2","name":"Back"}}]}}"#
+    ));
+
+    assert_eq!(
+        stored("person", "p1"),
+        Some(map(r#"{"id":"p1","name":"Old"}"#))
+    );
+    assert_eq!(
+        stored("person", "p2"),
+        Some(map(r#"{"id":"p2","name":"Back"}"#))
+    );
+}
+
+#[test]
+fn a_post_with_an_existing_id_writes_its_documents() {
+    let _s = setup();
+
+    let reply = request("POST", "/api/team", &team("Core", MISSING, PRESENT));
+
+    assert_eq!(reply.0, 200, "{}", reply.1);
+    assert_written_again();
+}
+
+#[test]
+fn an_unchanged_document_still_needs_the_rights() {
+    let _s = crate::hook::setup_with(|cfg| {
+        cfg.api.hooks.enabled = false;
+        cfg.api.schema.enabled = false;
+        cfg.security.authentication.enabled = true;
+        cfg.security.authentication.mode = "user".to_string();
+    });
+    write("person", r#"{"id":"p1","name":"New"}"#);
+    let doc = format!(r#"{{"id":"t1","_elysiandb_core_username":"carol","lead":{PRESENT}}}"#);
+    seed("team", "t1", &doc);
+    let mut permissions = acl::new_permissions();
+    permissions[acl::Permission::OwningUpdate as usize] = true;
+    let owner = acl::Acl {
+        username: b"carol".to_vec(),
+        entity: b"team".to_vec(),
+        permissions,
+    };
+    api::write_entity(acl::ACL_ENTITY.as_bytes(), &mut owner.to_data_map());
+
+    assert_eq!(put_as("dave", &doc), 403);
+    assert_eq!(put_as("carol", &doc), 403);
+    assert_eq!(stored("team", "t1"), Some(map(&doc)));
+    assert_eq!(
+        stored("person", "p1"),
+        Some(map(r#"{"id":"p1","name":"New"}"#))
+    );
+}
+
+#[test]
 fn a_changed_copy_is_written() {
     let _s = setup();
 
@@ -247,17 +400,22 @@ fn a_document_created_by_the_same_update_counts_as_present() {
 
 #[test]
 fn the_simulation_and_the_write_give_the_same_document() {
-    let _s = setup();
-    let mut simulation = api::WriteSimulation::new(
-        Box::new(api::get_entity_schema),
-        Box::new(api::read_entity_by_id),
-    );
-    assert!(simulation.update(b"team", b"t1", &map(r#"{"name":"X"}"#)));
-    let simulated = simulation.read(b"team", b"t1");
+    for body in [
+        r#"{"name":"X"}"#.to_string(),
+        team("Core", MISSING, PRESENT),
+    ] {
+        let _s = setup();
+        let mut simulation = api::WriteSimulation::new(
+            Box::new(api::get_entity_schema),
+            Box::new(api::read_entity_by_id),
+        );
+        assert!(simulation.update(b"team", b"t1", &map(&body)));
+        let simulated = simulation.read(b"team", b"t1");
 
-    update(r#"{"name":"X"}"#);
+        update(&body);
 
-    assert_eq!(simulated, stored("team", "t1"));
+        assert_eq!(simulated, stored("team", "t1"), "{body}");
+    }
 }
 
 #[test]

@@ -62,10 +62,11 @@ impl<'a> WriteSimulation<'a> {
         };
 
         let mut sent = deep_copy_map(updates);
+        sent.retain(|key, value| existing.get(key) != Some(value));
         self.write_sub_entities(entity, &mut sent);
         let mut merged = deep_copy_map(&existing);
-        relink_copies(&mut merged, |entity, id| self.read(entity, id).is_some());
         merged.extend(sent);
+        relink_copies(&mut merged, |entity, id| self.read(entity, id).is_some());
         merged.insert("id".to_string(), Value::String(utf8::decode_string(id)));
         self.store(entity, id, merged);
 

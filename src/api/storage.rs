@@ -1116,9 +1116,10 @@ fn update_entity_by_id_tx(
     let mut existing = tx.read(entity, id)?;
 
     let mut sent = deep_copy_document(updated);
+    sent.retain(|key, value| existing.get(key) != Some(value));
     write_sub_entities(tx, entity, &mut sent, owner);
-    relink_readable_copies(tx, &mut existing);
     existing.extend(sent);
+    relink_readable_copies(tx, &mut existing);
     existing.insert("id".to_string(), Value::String(text_of(id)));
 
     persist_entity(tx, entity, &existing, &ByteFields::id(id));
