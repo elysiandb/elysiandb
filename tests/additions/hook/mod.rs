@@ -3,6 +3,7 @@ mod chain;
 mod corpus;
 mod deep;
 mod partition;
+mod query_results;
 
 use std::sync::Arc;
 
