@@ -613,25 +613,28 @@ fn write_entity_tx_as(
 }
 
 fn write_sub_entities(tx: &mut Tx<'_>, entity: &[u8], data: &mut Map, owner: Option<&[u8]>) {
-    let subs = extract_sub_entities(entity, data);
-    for mut sub in subs {
-        let sub_entity = match sub.remove("@entity").as_ref() {
-            Some(Value::String(s)) => s.clone(),
-            _ => String::new(),
-        };
-        let id = string_field(&sub, "id").to_vec();
-        let existing = tx.read(sub_entity.as_bytes(), &id);
-        let fields = sub_entity_owner_fields(&mut sub, existing.is_some(), owner);
-        let mut merged = merge_with_existing(sub, existing);
-        write_entity_tx_as(
-            tx,
-            sub_entity.as_bytes(),
-            &mut merged,
-            false,
-            &fields,
-            owner,
-        );
+    for sub in extract_sub_entities(entity, data) {
+        write_sub_entity(tx, sub, owner);
     }
+}
+
+fn write_sub_entity(tx: &mut Tx<'_>, mut sub: Map, owner: Option<&[u8]>) -> Vec<ValidationError> {
+    let sub_entity = match sub.remove("@entity").as_ref() {
+        Some(Value::String(s)) => s.clone(),
+        _ => String::new(),
+    };
+    let id = string_field(&sub, "id").to_vec();
+    let existing = tx.read(sub_entity.as_bytes(), &id);
+    let fields = sub_entity_owner_fields(&mut sub, existing.is_some(), owner);
+    let mut merged = merge_with_existing(sub, existing);
+    write_entity_tx_as(
+        tx,
+        sub_entity.as_bytes(),
+        &mut merged,
+        false,
+        &fields,
+        owner,
+    )
 }
 
 fn sub_entity_owner_fields(sub: &mut Map, exists: bool, owner: Option<&[u8]>) -> ByteFields {

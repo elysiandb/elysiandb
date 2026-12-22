@@ -47,7 +47,7 @@ pub use query::{
     stream_query_guarded,
 };
 pub use references::{batch_end, import_reference_rejections, reference_limit};
-pub use relationship::{extract_sub_entities, merge_with_existing};
+pub use relationship::{extract_sub_entities, merge_with_existing, relink_copies};
 pub use search_raw::{lowered_search_pattern, search_matches_bytes};
 pub use simulation::{
     EntityLoader, SchemaLoader, WriteSimulation, nested_entity_types, nested_entity_types_of_map,

@@ -148,17 +148,48 @@ pub fn extract_sub_entities(_entity: &[u8], data: &mut Map) -> Vec<Map> {
     }
 }
 
-fn extract_id_and_check_fields(val: &Map) -> (String, bool) {
-    let mut cur_id = String::new();
-    if let Some(Value::String(s)) = val.get("id")
-        && !s.is_empty()
-    {
-        cur_id = s.clone();
-    } else if let Some(Value::String(s)) = val.get("@id")
-        && !s.is_empty()
-    {
-        cur_id = s.clone();
+fn explicit_id(val: &Map) -> Option<&str> {
+    ["id", "@id"]
+        .into_iter()
+        .find_map(|key| match val.get(key) {
+            Some(Value::String(s)) if !s.is_empty() => Some(s.as_str()),
+            _ => None,
+        })
+}
+
+pub fn relink_copies(data: &mut Map) {
+    let mut stack: Vec<&mut Value> = data.values_mut().collect();
+    while let Some(value) = stack.pop() {
+        if let Some(replacement) = as_link(value) {
+            if let Some(replacement) = replacement {
+                *value = replacement;
+            }
+            continue;
+        }
+
+        match value {
+            Value::Object(map) => stack.extend(map.values_mut()),
+            Value::Array(items) => stack.extend(
+                items
+                    .iter_mut()
+                    .filter(|item| matches!(item, Value::Object(_))),
+            ),
+            _ => {}
+        }
     }
+}
+
+fn as_link(value: &Value) -> Option<Option<Value>> {
+    let Value::Object(map) = value else {
+        return None;
+    };
+    let name = sub_entity_name(map)?;
+
+    Some(explicit_id(map).map(|id| link(&name, id)))
+}
+
+fn extract_id_and_check_fields(val: &Map) -> (String, bool) {
+    let mut cur_id = explicit_id(val).unwrap_or_default().to_string();
 
     let real_fields = val
         .keys()
