@@ -1485,4 +1485,15 @@ fn a_replaced_field_written_through_a_link_fails_after_the_first_document() {
         assert_stored("node", "c1", updated);
         assert_stored("node", "c2", untouched);
     }
+
+    assert_ok(set("node", r#"{"meta":"text"}"#));
+    let reply = set("node", r#"{"parent.meta.x":1}"#);
+
+    assert_eq!(reply.0, 500, "{}", reply.1);
+    assert_stored("node", "c1", updated);
+    assert_stored(
+        "node",
+        "c2",
+        r#"{"id":"c2","meta":"text","parent":{"@entity":"node","id":"c1"}}"#,
+    );
 }
