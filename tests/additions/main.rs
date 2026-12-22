@@ -22,6 +22,7 @@ mod checks;
 mod clients;
 mod commit;
 mod crash_recovery_limits;
+mod delete_requests;
 mod dir_sync;
 mod entity_lock;
 mod expiring_keys;
