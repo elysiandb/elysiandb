@@ -55,6 +55,10 @@ pub(crate) fn unix_now() -> i64 {
     }
 }
 
+pub(crate) fn has_expired(expires_at: i64, now: i64) -> bool {
+    expires_at > 0 && now >= expires_at
+}
+
 impl KvStore {
     pub(crate) fn new(shards: i64) -> KvStore {
         let mut n: i64 = 1;
@@ -238,7 +242,7 @@ impl Engine {
     }
 
     pub fn kv_put(&self, key: &[u8], value: &[u8], expires_at: i64) -> Result<(), BoxError> {
-        let ticket = self.kv_put_ticket(key, value, expires_at)?;
+        let ticket = self.kv_put_ticket(key, value, expires_at, false)?;
         self.wait_durable(&ticket)
     }
 
@@ -246,7 +250,8 @@ impl Engine {
         &self,
         key: &[u8],
         value: &[u8],
-        expires_at: i64,
+        mut expires_at: i64,
+        keep_ttl: bool,
     ) -> Result<journal::Ticket, BoxError> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(Box::new(Error::Closed));
@@ -257,6 +262,13 @@ impl Engine {
         }
 
         let mut sh = self.kv.shard(key).write();
+        if keep_ttl
+            && let Some(old) = sh.get(key)
+            && old.expires_at > 0
+            && !has_expired(old.expires_at, unix_now())
+        {
+            expires_at = old.expires_at;
+        }
         let mut recs = vec![Record {
             kind: journal::KIND_KV_PUT,
             key: key.to_vec(),
@@ -287,6 +299,10 @@ impl Engine {
     pub fn kv_delete(&self, key: &[u8]) -> bool {
         self.kv_delete_kind(key, journal::KIND_KV_DELETE, 0)
             .unwrap_or(false)
+    }
+
+    pub(crate) fn kv_delete_expired(&self, key: &[u8], expires_at: i64) {
+        let _ = self.kv_delete_kind(key, journal::KIND_KV_EXPIRE, expires_at);
     }
 
     fn kv_delete_kind(&self, key: &[u8], kind: Kind, only_if_expires_at: i64) -> Option<bool> {

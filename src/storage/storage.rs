@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwapOption;
 
-use crate::ariane::{self, Engine};
+use crate::ariane::{self, Engine, has_expired};
 use crate::configuration::{Config, normalized};
 use crate::globals;
 use crate::gocompat::errors::{self, BoxError};
@@ -468,14 +468,14 @@ pub fn get_by_wildcard_key_with_limit(pattern: &[u8], limit: i64) -> BTreeMap<Ve
     };
 
     let now = Time::now().unix();
-    let mut expired: Vec<Vec<u8>> = Vec::new();
+    let mut expired: Vec<(Vec<u8>, i64)> = Vec::new();
     e.kv_match(pattern, limit, |key| {
         let Some((value, exp)) = e.kv_get(key) else {
             return true;
         };
 
-        if exp > 0 && now >= exp {
-            expired.push(key.to_vec());
+        if has_expired(exp, now) {
+            expired.push((key.to_vec(), exp));
             return true;
         }
 
@@ -484,8 +484,8 @@ pub fn get_by_wildcard_key_with_limit(pattern: &[u8], limit: i64) -> BTreeMap<Ve
         true
     });
 
-    for key in &expired {
-        delete_expired_key(key);
+    for (key, exp) in &expired {
+        delete_expired_key(&e, key, *exp);
     }
 
     out
@@ -566,7 +566,7 @@ fn store_key_value(
 fn stage_key_value(
     key: &[u8],
     value: &[u8],
-    mut expires_at: i64,
+    expires_at: i64,
     keep_ttl: bool,
 ) -> Result<Option<KeyWrite>, BoxError> {
     if globals::is_api_key(key) {
@@ -577,11 +577,7 @@ fn stage_key_value(
         return Err(errors::new("storage is not open"));
     };
 
-    if keep_ttl && let Some(exp) = e.kv_expiration(key) {
-        expires_at = exp;
-    }
-
-    let ticket = e.kv_put_ticket(key, value, expires_at)?;
+    let ticket = e.kv_put_ticket(key, value, expires_at, keep_ttl)?;
     Ok(Some(KeyWrite { engine: e, ticket }))
 }
 
@@ -653,30 +649,34 @@ pub fn get_key_expiration(key: &[u8]) -> Option<i64> {
 }
 
 pub fn key_has_expired(key: &[u8]) -> bool {
-    let Some(exp) = get_key_expiration(key) else {
-        return false;
-    };
-
-    Time::now().unix() >= exp
+    get_key_expiration(key).is_some_and(|exp| has_expired(exp, Time::now().unix()))
 }
 
 pub fn drop_expired_key(key: &[u8]) -> bool {
-    if !key_has_expired(key) {
+    let Some(e) = CURRENT.load_full() else {
+        return false;
+    };
+    let Some(exp) = e.kv_expiration(key) else {
+        return false;
+    };
+    if !has_expired(exp, Time::now().unix()) {
         return false;
     }
 
-    delete_expired_key(key);
+    delete_expired_key(&e, key, exp);
 
     true
 }
 
-fn delete_expired_key(key: &[u8]) {
+fn delete_expired_key(e: &Engine, key: &[u8], expires_at: i64) {
     let hook = HOOKS.read().expired_key_read.clone();
     if let Some(hook) = hook {
         hook(key);
     }
 
-    delete_by_key(key);
+    if !globals::is_api_key(key) {
+        e.kv_delete_expired(key, expires_at);
+    }
 }
 
 pub fn clean_expirated_keys(now: i64) {
