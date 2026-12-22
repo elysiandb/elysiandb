@@ -669,7 +669,7 @@ fn entity_type_message(entity: &[u8], suffix: &[u8]) -> Vec<u8> {
     msg
 }
 
-pub fn create_entity_type(entity: &[u8]) -> Result<(), BoxError> {
+pub fn check_new_entity_type(entity: &[u8]) -> Result<(), BoxError> {
     if entity_type_exists(entity) {
         return Err(errors::new_bytes(entity_type_message(
             entity,
@@ -677,6 +677,11 @@ pub fn create_entity_type(entity: &[u8]) -> Result<(), BoxError> {
         )));
     }
 
+    Ok(())
+}
+
+pub fn create_entity_type(entity: &[u8]) -> Result<(), BoxError> {
+    check_new_entity_type(entity)?;
     add_entity_type(entity);
 
     Ok(())
