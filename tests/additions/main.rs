@@ -45,6 +45,7 @@ mod references;
 mod relocation;
 mod repair_log;
 mod repair_pages;
+mod replaced_documents;
 mod request_bodies;
 mod restore;
 mod restricted_walk;
