@@ -313,7 +313,7 @@ Use them as follows:
 
 * the Docker `HEALTHCHECK` and the Kubernetes `startupProbe` and `livenessProbe`: `/health`;
 * load balancers and the Kubernetes `readinessProbe`: `/ready`. A load balancer never uses `/health`;
-* supervision and alerts: `/monitoring/status`, `/metrics` and the critical problems.
+* supervision and alerts: `/monitoring/overview`, `/metrics` and the critical problems.
 
 While the log is replayed at startup, the HTTP server is not listening yet: neither route answers, and a probe gets a refused connection rather than a `503`. The replay lasts as long as the log written since the last checkpoint (see Crash recovery limits). The `HEALTHCHECK` of the image gives a container 6 minutes (`--start-period=6m`) before failed probes count; give a Kubernetes `startupProbe` the same room.
 
