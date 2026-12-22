@@ -57,9 +57,8 @@ pub struct Tx<'e> {
 
 const INFERRED_SCHEMA_START: &[u8] = br#"{"fields":{"#;
 
-fn is_rebuilt_by_the_next_write(entity: &[u8], value: &[u8], err: &json::Error) -> bool {
-    entity == SCHEMA_ENTITY.as_bytes()
-        && value.starts_with(INFERRED_SCHEMA_START)
+pub fn is_too_deep_inferred_schema(value: &[u8], err: &json::Error) -> bool {
+    value.starts_with(INFERRED_SCHEMA_START)
         && err
             .syntax()
             .is_some_and(|err| matches!(err.reason, SyntaxReason::NestingTooDeep))
@@ -661,9 +660,10 @@ impl<'e> Tx<'e> {
             None => &self.ops[self.overlay[&key]].value,
         };
         let decoded = decode_map(value);
+        let is_schema = entity == SCHEMA_ENTITY.as_bytes();
         let rebuilt = decoded
             .as_ref()
-            .is_err_and(|err| is_rebuilt_by_the_next_write(entity, value, err));
+            .is_err_and(|err| is_schema && is_too_deep_inferred_schema(value, err));
         let doc = match decoded {
             Ok(m) => m.map(Arc::new),
             Err(err) => {
@@ -690,9 +690,10 @@ impl<'e> Tx<'e> {
     pub fn read(&mut self, entity: &[u8], id: &[u8]) -> Option<Map> {
         let b = self.read_bytes(entity, id)?;
         let decoded = decode_map(&b);
+        let is_schema = entity == SCHEMA_ENTITY.as_bytes();
         let rebuilt = decoded
             .as_ref()
-            .is_err_and(|err| is_rebuilt_by_the_next_write(entity, &b, err));
+            .is_err_and(|err| is_schema && is_too_deep_inferred_schema(&b, err));
         match decoded {
             Ok(m) => m,
             Err(err) => {

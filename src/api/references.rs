@@ -176,7 +176,7 @@ impl ImportCheck {
         {
             return None;
         }
-        let merged = schema::merge_analyzed_schema(entity, current.as_ref(), doc);
+        let merged = schema::merge_analyzed_schema(entity, current.as_ref(), doc)?;
         if current.as_ref() == Some(&merged) {
             return None;
         }

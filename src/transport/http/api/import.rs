@@ -104,7 +104,7 @@ pub fn import_controller(ctx: &mut RequestCtx) {
             "import done",
             kv![
                 "entity_types" => dump.len(),
-                "entities" => count_documents(&dump),
+                "entities" => count_documents(&dump) - rejected.len(),
                 "rejected" => rejected.len(),
                 "duration_ms" => log::since(start),
             ],

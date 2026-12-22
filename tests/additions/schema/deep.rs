@@ -106,14 +106,8 @@ fn run() {
 
     let analyzed = schema::analyze_entity_schema(b"deep", &doc);
     let merged = schema::merge_analyzed_schema(b"deep", Some(&analyzed), &doc);
-    if merged != analyzed {
-        panic!("merging a document into its own schema must not change it");
-    }
-
-    let encoded = json::marshal(&analyzed).unwrap_or_else(|e| panic!("{e}"));
-    let merged_encoded = json::marshal(&merged).unwrap_or_else(|e| panic!("{e}"));
-    if encoded != merged_encoded {
-        panic!("the encoded schemas differ");
+    if merged.is_some() {
+        panic!("a schema this deep must not be recorded");
     }
 
     let fields = schema::map_to_fields(sub_map(&analyzed, "fields"));
