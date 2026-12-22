@@ -1216,6 +1216,8 @@ curl -X POST http://localhost:8089/api/book \
 
 ElysianDB provides two complementary schema systems: **automatic inference** and **manual strict schemas**, both now supporting **required fields**.
 
+If your application forwards data from its own users to ElysianDB, check it first: accept only the fields and types you expect, and reject everything else. ElysianDB does not know what each of your users is allowed to set.
+
 ---
 
 ## 1. Automatic Schema Inference
