@@ -92,6 +92,23 @@ impl StdError for IncompleteRestoreError {
     }
 }
 
+#[derive(Debug)]
+pub struct UnfinishedRestoreError {
+    pub err: BoxError,
+}
+
+impl fmt::Display for UnfinishedRestoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the restore did not finish, run it again: {}", self.err)
+    }
+}
+
+impl StdError for UnfinishedRestoreError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        Some(self.err.as_ref())
+    }
+}
+
 pub(super) fn invalid_archive(reason: String) -> BoxError {
     Box::new(ArchiveError { reason })
 }
