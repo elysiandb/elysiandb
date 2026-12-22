@@ -25,7 +25,6 @@ use super::include::{apply_includes_with, extract_auto_includes, merge_includes}
 use super::plan::{ListQuery, plan};
 use super::references::{batch_end, reference_count};
 use super::relationship::{extract_sub_entities, merge_with_existing, relink_copies};
-use super::simulation::nested_entity_types_of_map;
 use super::unreadable::report_unreadable;
 
 pub const CORE_ENTITY_TYPE_PREFIX: &str = "_elysiandb_core_";
@@ -504,14 +503,26 @@ fn read_schema_for_import(tx: &mut Tx<'_>, entity: &[u8]) {
     }
 }
 
-fn check_import_schemas<T: ImportItem>(data: &BTreeMap<Vec<u8>, Vec<T>>) -> bool {
+fn check_import_reads<T: ImportItem>(data: &BTreeMap<Vec<u8>, Vec<T>>) -> bool {
     let mut entities: BTreeSet<Vec<u8>> = data.keys().cloned().collect();
-    for item in data.values().flatten().filter_map(ImportItem::document) {
-        entities.extend(nested_entity_types_of_map(item));
+    let mut kept: BTreeSet<(Vec<u8>, Vec<u8>)> = BTreeSet::new();
+    for (entity, items) in data {
+        for item in items.iter().filter_map(ImportItem::document) {
+            for sub in extract_sub_entities(entity, &mut deep_copy_document(item)) {
+                let name = string_field(&sub, "@entity").to_vec();
+                if !data.contains_key(&name) || name > *entity {
+                    kept.insert((name.clone(), string_field(&sub, "id").to_vec()));
+                }
+                entities.insert(name);
+            }
+        }
     }
     let result = update(|tx| {
         for entity in &entities {
             read_schema_for_import(tx, entity);
+        }
+        for (entity, id) in &kept {
+            tx.read(entity, id);
         }
         Ok(())
     });
@@ -1262,13 +1273,25 @@ fn unwritten_rejection<T: ImportItem>(
 }
 
 pub fn import_all<T: ImportItem>(data: &mut BTreeMap<Vec<u8>, Vec<T>>) -> Vec<ImportRejection> {
-    try_import_all(data).unwrap_or_default()
+    if let Some(rejections) = try_import_all(data) {
+        return rejections;
+    }
+
+    let mut rejections = Vec::new();
+    for (entity, items) in data.iter() {
+        for (index, item) in items.iter().enumerate() {
+            let message = "Error processing request";
+            rejections.push(unwritten_rejection(entity, index, item, message));
+        }
+    }
+
+    rejections
 }
 
 pub fn try_import_all<T: ImportItem>(
     data: &mut BTreeMap<Vec<u8>, Vec<T>>,
 ) -> Option<Vec<ImportRejection>> {
-    if !check_import_schemas(data) {
+    if !check_import_reads(data) {
         return None;
     }
 
