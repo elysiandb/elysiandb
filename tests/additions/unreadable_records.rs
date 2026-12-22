@@ -11,10 +11,12 @@ use elysiandb::ariane;
 use elysiandb::boot;
 use elysiandb::durable::{DirEntry, File, Fs, FsError, OpenFlags, OsFs};
 use elysiandb::gocompat::json::{self, Map};
-use elysiandb::httpd::{Request, RequestCtx};
+use elysiandb::httpd::{Request, RequestCtx, handler};
+use elysiandb::httprouter::Router;
 use elysiandb::log;
 use elysiandb::security::{self, BasicUser, Role};
 use elysiandb::storage;
+use elysiandb::transport::http::api::destroy_controller;
 
 use crate::tempdir::TempDir;
 
@@ -612,6 +614,30 @@ fn deleting_a_type_removes_the_rights_of_an_unreadable_account() {
 
     assert!(deleted.0 < 300, "{deleted:?}");
     assert!(!acl_of("carol", "thing"));
+}
+
+#[test]
+fn a_type_deletion_that_fails_answers_an_error() {
+    let f = Failing::start("");
+    write("thing", r#"{"id":"t1","n":1}"#);
+    f.reads_fail();
+
+    let mut router = Router::new();
+    router.handle("DELETE", "/api/{entity}", handler(destroy_controller));
+    let mut req = Request::new();
+    req.header.set_method("DELETE");
+    req.set_request_uri("/api/thing");
+    let mut ctx = RequestCtx::new();
+    ctx.init(&req, None);
+    router.handler(&mut ctx);
+
+    assert_eq!(ctx.response.status_code(), 500);
+    assert_eq!(
+        ctx.response.body(),
+        br#"{"error":"Error processing request"}"#
+    );
+    f.reads_work();
+    assert!(bytes("thing", "t1").is_some());
 }
 
 #[test]

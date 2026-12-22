@@ -823,7 +823,7 @@ fn save_manual_schema(
         Ok(())
     });
     let saved = result.is_ok();
-    log_write_error("write", schema_entity(), result);
+    log_write_error("write", entity, result);
     if taken {
         return Err(type_taken(entity));
     }
