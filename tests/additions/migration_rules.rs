@@ -1275,6 +1275,7 @@ impl Drop for Stop<'_> {
 }
 
 fn against_a_writer(
+    conflicts_of_the_writer: i64,
     change: impl Fn(&Engine) + Sync,
     request: impl FnOnce() -> (u16, String),
 ) -> (u16, String) {
@@ -1285,13 +1286,13 @@ fn against_a_writer(
 
     let reply = thread::scope(|scope| {
         let _stop = Stop(&stop);
-        scope.spawn(|| {
+        let writer = scope.spawn(|| {
             while !stop.load(Ordering::SeqCst) {
                 change(&e);
                 started.store(true, Ordering::SeqCst);
             }
         });
-        while !started.load(Ordering::SeqCst) {
+        while !started.load(Ordering::SeqCst) && !writer.is_finished() {
             thread::yield_now();
         }
 
@@ -1299,7 +1300,7 @@ fn against_a_writer(
     });
 
     assert!(
-        e.stats().conflicts > before,
+        e.stats().conflicts > before + conflicts_of_the_writer,
         "the request met no concurrent write"
     );
 
@@ -1315,6 +1316,7 @@ fn a_retried_migration_creates_one_document() {
     let memo = map(r#"{"id":"m1"}"#);
 
     let reply = against_a_writer(
+        0,
         |e| {
             e.update(|tx| tx.put(b"memo", b"m1", &memo)).expect("write");
         },
@@ -1337,15 +1339,19 @@ fn a_linked_document_changed_during_a_migration_gets_both_changes() {
     let visits = AtomicI64::new(0);
 
     let reply = against_a_writer(
+        1,
         |e| {
-            let next = visits.load(Ordering::SeqCst) + 1;
             e.update(|tx| {
                 let mut person = tx.read(b"person", b"p1").expect("p1");
-                person.insert("visits".to_string(), Value::Number(next as f64));
+                let Some(Value::Number(seen)) = person.get("visits") else {
+                    panic!("p1 has no visits: {person:?}");
+                };
+                let next = Value::Number(seen + 1.0);
+                person.insert("visits".to_string(), next);
                 tx.put(b"person", b"p1", &person)
             })
             .expect("write");
-            visits.store(next, Ordering::SeqCst);
+            visits.fetch_add(1, Ordering::SeqCst);
         },
         || set("memo", &format!(r#"{{"author.bio":"{bio}"}}"#)),
     );
