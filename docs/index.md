@@ -1463,7 +1463,7 @@ A path can go through a link: `{ "set": [{ "author.name": "X" }] }` changes the 
 
 ### What a migration guarantees
 
-A migration is not all or nothing. Each document is migrated in its own transaction, and writes made by other requests during the migration are kept. The whole body is checked on every document before anything is written. A path and its value that would make a document deeper than 10000 levels are refused with `400`. If an error happens later, the documents already migrated stay migrated. Documents created while an operation runs may not be migrated. A document deleted and created again during the migration may be migrated. The migration stops at the first write that the database refuses.
+A migration is not all or nothing. Each document is migrated in its own transaction, and writes made by other requests during the migration are kept. The whole body is checked on every document before anything is written. A path and its value that would make a document deeper than 10000 levels are refused with `400`. If a migration fails or is interrupted, some documents may already be updated: send the same request again. Documents created while an operation runs may not be migrated. A document deleted and created again during the migration may be migrated. The migration stops at the first write that the database refuses.
 
 Running the same request again once the cause of a failure is fixed is safe, except for a value that creates a nested document without an `id`: each run creates another one.
 
