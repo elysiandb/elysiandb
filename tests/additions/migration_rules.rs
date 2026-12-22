@@ -1,0 +1,561 @@
+use std::io::{self, Write};
+use std::sync::{Arc, Mutex};
+
+use elysiandb::api;
+use elysiandb::boot;
+use elysiandb::gocompat::json::{self, Map, Value};
+use elysiandb::httpd::{Request, RequestCtx};
+use elysiandb::log;
+use elysiandb::storage;
+
+fn map(text: &str) -> Map {
+    let mut m = Map::new();
+    json::unmarshal(text.as_bytes(), &mut m).unwrap_or_else(|e| panic!("{text}: {e}"));
+    m
+}
+
+fn setup() -> crate::hook::Setup {
+    crate::hook::setup_with(|cfg| {
+        cfg.api.hooks.enabled = false;
+        cfg.api.schema.enabled = true;
+    })
+}
+
+fn write(entity: &str, text: &str) {
+    assert!(api::write_entity(entity.as_bytes(), &mut map(text)).is_empty());
+}
+
+fn seed(entity: &str, id: &str, text: &str) {
+    let doc = map(text);
+    storage::engine()
+        .expect("the store is open")
+        .update(|tx| tx.put(entity.as_bytes(), id.as_bytes(), &doc))
+        .unwrap_or_else(|err| panic!("cannot seed {entity}/{id}: {err}"));
+}
+
+fn damage(entity: &str, id: &str) {
+    storage::engine()
+        .expect("the store is open")
+        .update(|tx| {
+            tx.put_bytes(
+                entity.as_bytes(),
+                id.as_bytes(),
+                b"{broken".to_vec(),
+                Some(map(&format!(r#"{{"id":"{id}"}}"#))),
+            )
+        })
+        .unwrap_or_else(|err| panic!("cannot damage {entity}/{id}: {err}"));
+}
+
+fn stored(entity: &str, id: &str) -> Option<Map> {
+    api::read_entity_by_id(entity.as_bytes(), id.as_bytes())
+}
+
+fn assert_stored(entity: &str, id: &str, expected: &str) {
+    assert_eq!(stored(entity, id), Some(map(expected)), "{entity}/{id}");
+}
+
+fn count(entity: &str) -> usize {
+    api::count_entities(entity.as_bytes())
+}
+
+fn migrate(entity: &str, body: &str) -> (u16, String) {
+    let h = boot::new_http_handler(boot::new_router());
+    let mut req = Request::new();
+    req.header.set_method("POST");
+    req.set_request_uri(&format!("/api/{entity}/migrate"));
+    req.header.set_content_type("application/json");
+    req.set_body(body.as_bytes());
+    let mut ctx = RequestCtx::new();
+    ctx.init(&req, None);
+    h(&mut ctx);
+
+    (
+        ctx.response.status_code(),
+        String::from_utf8_lossy(ctx.response.body()).into_owned(),
+    )
+}
+
+fn set(entity: &str, properties: &str) -> (u16, String) {
+    migrate(entity, &format!(r#"[{{"set":[{properties}]}}]"#))
+}
+
+fn assert_ok(reply: (u16, String)) {
+    assert_eq!(reply.0, 200, "{}", reply.1);
+}
+
+fn refused(message: &str) -> (u16, String) {
+    let quoted =
+        String::from_utf8(json::marshal(&message.to_string()).expect("encode")).expect("utf-8");
+    (
+        400,
+        format!(
+            r#"{{"error" : {}}}"#,
+            quoted
+                .replace("\\u003c", "<")
+                .replace("\\u003e", ">")
+                .replace("\\u0026", "&")
+        ),
+    )
+}
+
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl Captured {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap_or_else(|e| e.into_inner())).into_owned()
+    }
+}
+
+impl Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct RestoreLog;
+
+impl Drop for RestoreLog {
+    fn drop(&mut self) {
+        log::set_output(None, false);
+    }
+}
+
+fn capture_log() -> (Captured, RestoreLog) {
+    let captured = Captured::default();
+    let _ = log::configure(&log::Options::default());
+    log::set_output(Some(Box::new(captured.clone())), false);
+    (captured, RestoreLog)
+}
+
+fn library() {
+    write("job", r#"{"id":"j1","title":"Dev","level":1}"#);
+    write(
+        "author",
+        r#"{"id":"a1","name":"Ann","address":{"city":"Paris","zip":"75"},"job":{"@entity":"job","id":"j1"}}"#,
+    );
+    write(
+        "book",
+        r#"{"id":"b1","author":{"@entity":"author","id":"a1"},"editor":{"@entity":"author","id":"a1"},"meta":{"id":"m"}}"#,
+    );
+}
+
+const BOOK: &str = r#"{"id":"b1","author":{"@entity":"author","id":"a1"},"editor":{"@entity":"author","id":"a1"},"meta":{"id":"m"}}"#;
+
+#[test]
+fn a_path_through_links_changes_only_the_field_it_names() {
+    let _s = setup();
+    library();
+
+    assert_ok(set(
+        "book",
+        r#"{"author.address.city":"Lyon","editor.name":"A."}"#,
+    ));
+    assert_ok(set("book", r#"{"author.job.title":"Lead","meta.id":"n"}"#));
+
+    assert_stored(
+        "author",
+        "a1",
+        r#"{"id":"a1","name":"A.","address":{"city":"Lyon","zip":"75"},"job":{"@entity":"job","id":"j1"}}"#,
+    );
+    assert_stored("job", "j1", r#"{"id":"j1","title":"Lead","level":1}"#);
+    assert_stored("book", "b1", &BOOK.replace(r#""id":"m""#, r#""id":"n""#));
+}
+
+#[test]
+fn the_same_path_set_twice_keeps_the_last_value() {
+    let _s = setup();
+    library();
+
+    assert_ok(migrate(
+        "book",
+        r#"[{"set":[{"author.name":"X"},{"author.name":"Y"}]}]"#,
+    ));
+
+    assert_eq!(
+        stored("author", "a1").and_then(|m| m.get("name").cloned()),
+        Some(Value::String("Y".to_string()))
+    );
+}
+
+#[test]
+fn id_and_entity_paths_are_refused_before_anything_is_written() {
+    let _s = setup();
+    library();
+
+    for (path, message) in [
+        (
+            "id",
+            r#"cannot set "id": the id of a document cannot be changed"#,
+        ),
+        (
+            "id.x",
+            r#"cannot set "id.x": the id of a document cannot be changed"#,
+        ),
+        (
+            "author.@entity",
+            r#"cannot set "author.@entity": a link must be replaced as a whole"#,
+        ),
+        (
+            "author.id",
+            r#"cannot set "author.id": a link must be replaced as a whole"#,
+        ),
+        (
+            "author.@id",
+            r#"cannot set "author.@id": a link must be replaced as a whole"#,
+        ),
+        (
+            "author._elysiandb_core_username",
+            r#"cannot set "author._elysiandb_core_username": the owner of a linked document cannot be changed"#,
+        ),
+    ] {
+        let body = format!(r#"[{{"set":[{{"title":"T"}},{{"{path}":"z"}}]}}]"#);
+        let reply = migrate("book", &body);
+        let want = refused(&format!("Migration failed: {message}"));
+        assert_eq!(reply, want, "{path}");
+        assert_stored("book", "b1", BOOK);
+    }
+}
+
+#[test]
+fn an_owner_in_a_linked_object_is_refused() {
+    let _s = setup();
+    library();
+
+    for value in [
+        r#"{"@entity":"author","id":"a1","_elysiandb_core_username":"z"}"#,
+        r#"{"@entity":"author","id":"a1","_elysiandb_core_username":null}"#,
+        r#"[{"@entity":"author","id":"a2","friend":{"@entity":"author","id":"a3","_elysiandb_core_username":"z"}}]"#,
+    ] {
+        let reply = set("book", &format!(r#"{{"author":{value}}}"#));
+        assert_eq!(
+            reply,
+            refused(
+                r#"Migration failed: cannot set "author": the owner of a linked document cannot be changed"#
+            ),
+            "{value}"
+        );
+        assert_stored("book", "b1", BOOK);
+    }
+
+    assert_ok(set("book", r#"{"meta":{"_elysiandb_core_username":"z"}}"#));
+    assert_ok(set("book", r#"{"_elysiandb_core_username":"z"}"#));
+}
+
+#[test]
+fn a_core_entity_is_refused_wherever_it_is() {
+    let _s = setup();
+    library();
+    write("account", r#"{"id":"k1","email":"a@b"}"#);
+    write(
+        "author",
+        r#"{"id":"a3","name":"C","account":{"@entity":"account","id":"k1"}}"#,
+    );
+    seed(
+        "author",
+        "a2",
+        r#"{"id":"a2","name":"B","account":{"@entity":"_elysiandb_core_user","id":"admin"}}"#,
+    );
+    write(
+        "book",
+        r#"{"id":"b2","author":{"@entity":"author","id":"a3"}}"#,
+    );
+    write(
+        "book",
+        r#"{"id":"b3","author":{"@entity":"author","id":"a2"}}"#,
+    );
+    let forbidden = (
+        403,
+        r#"{"error":"core entities cannot be accessed through the generic entity routes"}"#
+            .to_string(),
+    );
+
+    for value in [
+        r#"{"@entity":"_elysiandb_core_user","id":"admin"}"#,
+        r#"[{"x":{"@entity":"_elysiandb_core_acl","id":"z"}}]"#,
+        r#"[[{"@entity":"_elysiandb_core_user","id":"admin"}]]"#,
+    ] {
+        assert_eq!(set("book", &format!(r#"{{"c":{value}}}"#)), forbidden);
+    }
+
+    assert_eq!(set("book", r#"{"author.account.email":"x"}"#), forbidden);
+    assert_stored("account", "k1", r#"{"id":"k1","email":"a@b"}"#);
+    assert_stored("book", "b1", BOOK);
+
+    let reply = set(
+        "book",
+        r#"{"owner.@entity":"_elysiandb_core_user","owner.id":"admin"}"#,
+    );
+    assert_eq!(reply.0, 400, "{}", reply.1);
+}
+
+#[test]
+fn a_manual_schema_of_a_linked_document_is_applied_to_what_is_set() {
+    let _s = setup();
+    library();
+    seed("author", "a1", r#"{"id":"a1","address":{"city":"Paris"}}"#);
+    api::update_entity_schema(
+        b"author",
+        &map(
+            r#"{"name":{"type":"string","required":true},"age":{"type":"number"},"address":{"type":"object","fields":{"city":{"type":"string"}}}}"#,
+        ),
+    );
+
+    let reply = set("book", r#"{"author.name":5}"#);
+    assert_eq!(
+        reply,
+        (
+            400,
+            r#"[{"Field":"author.name","Message":"expected type string but got number"}]"#
+                .to_string()
+        )
+    );
+    assert_stored("author", "a1", r#"{"id":"a1","address":{"city":"Paris"}}"#);
+
+    assert_ok(set("book", r#"{"author.age":3,"author.name":"Ann"}"#));
+    assert_stored(
+        "author",
+        "a1",
+        r#"{"id":"a1","name":"Ann","age":3,"address":{"city":"Paris"}}"#,
+    );
+}
+
+#[test]
+fn a_missing_linked_document_is_skipped_with_one_warning() {
+    let _s = setup();
+    library();
+    api::delete_entity_by_id(b"author", b"a1");
+    write(
+        "book",
+        r#"{"id":"b2","author":{"@entity":"author","id":"a1"}}"#,
+    );
+    let (captured, _restore) = capture_log();
+
+    assert_ok(set("book", r#"{"author.name":"X","editor.city":"P"}"#));
+
+    assert_eq!(stored("author", "a1"), None);
+    assert_stored("book", "b1", BOOK);
+    let text = captured.text();
+    let warnings: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("migration skipped dead links"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{text}");
+    assert!(warnings[0].contains("entity=book"), "{text}");
+    assert!(warnings[0].contains("paths=3"), "{text}");
+}
+
+#[test]
+fn a_document_reached_by_two_paths_gets_both_values() {
+    let _s = setup();
+    library();
+
+    assert_ok(set(
+        "book",
+        r#"{"author.name":"X","editor.address.city":"P"}"#,
+    ));
+
+    assert_stored(
+        "author",
+        "a1",
+        r#"{"id":"a1","name":"X","address":{"city":"P","zip":"75"},"job":{"@entity":"job","id":"j1"}}"#,
+    );
+}
+
+#[test]
+fn a_link_to_the_document_itself_keeps_both_values() {
+    let _s = setup();
+    write(
+        "node",
+        r#"{"id":"n1","color":"blue","parent":{"@entity":"node","id":"n1"}}"#,
+    );
+
+    assert_ok(set("node", r#"{"color":"red","parent.size":5}"#));
+
+    assert_stored(
+        "node",
+        "n1",
+        r#"{"id":"n1","color":"red","size":5,"parent":{"@entity":"node","id":"n1"}}"#,
+    );
+}
+
+#[test]
+fn a_document_created_by_an_operation_is_seen_by_the_next() {
+    let _s = setup();
+    write("node", r#"{"id":"n1"}"#);
+
+    assert_ok(migrate(
+        "node",
+        r#"[{"set":[{"child":{"@entity":"node","id":"n2","size":1}},{"color":"red"}]}]"#,
+    ));
+
+    let child = stored("node", "n2").expect("n2");
+    assert_eq!(child.get("color"), Some(&Value::String("red".to_string())));
+}
+
+#[test]
+fn an_operation_writes_to_the_document_the_previous_one_linked() {
+    let _s = setup();
+    write("person", r#"{"id":"p1","name":"old"}"#);
+    write("person", r#"{"id":"p9","name":"nine"}"#);
+    write(
+        "node",
+        r#"{"id":"c1","owner":{"@entity":"person","id":"p1"}}"#,
+    );
+    write(
+        "node",
+        r#"{"id":"c2","parent":{"@entity":"node","id":"c1"}}"#,
+    );
+
+    assert_ok(migrate(
+        "node",
+        r#"[{"set":[{"owner":{"@entity":"person","id":"p9"}},{"parent.owner.name":"X"}]}]"#,
+    ));
+
+    assert_stored("person", "p1", r#"{"id":"p1","name":"old"}"#);
+    assert_stored("person", "p9", r#"{"id":"p9","name":"X"}"#);
+}
+
+#[test]
+fn a_whole_link_is_set_without_reading_its_document() {
+    let _s = setup();
+    library();
+
+    assert_ok(set(
+        "book",
+        r#"{"author":{"@entity":"author","id":"nobody"}}"#,
+    ));
+    assert_eq!(stored("author", "nobody"), None);
+
+    assert_ok(set(
+        "book",
+        r#"{"editor":{"@entity":"author","id":"a1","nick":"A"}}"#,
+    ));
+    let author = stored("author", "a1").expect("a1");
+    assert_eq!(author.get("nick"), Some(&Value::String("A".to_string())));
+    assert_eq!(author.get("name"), Some(&Value::String("Ann".to_string())));
+}
+
+#[test]
+fn a_whole_object_without_an_id_creates_one_document_per_run() {
+    let _s = setup();
+    library();
+    write("book", r#"{"id":"b2"}"#);
+    let posed = r#"{"label":{"@entity":"label","name":"x"}}"#;
+
+    assert_ok(set("book", posed));
+    assert_eq!(count("label"), 2);
+    assert_ok(set("book", posed));
+    assert_eq!(count("label"), 4);
+
+    let named = r#"{"shelf":{"@entity":"shelf","id":"s1","name":"x"}}"#;
+    assert_ok(set("book", named));
+    assert_ok(set("book", named));
+    assert_eq!(count("shelf"), 1);
+}
+
+#[test]
+fn an_unreadable_document_fails_the_whole_request() {
+    for (entity, id, properties) in [
+        ("book", "b2", r#"{"color":"red"}"#),
+        ("author", "a2", r#"{"author.name":"X"}"#),
+        (
+            "author",
+            "a2",
+            r#"{"reader":{"@entity":"author","id":"a2","n":1}}"#,
+        ),
+    ] {
+        let _s = setup();
+        library();
+        write("author", r#"{"id":"a2","name":"B"}"#);
+        write(
+            "book",
+            r#"{"id":"b2","author":{"@entity":"author","id":"a2"}}"#,
+        );
+        damage(entity, id);
+        let (captured, _restore) = capture_log();
+
+        let reply = set("book", properties);
+
+        assert_eq!(
+            reply,
+            (500, r#"{"error":"Error processing request"}"#.to_string()),
+            "{entity}/{id}"
+        );
+        assert_stored("book", "b1", BOOK);
+        assert!(
+            captured
+                .text()
+                .contains(&format!("document {id} of {entity}")),
+            "{}",
+            captured.text()
+        );
+    }
+}
+
+#[test]
+fn a_long_path_gives_a_short_answer_and_one_log_line() {
+    let _s = setup();
+    library();
+    let long = "k".repeat(5000);
+    let path = format!("{long}\\n\\\"q.@entity");
+    let (captured, _restore) = capture_log();
+
+    let reply = set("book", &format!(r#"{{"{path}":1}}"#));
+
+    assert_eq!(reply.0, 400, "{}", reply.1);
+    assert!(reply.1.len() < 400, "{}", reply.1.len());
+    let decoded = map(&reply.1);
+    assert!(decoded.contains_key("error"), "{}", reply.1);
+    let text = captured.text();
+    assert!(
+        text.lines()
+            .filter(|l| l.contains("migration failed"))
+            .count()
+            == 1,
+        "{text}"
+    );
+}
+
+#[test]
+fn a_nested_array_is_left_alone() {
+    let _s = setup();
+    library();
+    seed(
+        "book",
+        "b1",
+        r#"{"id":"b1","grid":[[{"@entity":"author","id":"p9","name":"Z"}]]}"#,
+    );
+
+    assert_ok(set("book", r#"{"title":"T"}"#));
+
+    assert_stored(
+        "book",
+        "b1",
+        r#"{"id":"b1","title":"T","grid":[[{"@entity":"author","id":"p9","name":"Z"}]]}"#,
+    );
+    assert_eq!(stored("author", "p9"), None);
+}
+
+#[test]
+fn a_path_that_meets_a_value_changes_nothing() {
+    let _s = setup();
+    library();
+
+    assert_ok(migrate("book", r#"[{"set":[{"a":{}},{"a.b":1}]}]"#));
+    let before = stored("book", "b1");
+
+    let reply = migrate("book", r#"[{"set":[{"meta":"text"},{"meta.b":1}]}]"#);
+
+    assert_eq!(reply.0, 500, "{}", reply.1);
+    assert_eq!(stored("book", "b1"), before);
+}
