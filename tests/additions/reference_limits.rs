@@ -1239,11 +1239,23 @@ fn test_import_checks_nested_entities_of_an_entity_it_replaces() {
 fn import_refused(dump: &mut BTreeMap<Vec<u8>, Vec<Map>>) -> bool {
     api::take_write_failure();
     let rejected = api::import_all(dump);
-    assert!(rejected.is_empty(), "{rejected:?}");
-    matches!(
+    let refused = matches!(
         api::take_write_failure(),
         Some(WriteFailure::ReferencePathTooLong | WriteFailure::TooManyReferences)
-    )
+    );
+    assert_eq!(!rejected.is_empty(), refused, "{rejected:?}");
+    for rejection in &rejected {
+        let messages: Vec<&str> = rejection
+            .errors
+            .iter()
+            .map(|e| e.message.as_str())
+            .collect();
+        assert!(
+            messages == ["reference path too long"] || messages == ["too many references"],
+            "{rejected:?}"
+        );
+    }
+    refused
 }
 
 const SCHEMA_CASE: &str = "a nested entity that breaks a manual schema, then another one";

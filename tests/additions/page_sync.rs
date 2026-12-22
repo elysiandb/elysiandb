@@ -18,6 +18,8 @@ use crate::tempdir::TempDir;
 
 const GUARD: Duration = Duration::from_secs(90);
 
+type LogPause = (Vec<u8>, Box<dyn FnOnce() + Send>);
+
 #[derive(Default)]
 struct FailingSyncState {
     unsynced: Mutex<HashMap<PathBuf, Vec<(u64, usize)>>>,
@@ -25,6 +27,9 @@ struct FailingSyncState {
     fail_writes: AtomicUsize,
     sync_failures: AtomicUsize,
     fail_log_writes: AtomicBool,
+    disk_full_marker: Mutex<Option<Vec<u8>>>,
+    log_disk_full: AtomicBool,
+    log_pause: Mutex<Option<LogPause>>,
 }
 
 #[derive(Clone)]
@@ -53,8 +58,58 @@ impl FailingSyncFs {
         self.st.fail_log_writes.store(on, Ordering::SeqCst);
     }
 
+    pub(crate) fn fill_log_disk_at(&self, marker: &str) {
+        *self
+            .st
+            .disk_full_marker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(marker.as_bytes().to_vec());
+    }
+
+    pub(crate) fn free_log_disk(&self) {
+        *self
+            .st
+            .disk_full_marker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        self.st.log_disk_full.store(false, Ordering::SeqCst);
+    }
+
+    pub(crate) fn before_log_write_of(&self, marker: &str, run: impl FnOnce() + Send + 'static) {
+        *self.st.log_pause.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((marker.as_bytes().to_vec(), Box::new(run)));
+    }
+
     pub(crate) fn sync_failures(&self) -> usize {
         self.st.sync_failures.load(Ordering::SeqCst)
+    }
+}
+
+fn contains(buf: &[u8], marker: &[u8]) -> bool {
+    buf.windows(marker.len()).any(|w| w == marker)
+}
+
+impl FailingSyncState {
+    fn pause_log_write(&self, buf: &[u8]) {
+        let due = self
+            .log_pause
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_if(|(marker, _)| contains(buf, marker));
+        if let Some((_, run)) = due {
+            run();
+        }
+    }
+
+    fn fills_log_disk(&self, buf: &[u8]) -> bool {
+        let marker = self
+            .disk_full_marker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if marker.as_ref().is_some_and(|m| contains(buf, m)) {
+            self.log_disk_full.store(true, Ordering::SeqCst);
+        }
+        self.log_disk_full.load(Ordering::SeqCst)
     }
 }
 
@@ -115,9 +170,21 @@ impl File for FailingSyncFile {
     }
 
     fn write_at(&self, buf: &[u8], off: u64) -> (usize, Option<FsError>) {
-        if self.path.extension().is_some_and(|x| x == "seg")
-            && self.st.fail_log_writes.load(Ordering::SeqCst)
-        {
+        let is_log = self.path.extension().is_some_and(|x| x == "seg");
+        if is_log {
+            self.st.pause_log_write(buf);
+        }
+        if is_log && self.st.fills_log_disk(buf) {
+            return (
+                0,
+                Some(FsError::new(
+                    "write",
+                    &self.path,
+                    io::Error::from_raw_os_error(libc::ENOSPC),
+                )),
+            );
+        }
+        if is_log && self.st.fail_log_writes.load(Ordering::SeqCst) {
             return (
                 0,
                 Some(FsError::new(
@@ -187,7 +254,7 @@ impl File for FailingSyncFile {
 }
 
 #[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
+pub(crate) struct Captured(Arc<Mutex<Vec<u8>>>);
 
 impl Write for Captured {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -204,14 +271,14 @@ impl Write for Captured {
 }
 
 impl Captured {
-    fn count(&self, needle: &str) -> usize {
+    pub(crate) fn count(&self, needle: &str) -> usize {
         String::from_utf8_lossy(&self.0.lock().unwrap_or_else(|e| e.into_inner()))
             .matches(needle)
             .count()
     }
 }
 
-struct RestoreLog;
+pub(crate) struct RestoreLog;
 
 impl Drop for RestoreLog {
     fn drop(&mut self) {
@@ -220,7 +287,7 @@ impl Drop for RestoreLog {
     }
 }
 
-fn capture_log() -> (Captured, RestoreLog) {
+pub(crate) fn capture_log() -> (Captured, RestoreLog) {
     let captured = Captured::default();
     let _ = log::configure(&log::Options::default());
     log::set_output(Some(Box::new(captured.clone())), false);
