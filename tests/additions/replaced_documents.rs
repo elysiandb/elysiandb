@@ -17,11 +17,11 @@ fn post(body: &str) -> u16 {
     ctx.response.status_code()
 }
 
-fn assert_stored(id: &str, expected: &str) {
+fn assert_stored(entity: &str, id: &str, expected: &str) {
     let mut wanted = Map::new();
     json::unmarshal(expected.as_bytes(), &mut wanted).expect("json");
     assert_eq!(
-        api::read_entity_by_id(b"book", id.as_bytes()),
+        api::read_entity_by_id(entity.as_bytes(), id.as_bytes()),
         Some(wanted),
         "{id}"
     );
@@ -40,13 +40,25 @@ fn creating_a_document_with_a_used_id_replaces_it() {
     );
 
     assert_eq!(post(r#"{"id":"b1","year":1966}"#), 200);
-    assert_stored("b1", r#"{"id":"b1","year":1966}"#);
+    assert_stored("book", "b1", r#"{"id":"b1","year":1966}"#);
 
     assert_eq!(
         post(r#"[{"id":"b2","title":"Valis"},{"id":"b3","title":"Emma"}]"#),
         200
     );
-    assert_stored("b2", r#"{"id":"b2","title":"Valis"}"#);
-    assert_stored("b3", r#"{"id":"b3","title":"Emma"}"#);
+    assert_stored("book", "b2", r#"{"id":"b2","title":"Valis"}"#);
+    assert_stored("book", "b3", r#"{"id":"b3","title":"Emma"}"#);
     assert_eq!(api::count_entities(b"book"), 3);
+
+    let first = r#"{"id":"b1","by":{"@entity":"person","id":"p1","name":"Ann","city":"Oslo"}}"#;
+    assert_eq!(post(first), 200);
+    let second = r#"{"id":"b1","by":{"@entity":"person","id":"p1","name":"Bob"}}"#;
+    assert_eq!(post(second), 200);
+
+    assert_stored(
+        "book",
+        "b1",
+        r#"{"id":"b1","by":{"@entity":"person","id":"p1"}}"#,
+    );
+    assert_stored("person", "p1", r#"{"id":"p1","name":"Bob","city":"Oslo"}"#);
 }

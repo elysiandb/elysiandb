@@ -416,6 +416,8 @@ An update never creates a document. The target is checked before schema validati
 [[], [{ "Field": "a", "Message": "expected type string but got number" }]]
 ```
 
+A POST with the id of an existing document replaces the whole document. A nested document with `@entity` is merged into the stored one instead.
+
 The write errors below apply to a list as a whole: none of its items is written or, in the case described under the table, all of them are applied.
 
 ### Write errors
