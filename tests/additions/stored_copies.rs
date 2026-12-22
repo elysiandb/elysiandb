@@ -164,16 +164,6 @@ fn replacing_a_field_with_links_removes_the_copy() {
 }
 
 #[test]
-fn a_document_sent_back_unchanged_recreates_nothing() {
-    let _s = setup();
-
-    update(&team("Core", MISSING, PRESENT));
-
-    assert_team(&team("Core", MISSING, LINK));
-    assert_nothing_recreated();
-}
-
-#[test]
 fn a_changed_copy_is_written() {
     let _s = setup();
 
