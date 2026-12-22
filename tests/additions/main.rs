@@ -28,6 +28,7 @@ mod fill;
 mod hook;
 mod http_hook;
 mod ids;
+mod import_failures;
 mod journal;
 mod limits;
 mod nested_writes;
