@@ -12,6 +12,7 @@
         "updating": "更新中...",
         "error": "错误：{message}",
         "unknownError": "未知错误",
+        "unmanageableName": "无法通过界面管理该名称：未做任何更改。文档中说明了此限制。",
         "username": "用户名",
         "password": "密码",
         "role": "角色",

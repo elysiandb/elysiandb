@@ -4,12 +4,12 @@ import { ToastContext } from "../../contexts/ToastContext.js";
 export function ToastProvider({ children }) {
     const [toasts, setToasts] = useState([]);
 
-    const show = useCallback((type, message) => {
+    const show = useCallback((type, message, duration = 3000) => {
         const id = Math.random().toString(36).slice(2);
         setToasts(t => [...t, { id, type, message }]);
         setTimeout(() => {
             setToasts(t => t.filter(x => x.id !== id));
-        }, 3000);
+        }, duration);
     }, []);
 
     return (

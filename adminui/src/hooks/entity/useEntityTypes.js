@@ -1,11 +1,15 @@
-import {useCallback, useState} from "react";
+import {useCallback, useRef, useState} from "react";
 import {apiFetch} from "../../utils/api";
+import { apiAddress } from "../../utils/address.js";
+import { useNameRefusal } from "../notification/useNameRefusal.js";
 
 export function useEntityTypes() {
     const [list, setList] = useState([]);
     const [entityTypeData, setEntityTypeData] = useState(null);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
+    const refused = useNameRefusal();
+    const latestOne = useRef(0);
 
     const loadAll = useCallback(() => {
         setLoading(true);
@@ -35,20 +39,27 @@ export function useEntityTypes() {
             });
     }, []);
 
-    const loadOne = useCallback((entityType) => {
+    const loadOne = useCallback(async (entityType) => {
+        const request = ++latestOne.current;
         setLoading(true);
 
-        apiFetch("/api/" + entityType + "/schema")
-            .then((response) => {
+        try {
+            const response = await apiFetch(apiAddress(entityType, "schema"));
+            if (request === latestOne.current) {
                 setEntityTypeData(response);
-
+            }
+        } catch (err) {
+            if (request !== latestOne.current) {
+                return;
+            }
+            refused(err);
+            setError(err);
+        } finally {
+            if (request === latestOne.current) {
                 setLoading(false);
-            })
-            .catch((err) => {
-                setError(err);
-                setLoading(false);
-            });
-    }, []);
+            }
+        }
+    }, [refused]);
 
     return { list, loading, error, loadAll, loadAllNames, loadOne, entityTypeData };
 }

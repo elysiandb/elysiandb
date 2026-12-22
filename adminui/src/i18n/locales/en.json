@@ -12,6 +12,7 @@
         "updating": "Updating...",
         "error": "Error: {message}",
         "unknownError": "Unknown error",
+        "unmanageableName": "This name cannot be managed from the interface: nothing was changed. The documentation explains this limit.",
         "username": "Username",
         "password": "Password",
         "role": "Role",
