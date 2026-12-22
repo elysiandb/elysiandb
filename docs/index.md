@@ -395,7 +395,7 @@ Core entity types (`_elysiandb_core_*`, which hold users, ACLs, hooks and schema
 
 The `_elysiandb_core_*` entity types (users with their password hashes, ACLs, hooks and schemas) are managed by ElysianDB itself. They cannot be read or written through the generic routes (`/api/<entity>...`, `POST /api/query` and the transaction routes), whatever the authentication mode: these requests return `403`. Use the dedicated endpoints instead (User Management, ACL and Hooks APIs).
 
-The same applies to nested objects: a create, update or transactional write whose payload contains `"@entity": "_elysiandb_core_..."` at any depth is rejected with `403`, and `includes` never resolve a link to a core entity.
+The same applies to nested objects: a create, update, migration or transactional write whose payload contains `"@entity": "_elysiandb_core_..."` at any depth is rejected with `403`, and `includes` never resolve a link to a core entity.
 
 ### Partial Updates
 
@@ -1438,6 +1438,23 @@ curl -X POST http://localhost:8089/api/accounts/migrate \
 
 ElysianDB automatically traverses the JSON hierarchy, creating intermediate maps if needed, and updates nested fields like `profile.city` for every record.
 
+### Links in a migration
+
+A path can go through a link: `{ "set": [{ "author.name": "X" }] }` changes the `name` of the linked author and keeps its other fields. The document that holds the link is not changed. A path cannot go through a list.
+
+* When the linked document does not exist, nothing is written for that path. The migration still answers `200` and logs one `WARN` with the entity and the number of paths skipped.
+* To change a link, replace it as a whole: `{ "set": [{ "author": { "@entity": "author", "id": "p2" } }] }`. The linked document is not read or changed, and does not have to exist. Other fields in the object are written to the linked document, as in a nested write.
+* `id`, any `@entity` segment, and `id` or `@id` on a link are refused with `400`. A field named `id` in an ordinary object, such as `meta.id`, can be set.
+* The owner of a linked document cannot be changed: `_elysiandb_core_username` through a link, or in an object with `@entity`, is refused with `400`.
+* A value or a link that targets a core entity is refused with `403`.
+* A value that does not match the manual schema of a linked document is refused with `400`. The document that is migrated is not checked against its own manual schema.
+
+### What a migration guarantees
+
+A migration is not all or nothing. Each document is migrated in its own transaction, and writes made by other requests during the migration are kept. The whole body is checked on every document before anything is written. If an error happens later, the documents already migrated stay migrated. Documents created while an operation runs may not be migrated. A document deleted and created again during the migration may be migrated. The migration stops at the first write that the database refuses.
+
+Running the same request again once the cause of a failure is fixed is safe, except for a value that creates a nested document without an `id`: each run creates another one.
+
 ### Expected Response
 
 ```json
@@ -1510,6 +1527,8 @@ ElysianDB automatically assigns IDs when missing and replaces nested objects wit
 ```
 
 This mechanism also works recursively and supports **arrays of sub-entities**, allowing a document to include multiple nested or shared linked entities.
+
+An update only writes the nested documents that its body contains. A body read with `includes` and sent back contains the linked documents, so it writes them too: send only the fields to change.
 
 ### Query Parameters
 
