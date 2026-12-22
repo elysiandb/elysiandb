@@ -15,6 +15,7 @@ pub mod search_raw;
 pub mod simulation;
 pub mod sort;
 pub mod storage;
+mod unreadable;
 
 pub use backup::{iterate_entities, iterate_snapshot, restore_entities, restore_raw_entities};
 pub use field::{
@@ -58,12 +59,13 @@ pub use storage::{
     WriteFailure, add_entity_type, apply_filters_to_list, commit_batch, count_all_entities,
     count_entities, count_entities_per_type, create_entity_type, delete_all, delete_all_entities,
     delete_entity_by_id, delete_entity_documents, delete_entity_type, dump_all, encode_document,
-    entity_exists, entity_type_exists, get_entity_schema, get_list_of_ids, import_all,
+    entity_exists, entity_ids, entity_type_exists, get_entity_schema, get_list_of_ids, import_all,
     is_core_entity_type, list_entities, list_entities_guarded, list_entity_types,
     list_public_entity_types, new_import_rejection, note_write_failure, paginate,
-    read_entity_by_id, read_entity_bytes_by_id, take_write_failure, update_entity_by_id,
-    update_entity_by_id_as, update_entity_schema, update_list_of_entities,
+    read_entity_by_id, read_entity_bytes_by_id, take_write_failure, try_delete_all_entities,
+    update_entity_by_id, update_entity_by_id_as, update_entity_schema, update_list_of_entities,
     update_list_of_entities_as, validate_import, write_entity, write_entity_bytes,
     write_entity_bytes_as, write_list_of_entities, write_list_of_entities_bytes,
     write_list_of_entities_bytes_as,
 };
+pub use unreadable::{Report, UnreadableReports, forget_unreadable_reports, report_unreadable};

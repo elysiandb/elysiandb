@@ -25,6 +25,7 @@ use super::include::{apply_includes_with, extract_auto_includes, merge_includes}
 use super::plan::{ListQuery, plan};
 use super::references::{batch_end, reference_count};
 use super::relationship::{extract_sub_entities, merge_with_existing};
+use super::unreadable::report_unreadable;
 
 pub const CORE_ENTITY_TYPE_PREFIX: &str = "_elysiandb_core_";
 
@@ -211,6 +212,9 @@ pub fn note_write_failure(err: &BoxError) -> bool {
     let Some(failure) = failure_of(err) else {
         return false;
     };
+    if let Some(document) = errors::find::<ariane::Unreadable>(err.as_ref()) {
+        report_unreadable(document);
+    }
 
     WRITE_FAILURE.with(|f| {
         if f.get().is_none() {
@@ -231,6 +235,9 @@ pub(crate) fn log_write_error(op: &str, entity: &[u8], err: Result<(), BoxError>
     }
 
     note_write_failure(&err);
+    if failure_of(&err) == Some(WriteFailure::Unreadable) {
+        return;
+    }
     if refuses_references(&err) && op != "import" {
         return;
     }
@@ -414,6 +421,18 @@ pub fn delete_entity_by_id(entity: &[u8], id: &[u8]) {
             Ok(())
         }),
     );
+}
+
+pub fn entity_ids(entity: &[u8]) -> Vec<Vec<u8>> {
+    let mut ids = Vec::new();
+    if let Some(engine) = db() {
+        engine.snapshot(entity).ascend(0, |doc| {
+            ids.push(doc.id().into_owned());
+            true
+        });
+    }
+
+    ids
 }
 
 pub fn entity_exists(entity: &[u8], id: &[u8]) -> bool {
@@ -828,14 +847,18 @@ fn delete_all_entities_tx(tx: &mut Tx<'_>, entity: &[u8]) {
 }
 
 pub fn delete_all_entities(entity: &[u8]) {
-    log_write_error(
-        "delete_all",
-        entity,
-        update(|tx| {
-            delete_all_entities_tx(tx, entity);
-            Ok(())
-        }),
-    );
+    try_delete_all_entities(entity);
+}
+
+pub fn try_delete_all_entities(entity: &[u8]) -> bool {
+    let result = update(|tx| {
+        delete_all_entities_tx(tx, entity);
+        Ok(())
+    });
+    let deleted = result.is_ok();
+    log_write_error("delete_all", entity, result);
+
+    deleted
 }
 
 pub fn delete_all() {

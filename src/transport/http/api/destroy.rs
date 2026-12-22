@@ -17,8 +17,9 @@ pub fn destroy_controller(ctx: &mut RequestCtx) {
         return;
     }
 
-    engine::delete_all_entities(&entity);
-    let _ = acl::delete_acl_for_entity_type(&entity);
+    if engine::try_delete_all_entities(&entity) {
+        let _ = acl::delete_acl_for_entity_type(&entity);
+    }
     observe::audit(
         ctx,
         "entities destroyed",

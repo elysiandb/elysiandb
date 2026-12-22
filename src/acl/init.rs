@@ -396,14 +396,8 @@ pub fn delete_user_acls(username: &[u8]) -> Result<(), AclError> {
 }
 
 pub fn delete_acl_for_entity_type(entity: &[u8]) -> Result<(), AclError> {
-    let users = security::list_basic_users().map_err(|e| AclError(e.message()))?;
-
-    for user in &users {
-        let Some(username) = string_of(user, "username") else {
-            continue;
-        };
-
-        let id = get_acl_entity_id(username.as_bytes(), entity);
+    for username in engine::entity_ids(security::USER_ENTITY.as_bytes()) {
+        let id = get_acl_entity_id(&username, entity);
         if engine::entity_exists(ACL_ENTITY.as_bytes(), &id) {
             engine::delete_entity_by_id(ACL_ENTITY.as_bytes(), &id);
         }

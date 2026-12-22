@@ -15,6 +15,7 @@ use crate::sync::MutexGuard;
 use super::engine::{ENGINE_LOG, Engine, Error, WRITE_FAILURES};
 use super::entity::{DocRef, Entity, EntityState, Prepared, decode_doc, decode_map};
 use super::indexkey::{RefPath, limited_document_refs, unique_document_refs};
+use super::unreadable::Unreadable;
 use super::warm::{Warm, WarmDoc};
 
 const OPTIMISTIC_ATTEMPTS: usize = 8;
@@ -23,27 +24,6 @@ const MAX_SEQ: u64 = u32::MAX as u64 - SEQ_RESERVE;
 pub const FAILED_WRITE_WAIT: Duration = Duration::from_secs(2);
 const RETRY_FIRST: Duration = Duration::from_millis(20);
 const RETRY_MAX: Duration = Duration::from_secs(1);
-
-#[derive(Debug)]
-pub struct Unreadable {
-    entity: Vec<u8>,
-    id: Vec<u8>,
-    cause: String,
-}
-
-impl fmt::Display for Unreadable {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "cannot read the document {} of {}: {}",
-            String::from_utf8_lossy(&self.id),
-            String::from_utf8_lossy(&self.entity),
-            self.cause
-        )
-    }
-}
-
-impl std::error::Error for Unreadable {}
 
 struct TxOp {
     kind: Kind,
@@ -862,11 +842,11 @@ impl<'e> Tx<'e> {
     }
 
     fn fail_read(&mut self, entity: &[u8], id: &[u8], cause: &dyn fmt::Display) {
-        self.fail(Box::new(Unreadable {
-            entity: entity.to_vec(),
-            id: id.to_vec(),
-            cause: cause.to_string(),
-        }));
+        if self.e.is_closed() {
+            self.fail(Box::new(Error::Closed));
+            return;
+        }
+        self.fail(Box::new(Unreadable::new(entity, id, cause)));
     }
 
     pub fn fail(&mut self, err: BoxError) {

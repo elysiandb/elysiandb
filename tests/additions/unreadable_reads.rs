@@ -2,9 +2,11 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use elysiandb::api::{self, BatchOperation, ByteFields, WriteFailure};
+use elysiandb::acl;
+use elysiandb::api::{self, BatchOperation, ByteFields, Report, WriteFailure};
+use elysiandb::ariane;
 use elysiandb::boot;
 use elysiandb::durable::{DirEntry, File, Fs, FsError, OpenFlags, OsFs};
 use elysiandb::gocompat::json::{self, Map};
@@ -12,6 +14,8 @@ use elysiandb::httpd::{Request, RequestCtx};
 use elysiandb::log;
 use elysiandb::security::{self, BasicUser, Role};
 use elysiandb::storage;
+
+use crate::tempdir::TempDir;
 
 const BROKEN: &[u8] = b"{broken";
 const FAILED: &str = r#"{"error":"Error processing request"}"#;
@@ -449,4 +453,219 @@ fn a_commit_over_an_unreadable_document_answers_500() {
     assert_failed(send("POST", &format!("/api/tx/{id}/commit"), ""));
 
     assert_eq!(bytes("book", "b1").as_deref(), Some(BROKEN));
+}
+
+#[test]
+fn a_damaged_document_is_reported_once_a_minute() {
+    let _s = setup();
+    write("person", r#"{"id":"p1","name":"Ann"}"#);
+    damage("person", "p1");
+    api::forget_unreadable_reports();
+    let (captured, _restore) = capture_log();
+
+    let body = r#"{"id":"b1","author":{"@entity":"person","id":"p1","name":"Bob"}}"#;
+    assert_failed(send("POST", "/api/book", body));
+    assert_failed(send("POST", "/api/book", body));
+
+    let text = captured.text();
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("a stored document cannot be read"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{text}");
+    assert!(lines[0].contains("entity=person id=p1 err="), "{text}");
+    assert!(!text.contains("write failed"), "{text}");
+}
+
+#[test]
+fn reports_are_limited_in_time_and_number() {
+    let start = Instant::now();
+    let mut reports = api::UnreadableReports::new();
+    assert_eq!(
+        reports.note(start, b"e", b"1"),
+        Report::Document { suppressed: 0 }
+    );
+    assert_eq!(reports.note(start, b"e", b"1"), Report::Silent);
+    assert_eq!(
+        reports.note(start + Duration::from_secs(61), b"e", b"1"),
+        Report::Document { suppressed: 1 }
+    );
+
+    let mut reports = api::UnreadableReports::new();
+    for i in 0..1000u32 {
+        reports.note(start, b"e", &i.to_le_bytes());
+    }
+    assert_eq!(
+        reports.note(start, b"e", b"more"),
+        Report::Crowded { count: 1 }
+    );
+    assert_eq!(reports.note(start, b"e", b"again"), Report::Silent);
+    assert_eq!(
+        reports.note(start + Duration::from_secs(61), b"e", b"later"),
+        Report::Document { suppressed: 0 }
+    );
+}
+
+#[test]
+fn a_read_that_fails_while_the_engine_closes_is_a_closed_engine() {
+    let dir = TempDir::new();
+    let failing = Arc::new(AtomicBool::new(false));
+    let open = || {
+        ariane::open(ariane::Options {
+            folder: dir.path().to_path_buf(),
+            shards: 4,
+            cache_bytes: 1,
+            fs: Some(Arc::new(FailingReadFs {
+                failing: failing.clone(),
+            })),
+            ..ariane::Options::default()
+        })
+        .expect("open the engine")
+    };
+    let e = open();
+    e.update(|tx| tx.put(b"items", b"i1", &map(r#"{"id":"i1"}"#)))
+        .expect("write");
+    e.close().expect("close");
+    let e = open();
+
+    let closer = e.clone();
+    let mut handle = None;
+    let result = e.update(|tx| {
+        let engine = closer.clone();
+        handle = Some(std::thread::spawn(move || engine.close()));
+        while !closer.is_closed() {
+            std::thread::yield_now();
+        }
+        failing.store(true, Ordering::SeqCst);
+        tx.read(b"items", b"i1");
+        Ok(())
+    });
+
+    let err = result.expect_err("the update succeeded");
+    assert!(ariane::is_error(err.as_ref(), ariane::ERR_CLOSED), "{err}");
+    failing.store(false, Ordering::SeqCst);
+    handle
+        .expect("closing thread")
+        .join()
+        .expect("close thread")
+        .expect("close");
+}
+
+fn acl_of(user: &str, entity: &str) -> bool {
+    let id = format!("{user}::{entity}");
+    api::entity_exists(acl::ACL_ENTITY.as_bytes(), id.as_bytes())
+}
+
+fn grant(user: &str, entity: &str) {
+    let a = acl::Acl {
+        username: user.as_bytes().to_vec(),
+        entity: entity.as_bytes().to_vec(),
+        permissions: acl::new_permissions(),
+    };
+    api::write_entity(acl::ACL_ENTITY.as_bytes(), &mut a.to_data_map());
+}
+
+#[test]
+fn deleting_a_type_removes_the_rights_of_an_unreadable_account() {
+    let _f = Failing::start("user");
+    write("thing", r#"{"id":"t1"}"#);
+    let _ = security::create_basic_user(&BasicUser {
+        username: b"carol".to_vec(),
+        password: b"carol-password".to_vec(),
+        role: Role::user(),
+    });
+    grant("carol", "thing");
+    damage(security::USER_ENTITY, "carol");
+
+    let deleted = send_as(Role::admin(), "root", "DELETE", "/api/thing", "");
+
+    assert!(deleted.0 < 300, "{deleted:?}");
+    assert!(!acl_of("carol", "thing"));
+}
+
+#[test]
+fn a_refused_deletion_keeps_the_rights() {
+    let fs = crate::page_sync::FailingSyncFs::new();
+    let previous = storage::hooks();
+    let mut hooks = previous.clone();
+    hooks.fs = Some(Arc::new(fs.clone()));
+    storage::set_hooks(hooks);
+    let _setup = crate::hook::setup_with(|cfg| {
+        cfg.api.hooks.enabled = false;
+        cfg.security.authentication.enabled = true;
+        cfg.security.authentication.mode = "user".to_string();
+        cfg.store.durability = "fsync".to_string();
+    });
+    let _hooks = PreviousHooks(previous);
+    write("thing", r#"{"id":"t1"}"#);
+    let _ = security::create_basic_user(&BasicUser {
+        username: b"carol".to_vec(),
+        password: b"carol-password".to_vec(),
+        role: Role::user(),
+    });
+    grant("carol", "thing");
+
+    fs.fail_log_writes(true);
+    let refused = send_as(Role::admin(), "root", "DELETE", "/api/thing", "");
+    fs.fail_log_writes(false);
+
+    assert!(refused.0 >= 500, "{refused:?}");
+    assert!(acl_of("carol", "thing"));
+}
+
+struct PreviousHooks(storage::Hooks);
+
+impl Drop for PreviousHooks {
+    fn drop(&mut self) {
+        storage::set_hooks(self.0.clone());
+        let _ = storage::close();
+    }
+}
+
+fn store_null(entity: &str, id: &str) {
+    let engine = storage::engine().expect("the store is open");
+    engine
+        .update(|tx| tx.put_bytes(entity.as_bytes(), id.as_bytes(), b"null".to_vec(), None))
+        .expect("store null");
+}
+
+#[test]
+fn a_stored_null_is_absent() {
+    let _s = setup();
+    write("book", r#"{"id":"b1","title":"T"}"#);
+    store_null("book", "b1");
+    store_null("person", "p1");
+    api::take_write_failure();
+
+    let result = api::commit_batch(&[BatchOperation {
+        kind: "update".to_string(),
+        entity: b"book".to_vec(),
+        id: b"b1".to_vec(),
+        data: map(r#"{"title":"U"}"#),
+        fields: ByteFields::new(),
+    }]);
+    assert_eq!(
+        result.map_err(|e| e.to_string()),
+        Err("update failed".to_string())
+    );
+    let body = r#"{"id":"b2","author":{"@entity":"person","id":"p1","name":"Bob"}}"#;
+    assert_eq!(send("POST", "/api/book", body).0, 200);
+    assert_eq!(api::take_write_failure(), None);
+    let person = bytes("person", "p1").expect("p1");
+    assert!(String::from_utf8_lossy(&person).contains("Bob"));
+}
+
+#[test]
+fn a_write_stops_when_the_manual_schema_cannot_be_read() {
+    let f = Failing::start("");
+    write("thing", r#"{"id":"t1","n":1}"#);
+    api::update_entity_schema(b"thing", &map(r#"{"n":"number"}"#));
+    let before = bytes("_elysiandb_core_schema", "thing").expect("a schema");
+    f.reads_fail();
+
+    assert_failed(send("POST", "/api/thing", r#"{"id":"t2","n":"text"}"#));
+
+    f.reads_work();
+    assert_eq!(bytes("thing", "t2"), None);
+    assert_eq!(bytes("_elysiandb_core_schema", "thing"), Some(before));
 }
