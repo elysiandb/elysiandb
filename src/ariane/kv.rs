@@ -302,7 +302,7 @@ impl Engine {
     }
 
     pub(crate) fn kv_delete_expired(&self, key: &[u8], expires_at: i64) {
-        let _ = self.kv_delete_kind(key, journal::KIND_KV_EXPIRE, expires_at);
+        let _ = self.kv_delete_kind(key, journal::KIND_KV_DELETE, expires_at);
     }
 
     fn kv_delete_kind(&self, key: &[u8], kind: Kind, only_if_expires_at: i64) -> Option<bool> {

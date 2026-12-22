@@ -1,4 +1,6 @@
+use std::io::{self, Write};
 use std::net::SocketAddr;
+use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -6,15 +8,19 @@ use elysiandb::ariane::{self, Engine};
 use elysiandb::boot;
 use elysiandb::httpd::{Request, RequestCtx};
 use elysiandb::journal;
+use elysiandb::log;
 use elysiandb::metrics;
 use elysiandb::storage;
 use elysiandb::sync::Mutex;
 use elysiandb::transport::tcp::tcp_routing::{self, Conn, Security};
 
 use crate::hook::{self, Setup};
+use crate::page_sync::FailingSyncFs;
 
 const OLD: &[u8] = b"old";
 const NEW: &[u8] = b"new";
+const HELPER: &str = "ELYSIANDB_TEST_EXPIRING_KEYS_HELPER";
+const REFUSED: &str = "log write failed, writes are refused until the disk accepts them";
 
 struct FakeConn;
 
@@ -363,7 +369,7 @@ fn expired_keys_counted() -> String {
 }
 
 #[test]
-fn reading_an_expired_key_journals_an_expiry_and_counts_no_expired_key() {
+fn reading_an_expired_key_journals_a_delete_and_counts_no_expired_key() {
     let _setup = setup();
     put_expired("gone");
     let counted = expired_keys_counted();
@@ -394,5 +400,94 @@ fn reading_an_expired_key_journals_an_expiry_and_counts_no_expired_key() {
     log.close()
         .unwrap_or_else(|err| panic!("close the log: {err}"));
 
-    assert_eq!(kinds, [journal::KIND_KV_PUT, journal::KIND_KV_EXPIRE]);
+    assert_eq!(kinds, [journal::KIND_KV_PUT, journal::KIND_KV_DELETE]);
+}
+
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl Captured {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock()).into_owned()
+    }
+}
+
+impl Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct FailingLog {
+    fs: FailingSyncFs,
+    previous: storage::Hooks,
+}
+
+impl Drop for FailingLog {
+    fn drop(&mut self) {
+        self.fs.fail_log_writes(false);
+        log::set_output(None, false);
+        let _ = storage::close();
+        storage::set_hooks(self.previous.clone());
+    }
+}
+
+fn run_alone(name: &str) {
+    let out = Command::new(std::env::current_exe().expect("test binary"))
+        .args([name, "--exact", "--test-threads=1"])
+        .env(HELPER, "1")
+        .output()
+        .unwrap_or_else(|err| panic!("cannot run the helper: {err}"));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && text.contains("1 passed"),
+        "{text}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn an_expired_key_read_reports_a_failing_log_like_a_delete() {
+    if std::env::var_os(HELPER).is_none() {
+        run_alone("expiring_keys::an_expired_key_read_reports_a_failing_log_like_a_delete");
+        return;
+    }
+
+    let fs = FailingSyncFs::new();
+    let previous = storage::hooks();
+    let _setup = hook::setup_with(|cfg| {
+        let mut hooks = previous.clone();
+        hooks.fs = Some(Arc::new(fs.clone()));
+        storage::set_hooks(hooks);
+        cfg.api.hooks.enabled = false;
+        cfg.store.durability = "fsync".to_string();
+    });
+    let _failing = FailingLog {
+        fs: fs.clone(),
+        previous: previous.clone(),
+    };
+    put_expired("gone");
+    let logs = Captured::default();
+    log::set_output(Some(Box::new(logs.clone())), false);
+    let refused = storage::refused_writes();
+
+    fs.fail_log_writes(true);
+    assert_eq!(
+        read("GET /kv/gone"),
+        "404 {\"key\":\"gone\",\"value\":null}"
+    );
+    assert_eq!(storage::refused_writes(), refused + 1);
+    let text = logs.text();
+    assert!(text.contains(REFUSED), "no {REFUSED:?} in:\n{text}");
+
+    assert_eq!(
+        http("PUT", "/kv/gone", NEW),
+        (503, "{\"error\":\"storage write failed\"}".to_string())
+    );
+    assert_eq!(storage::refused_writes(), refused + 2);
 }
