@@ -1,5 +1,7 @@
 use std::io::{self, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::Duration;
 
 use elysiandb::acl;
 use elysiandb::api;
@@ -358,6 +360,151 @@ fn an_unchanged_document_still_needs_the_rights() {
         stored("person", "p1"),
         Some(map(r#"{"id":"p1","name":"New"}"#))
     );
+}
+
+fn operation(kind: &str, entity: &str, id: &str, data: &str) -> transaction::TxOperation {
+    transaction::TxOperation {
+        kind: kind.to_string(),
+        entity: entity.as_bytes().to_vec(),
+        id: id.as_bytes().to_vec(),
+        data: map(data),
+        fields: api::ByteFields::new(),
+    }
+}
+
+#[test]
+fn a_transaction_that_deletes_then_updates_keeps_the_copy() {
+    let _s = setup();
+    let tx = transaction::begin_transaction(b"anonymous").expect("begin");
+
+    for op in [
+        operation("delete", "person", "p1", "{}"),
+        operation("update", "team", "t1", r#"{"name":"X"}"#),
+    ] {
+        transaction::add_operation(&tx.id, &tx.owner, op).expect("add");
+    }
+    transaction::commit_transaction(&tx.id, &tx.owner).expect("commit");
+
+    assert_team(&team("X", MISSING, PRESENT));
+    assert_eq!(stored("person", "p1"), None);
+    assert_eq!(stored("person", "p2"), None);
+}
+
+struct CreatesOnReport(Option<mpsc::Sender<()>>, Arc<Mutex<mpsc::Receiver<()>>>);
+
+impl Write for CreatesOnReport {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let reported = String::from_utf8_lossy(buf).contains("a stored document cannot be read");
+        if reported && let Some(start) = self.0.take() {
+            let _ = start.send(());
+            let done = self.1.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = done.recv_timeout(Duration::from_secs(10));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_document_created_between_the_read_and_the_commit_is_linked() {
+    let _s = setup();
+    storage::engine()
+        .expect("the store is open")
+        .update(|tx| {
+            tx.put_bytes(
+                b"person",
+                b"p2",
+                b"{broken".to_vec(),
+                Some(map(r#"{"id":"p2"}"#)),
+            )
+        })
+        .expect("damage");
+    let (start, started) = mpsc::channel();
+    let (finish, finished) = mpsc::channel();
+    let writer = thread::spawn(move || {
+        if started.recv().is_err() {
+            return false;
+        }
+        let engine = storage::engine().expect("the store is open");
+        engine
+            .update(|tx| {
+                tx.delete(b"person", b"p2");
+                Ok(())
+            })
+            .expect("delete");
+        seed("person", "p2", r#"{"id":"p2","name":"Back"}"#);
+        finish.send(()).is_ok()
+    });
+    api::forget_unreadable_reports();
+    let _ = log::configure(&log::Options::default());
+    let output = CreatesOnReport(Some(start), Arc::new(Mutex::new(finished)));
+    log::set_output(Some(Box::new(output)), false);
+    let restore = RestoreLog;
+
+    update(r#"{"name":"X"}"#);
+    drop(restore);
+
+    assert!(writer.join().expect("writer"));
+    assert_team(&team("X", SECOND_LINK, LINK).replace(MISSING, SECOND_LINK));
+    assert_eq!(
+        stored("person", "p2"),
+        Some(map(r#"{"id":"p2","name":"Back"}"#))
+    );
+}
+
+#[test]
+fn a_nested_update_keeps_the_copies_of_the_linked_document() {
+    let _s = setup();
+    seed(
+        "person",
+        "p1",
+        &format!(r#"{{"id":"p1","name":"New","boss":{MISSING}}}"#),
+    );
+
+    update(r#"{"lead":{"@entity":"person","id":"p1","name":"Newer"}}"#);
+
+    assert_eq!(
+        stored("person", "p1"),
+        Some(map(&format!(
+            r#"{{"id":"p1","name":"Newer","boss":{MISSING}}}"#
+        )))
+    );
+    assert_eq!(stored("person", "p2"), None);
+}
+
+#[test]
+fn a_list_update_gives_the_same_result_as_a_single_update() {
+    for body in [
+        r#"{"id":"t1","name":"X"}"#.to_string(),
+        team("Core", MISSING, PRESENT),
+    ] {
+        let single = {
+            let _s = setup();
+            let reply = update(&body);
+            (
+                reply,
+                stored("team", "t1"),
+                stored("person", "p1"),
+                stored("person", "p2"),
+            )
+        };
+
+        let _s = setup();
+        let reply = request("PUT", "/api/team", &format!("[{body}]"));
+
+        assert_eq!(reply.0, 200, "{}", reply.1);
+        assert_eq!(
+            json::unmarshal_value(reply.1.as_bytes()).expect("decode"),
+            Value::Array(vec![Value::Object(single.0)]),
+            "{body}"
+        );
+        assert_eq!(stored("team", "t1"), single.1, "{body}");
+        assert_eq!(stored("person", "p1"), single.2, "{body}");
+        assert_eq!(stored("person", "p2"), single.3, "{body}");
+    }
 }
 
 #[test]

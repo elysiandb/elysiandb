@@ -403,9 +403,9 @@ The same applies to nested objects: a create, update, migration or transactional
 
 Only top-level fields are merged: a nested object in the body replaces the stored one. With `{"address": {"city": "Paris", "zip": "75001"}}` stored, sending `{"address": {"city": "Lyon"}}` leaves `{"address": {"city": "Lyon"}}`.
 
-A field sent with the value already stored counts as not sent, so the nested documents it holds are not written again. A stored object with `@entity` and other fields becomes a link only when the linked document can be read. Otherwise it is kept as it is; to remove it, replace the field with plain links.
+A field sent with the value already stored is not written again, and neither are the nested documents it holds. Access rights and the schema are still checked on the whole body. When a document is updated, a stored object with `@entity` and other fields becomes a link if the linked document can be read. Otherwise it is kept as it is; to remove it, replace the field with plain links or with `null`.
 
-When one element of a list changes, the whole list is written again, including the nested documents it holds. Sending the same full document twice can also write them again. A `POST` with an existing `id` always writes them. To avoid this, send only the fields you change.
+When one element of a list changes, the whole list is written again, including the nested documents it holds, with the values you send. The same can happen when the same full document is sent twice, for example by an automatic retry. A `POST` with an existing `id` always writes them. To avoid this, send only the fields you change, and plain links (`@entity` and `id`) inside lists.
 
 An update never creates a document. The target is checked before schema validation and ACLs:
 
