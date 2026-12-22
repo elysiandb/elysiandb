@@ -250,9 +250,16 @@ pub(crate) fn entity_version(entity: &str) -> String {
     format!("{}.{}.{}", e.instance(), snap.generation(), snap.version())
 }
 
-fn key_version(entity: &str, filters: &Filters) -> String {
+#[derive(Default)]
+struct KeyVersion {
+    text: String,
+    generation: u64,
+    version: u64,
+}
+
+fn key_version(entity: &str, filters: &Filters) -> KeyVersion {
     let Some(e) = storage::engine() else {
-        return String::new();
+        return KeyVersion::default();
     };
 
     let snap = e.snapshot(entity.as_bytes());
@@ -265,18 +272,26 @@ fn key_version(entity: &str, filters: &Filters) -> String {
         }
     }
 
-    format!("{}.{}.{}", e.instance(), snap.generation(), version)
+    KeyVersion {
+        text: format!("{}.{}.{}", e.instance(), snap.generation(), version),
+        generation: snap.generation(),
+        version,
+    }
 }
 
 pub(crate) fn query_version(target: &str, filters: &Filters, bypass_acl: bool) -> String {
+    query_version_at(target, filters, bypass_acl).text
+}
+
+fn query_version_at(target: &str, filters: &Filters, bypass_acl: bool) -> KeyVersion {
     if !api::extract_auto_includes(filters).is_empty() {
-        return String::new();
+        return KeyVersion::default();
     }
 
     let mut version = key_version(target, filters);
-    if !version.is_empty() && !bypass_acl {
-        version.push('/');
-        version.push_str(&entity_version(acl::ACL_ENTITY));
+    if !version.text.is_empty() && !bypass_acl {
+        version.text.push('/');
+        version.text.push_str(&entity_version(acl::ACL_ENTITY));
     }
 
     version
@@ -783,6 +798,9 @@ fn helper_view(c: &RunCtx, rt: &mut Runtime, call: FunctionCall<'_>) -> JsResult
         filters,
         core,
         key: Vec::new(),
+        generation: 0,
+        version: 0,
+        stale: Cell::new(false),
     };
     if core {
         return rt.to_value(&DocValue::Host(Rc::new(tok)));
@@ -790,8 +808,10 @@ fn helper_view(c: &RunCtx, rt: &mut Runtime, call: FunctionCall<'_>) -> JsResult
 
     PREPARED.observe(&c.hook.script, &tok.target, &tok.filters);
     tok.key = query_key(&tok.target, &c.req.owner(c.hook.bypass_acl), &tok.filters);
-    let version = query_version(&tok.target, &tok.filters, c.hook.bypass_acl);
-    c.depend(&tok.target, &tok.filters, tok.key.clone(), version);
+    let version = query_version_at(&tok.target, &tok.filters, c.hook.bypass_acl);
+    tok.generation = version.generation;
+    tok.version = version.version;
+    c.depend(&tok.target, &tok.filters, tok.key.clone(), version.text);
 
     rt.to_value(&DocValue::Host(Rc::new(tok)))
 }
@@ -841,6 +861,9 @@ fn helper_fold(c: &RunCtx, rt: &mut Runtime, call: FunctionCall<'_>) -> JsResult
     let Some((vals, names)) = out else {
         return Ok(Value::Null);
     };
+    if tok.stale.get() {
+        c.depend(&tok.target, &tok.filters, tok.key.clone(), String::new());
+    }
 
     let items = fold_output(&vals, &names);
 
