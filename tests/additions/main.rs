@@ -55,6 +55,7 @@ mod smooth_writes;
 mod split_recovery;
 mod stopped_checkpoints;
 mod storage;
+mod stored_copies;
 mod streams;
 mod tcp_routing;
 mod transactions;

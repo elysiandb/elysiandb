@@ -240,10 +240,6 @@ fn seed_copies() {
     );
 }
 
-fn links_only() -> String {
-    format!("[{},{}]", link("person", "p1"), link("person", "p2"))
-}
-
 #[test]
 fn an_update_writes_the_documents_it_contains() {
     let _s = setup();
@@ -256,7 +252,10 @@ fn an_update_writes_the_documents_it_contains() {
     assert_stored(
         "team",
         "t1",
-        &format!(r#"{{"id":"t1","name":"X","members":{}}}"#, links_only()),
+        &format!(
+            r#"{{"id":"t1","name":"X","members":[{},{{"@entity":"person","id":"p2","name":"Gone"}}]}}"#,
+            link("person", "p1")
+        ),
     );
 }
 
@@ -344,7 +343,7 @@ fn copies_are_turned_back_into_links() {
         r#"{"@entity":"team","name":"T","lead":{"@entity":"person","id":"p1","name":"A"},"members":[{"@entity":"person","@id":"p2","job":{"@entity":"job","id":"j1"}}],"meta":{"owner":{"@entity":"person","id":"p3","name":"C"}},"draft":{"@entity":"person","name":"no id","job":{"@entity":"job","id":"j2","t":1}},"grid":[[{"@entity":"person","id":"p4","name":"D"}]],"plain":{"@entity":"","id":"x","n":1}}"#,
     );
 
-    api::relink_copies(&mut doc);
+    api::relink_copies(&mut doc, |_, _| true);
 
     assert_eq!(
         doc,

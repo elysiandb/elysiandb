@@ -157,10 +157,10 @@ pub(super) fn explicit_id(val: &Map) -> Option<&str> {
         })
 }
 
-pub fn relink_copies(data: &mut Map) {
+pub fn relink_copies(data: &mut Map, mut becomes_link: impl FnMut(&[u8], &[u8]) -> bool) {
     let mut stack: Vec<&mut Value> = data.values_mut().collect();
     while let Some(value) = stack.pop() {
-        if let Some(replacement) = as_link(value) {
+        if let Some(replacement) = as_link(value, &mut becomes_link) {
             if let Some(replacement) = replacement {
                 *value = replacement;
             }
@@ -179,13 +179,24 @@ pub fn relink_copies(data: &mut Map) {
     }
 }
 
-fn as_link(value: &Value) -> Option<Option<Value>> {
+fn as_link(
+    value: &Value,
+    becomes_link: &mut impl FnMut(&[u8], &[u8]) -> bool,
+) -> Option<Option<Value>> {
     let Value::Object(map) = value else {
         return None;
     };
     let name = sub_entity_name(map)?;
 
-    Some(explicit_id(map).map(|id| link(&name, id)))
+    let plain = map
+        .keys()
+        .all(|key| key == "@entity" || key == "id" || key == "@id");
+
+    Some(
+        explicit_id(map)
+            .filter(|id| plain || becomes_link(name.as_bytes(), id.as_bytes()))
+            .map(|id| link(&name, id)),
+    )
 }
 
 fn extract_id_and_check_fields(val: &Map) -> (String, bool) {

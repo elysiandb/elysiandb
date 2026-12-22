@@ -705,6 +705,12 @@ pub(super) struct SubEntity {
     fields: ByteFields,
 }
 
+pub(super) fn relink_readable_copies(tx: &mut Tx<'_>, data: &mut Map) {
+    relink_copies(data, |entity, id| {
+        matches!(tx.try_read(entity, id), Ok(Some(_)))
+    });
+}
+
 pub(super) fn load_sub_entity(tx: &mut Tx<'_>, mut sub: Map, owner: Option<&[u8]>) -> SubEntity {
     let entity = match sub.remove("@entity").as_ref() {
         Some(Value::String(s)) => s.clone(),
@@ -713,7 +719,7 @@ pub(super) fn load_sub_entity(tx: &mut Tx<'_>, mut sub: Map, owner: Option<&[u8]
     let id = string_field(&sub, "id").to_vec();
     let mut existing = tx.read(entity.as_bytes(), &id);
     if let Some(existing) = &mut existing {
-        relink_copies(existing);
+        relink_readable_copies(tx, existing);
     }
     let fields = sub_entity_owner_fields(&mut sub, existing.is_some(), owner);
 
@@ -1102,10 +1108,11 @@ fn update_entity_by_id_tx(
     owner: Option<&[u8]>,
 ) -> Option<Map> {
     let mut existing = tx.read(entity, id)?;
-    relink_copies(&mut existing);
 
     let mut sent = deep_copy_document(updated);
+    sent.retain(|key, value| existing.get(key) != Some(value));
     write_sub_entities(tx, entity, &mut sent, owner);
+    relink_readable_copies(tx, &mut existing);
     existing.extend(sent);
     existing.insert("id".to_string(), Value::String(text_of(id)));
 

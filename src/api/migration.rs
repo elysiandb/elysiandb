@@ -12,13 +12,13 @@ use crate::log;
 use crate::schema::{self, ValidationError};
 
 use super::field::{NotAnObject, kind_of, set_nested_field};
-use super::references::reference_limit;
-use super::relationship::{explicit_id, extract_sub_entities, relink_copies, sub_entity_name};
+use super::references::stored_reference_limit;
+use super::relationship::{explicit_id, extract_sub_entities, sub_entity_name};
 use super::simulation::nested_entity_types;
 use super::storage::{
     API_LOG, ByteFields, check_sub_entity, db, is_core_entity_type, load_sub_entity,
-    log_write_error, note_write_failure, persist_entity, rehearse, schema_enabled, schema_entity,
-    store_sub_entity, update, update_schema_if_needed,
+    log_write_error, note_write_failure, persist_entity, rehearse, relink_readable_copies,
+    schema_enabled, schema_entity, store_sub_entity, update, update_schema_if_needed,
 };
 
 json_struct! {
@@ -382,7 +382,7 @@ fn persist(tx: &mut Tx<'_>, target: &Target, mut held: Held) -> Result<(), BoxEr
         return Ok(());
     }
 
-    relink_copies(&mut held.doc);
+    relink_readable_copies(tx, &mut held.doc);
     check_linked(tx, target, &held)?;
     let id = utf8::decode_string(&target.1);
     held.doc.insert("id".to_string(), Value::String(id));
@@ -406,10 +406,10 @@ fn check_table(tx: &mut Tx<'_>, pass: &mut Pass) -> Result<(), BoxError> {
             continue;
         }
 
-        relink_copies(&mut held.doc);
+        relink_readable_copies(tx, &mut held.doc);
         check_linked(tx, target, held)?;
         held.checked.clear();
-        if let Some(limit) = reference_limit(&target.0, &held.doc) {
+        if let Some(limit) = stored_reference_limit(&held.doc) {
             return Err(stop(MigrationError::References(limit)));
         }
         update_schema_if_needed(tx, &target.0, &held.doc);

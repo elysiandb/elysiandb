@@ -35,6 +35,12 @@ pub fn reference_limit(entity: &[u8], doc: &Map) -> Option<ariane::Error> {
     first_limit(entity, doc)
 }
 
+pub(super) fn stored_reference_limit(doc: &Map) -> Option<ariane::Error> {
+    limited_document_refs(as_stored(doc).as_ref())
+        .err()
+        .map(ariane::Error::from)
+}
+
 pub fn map_reference_keys(doc: &mut Map) -> usize {
     let mut value = Value::Object(std::mem::take(doc));
     let keys = reference_keys(Some(&value));
@@ -191,7 +197,7 @@ impl ImportCheck {
         let key = (name, string_bytes(&sub, "id"));
         let mut stored = self.stored(pending, &key);
         if let Some(stored) = &mut stored {
-            relink_copies(stored);
+            relink_copies(stored, |_, _| true);
         }
         let merged = merge_with_existing(sub, stored);
         if self.breaks_schema(pending, &key.0, &merged) {
