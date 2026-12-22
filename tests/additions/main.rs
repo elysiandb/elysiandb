@@ -24,6 +24,7 @@ mod commit;
 mod crash_recovery_limits;
 mod dir_sync;
 mod entity_lock;
+mod expiring_keys;
 mod fill;
 mod hook;
 mod http_hook;

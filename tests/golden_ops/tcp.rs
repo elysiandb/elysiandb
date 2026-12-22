@@ -13,7 +13,7 @@ use elysiandb::transport::tcp::tcp_routing::{self, Conn};
 
 use super::common;
 use super::tempdir::TempDir;
-use super::{Capture, Restore, log_state};
+use super::{Capture, Restore, log_state, wait_for_the_next_second};
 
 const LINE_LIMIT: usize = 131_072;
 
@@ -254,6 +254,9 @@ fn tcp_golden_matches_go() {
             );
             assert!(!flag(step, "reset") && !flag(step, "half_close"));
 
+            if mode == "off" && name == "ttl expiry" && i == 1 {
+                wait_for_the_next_second();
+            }
             let resp = tcp_routing::route_line(&send, &conn, &mut session);
             let (recv, eof) = if conn.closed.get() {
                 (Vec::new(), true)
