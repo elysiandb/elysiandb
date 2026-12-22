@@ -706,8 +706,14 @@ pub(super) struct SubEntity {
 }
 
 pub(super) fn relink_readable_copies(tx: &mut Tx<'_>, data: &mut Map) {
-    relink_copies(data, |entity, id| {
-        matches!(tx.try_read(entity, id), Ok(Some(_)))
+    relink_copies(data, |entity, id| match tx.try_read(entity, id) {
+        Ok(found) => found.is_some(),
+        Err(err) => {
+            if let Some(document) = errors::find::<ariane::Unreadable>(err.as_ref()) {
+                report_unreadable(document);
+            }
+            false
+        }
     });
 }
 

@@ -1,8 +1,12 @@
+use std::io::{self, Write};
+use std::sync::{Arc, Mutex};
+
 use elysiandb::api;
 use elysiandb::ariane::MAX_REFERENCES;
 use elysiandb::boot;
 use elysiandb::gocompat::json::{self, Map, Value};
 use elysiandb::httpd::{Request, RequestCtx};
+use elysiandb::log;
 use elysiandb::storage;
 use elysiandb::transaction;
 
@@ -10,6 +14,31 @@ const PRESENT: &str = r#"{"@entity":"person","id":"p1","name":"Old"}"#;
 const MISSING: &str = r#"{"@entity":"person","id":"p2","name":"Gone"}"#;
 const LINK: &str = r#"{"@entity":"person","id":"p1"}"#;
 const SECOND_LINK: &str = r#"{"@entity":"person","id":"p2"}"#;
+
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct RestoreLog;
+
+impl Drop for RestoreLog {
+    fn drop(&mut self) {
+        log::set_output(None, false);
+    }
+}
 
 fn map(text: &str) -> Map {
     let mut m = Map::new();
@@ -144,9 +173,24 @@ fn the_copy_of_an_unreadable_document_is_kept() {
         })
         .expect("damage");
 
-    update(r#"{"name":"X"}"#);
+    api::forget_unreadable_reports();
+    let captured = Captured::default();
+    let _ = log::configure(&log::Options::default());
+    log::set_output(Some(Box::new(captured.clone())), false);
+    let _restore = RestoreLog;
 
-    assert_team(&team("X", MISSING, LINK));
+    update(r#"{"name":"X"}"#);
+    update(r#"{"name":"Y"}"#);
+
+    assert_team(&team("Y", MISSING, LINK));
+    let text =
+        String::from_utf8_lossy(&captured.0.lock().unwrap_or_else(|e| e.into_inner())).into_owned();
+    let errors: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("a stored document cannot be read"))
+        .collect();
+    assert_eq!(errors.len(), 1, "{text}");
+    assert!(errors[0].contains("id=p2"), "{text}");
 }
 
 #[test]
@@ -250,4 +294,21 @@ fn a_kept_copy_counts_as_one_link() {
         stored("team", "t2"),
         Some(map(&format!(r#"{{"id":"t2","lead":{copy}}}"#)))
     );
+}
+
+#[test]
+fn a_copy_without_an_id_is_kept() {
+    let _s = setup();
+    let doc = r#"{"id":"t2","name":"A","lead":{"@entity":"person","name":"Nobody"}}"#;
+    seed("team", "t2", doc);
+
+    let reply = request("PUT", "/api/team/t2", r#"{"name":"B"}"#);
+    assert_eq!(reply.0, 200, "{}", reply.1);
+    migrate("{}");
+
+    assert_eq!(
+        stored("team", "t2"),
+        Some(map(&doc.replace(r#""name":"A""#, r#""name":"B""#)))
+    );
+    assert_nothing_recreated();
 }
