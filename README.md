@@ -43,7 +43,7 @@ It provides:
 * Very high throughput and low latency
 * Full compatibility with all ElysianDB features
 
-This engine is production-ready and optimized for speed, prototyping, and controlled workloads.
+ElysianDB is in active development and not yet recommended for production. It is optimized for speed, prototyping, and controlled workloads.
 
 ## What You Get Out of the Box
 
@@ -94,7 +94,7 @@ You can combine filters, logical operators, sorting, pagination, projections, an
 
 Queries are deterministic, type-aware, and executed predictably, making them easy to debug and safe to cache.
 
-## Running in Production
+## Running a Server
 
 * **Hot backup:** `GET /api/backup`, or `elysiandb backup --url <address> --user <name> --output <folder>` with the password in `ELYSIANDB_PASSWORD`. One consistent instant, in a stream, without stopping the server or holding writes. Archives keep format v1 and travel both ways between versions.
 * **Durability:** by default, with `store.crashRecovery.enabled`, the log is synced before each answer: neither a `kill -9` at any moment nor a power cut loses a confirmed write. `store.durability: write` answers before the sync, and then only a `kill -9` loses nothing. Torn writes are detected by checksums and never read as valid.
