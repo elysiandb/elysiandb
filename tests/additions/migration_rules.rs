@@ -482,6 +482,7 @@ fn an_unreadable_document_fails_the_whole_request() {
             r#"{"id":"b2","author":{"@entity":"author","id":"a2"}}"#,
         );
         damage(entity, id);
+        api::forget_unreadable_reports();
         let (captured, _restore) = capture_log();
 
         let reply = set("book", properties);
@@ -492,12 +493,11 @@ fn an_unreadable_document_fails_the_whole_request() {
             "{entity}/{id}"
         );
         assert_stored("book", "b1", BOOK);
+        let text = captured.text();
         assert!(
-            captured
-                .text()
-                .contains(&format!("document {id} of {entity}")),
-            "{}",
-            captured.text()
+            text.contains("a stored document cannot be read")
+                && text.contains(&format!("entity={entity} id={id} ")),
+            "{text}"
         );
     }
 }
@@ -733,4 +733,197 @@ fn a_stored_copy_is_neither_checked_nor_written_by_a_put() {
         403
     );
     assert_stored("person", "p1", r#"{"id":"p1","name":"New"}"#);
+}
+
+#[test]
+fn documents_created_by_an_operation_wait_for_the_next_one() {
+    let _s = setup();
+    write("category", r#"{"id":"c1"}"#);
+
+    assert_ok(set(
+        "category",
+        r#"{"parent":{"@entity":"category","name":"Root"}}"#,
+    ));
+    assert_eq!(count("category"), 2);
+
+    write("node", r#"{"id":"n1"}"#);
+    assert_ok(set(
+        "node",
+        r#"{"parent":{"@entity":"node","id":"root","name":"Root"}}"#,
+    ));
+    assert_stored("node", "root", r#"{"id":"root","name":"Root"}"#);
+}
+
+#[test]
+fn a_refusal_on_a_created_document_leaves_nothing_applied() {
+    let _s = setup();
+    write("node", r#"{"id":"n1"}"#);
+
+    let reply = migrate(
+        "node",
+        r#"[{"set":[{"child":{"@entity":"node","id":"n2","tag":"x"}},{"tag.sub":1}]}]"#,
+    );
+
+    assert_eq!(reply.0, 500, "{}", reply.1);
+    assert_stored("node", "n1", r#"{"id":"n1"}"#);
+    assert_eq!(stored("node", "n2"), None);
+}
+
+#[test]
+fn two_objects_with_the_same_id_are_both_written() {
+    let _s = setup();
+    write("book", r#"{"id":"b1"}"#);
+
+    assert_ok(set(
+        "book",
+        r#"{"authors":[{"@entity":"author","id":"a1","x":1},{"@entity":"author","id":"a1","y":2}]}"#,
+    ));
+
+    assert_stored("author", "a1", r#"{"id":"a1","x":1,"y":2}"#);
+}
+
+#[test]
+fn a_strict_schema_is_judged_once_on_the_final_document() {
+    let _s = crate::hook::setup_with(|cfg| {
+        cfg.api.hooks.enabled = false;
+        cfg.api.schema.enabled = true;
+        cfg.api.schema.strict = true;
+    });
+    seed("author", "a1", r#"{"id":"a1","age":1}"#);
+    write(
+        "book",
+        r#"{"id":"b1","author":{"@entity":"author","id":"a1"}}"#,
+    );
+    api::update_entity_schema(
+        b"author",
+        &map(
+            r#"{"name":{"type":"string","required":true},"age":{"type":"number"},"friend":{"type":"object","fields":{"@entity":{"type":"string"}}}}"#,
+        ),
+    );
+
+    let reply = set("book", r#"{"author.age":2}"#);
+    assert_eq!(
+        reply,
+        (
+            400,
+            r#"[{"Field":"author.name","Message":"required field missing"}]"#.to_string()
+        )
+    );
+
+    assert_ok(set(
+        "book",
+        r#"{"author.age":3,"author.friend":{"@entity":"person","name":"Z"},"author.name":"Ann"}"#,
+    ));
+}
+
+#[test]
+fn an_error_names_the_path_of_the_field_it_is_about() {
+    let _s = setup();
+    library();
+    api::update_entity_schema(b"author", &map(r#"{"name":"string"}"#));
+
+    let reply = set("book", r#"{"author.name":5,"editor.address.city":"P"}"#);
+
+    assert_eq!(
+        reply,
+        (
+            400,
+            r#"[{"Field":"author.name","Message":"expected type string but got number"}]"#
+                .to_string()
+        )
+    );
+}
+
+#[test]
+fn a_migration_that_stops_writes_the_audit_and_the_document() {
+    let _s = setup();
+    write("node", r#"{"id":"n1","size":"L"}"#);
+    seed(
+        "node",
+        "n2",
+        r#"{"id":"n2","parent":{"@entity":"node","id":"n1"},"size":{}}"#,
+    );
+    let (captured, _restore) = capture_log();
+
+    let reply = set("node", r#"{"size":"L","parent.size.width":3}"#);
+
+    let text = captured.text();
+    assert_eq!(reply.0, 500, "{}", reply.1);
+    assert!(text.contains("migration failed"), "{text}");
+    assert!(text.contains("updated="), "{text}");
+}
+
+#[test]
+fn a_link_posed_then_crossed_to_a_core_entity_writes_nothing() {
+    let _s = setup();
+    write("person", r#"{"id":"p1","name":"A"}"#);
+    seed(
+        "person",
+        "p2",
+        r#"{"id":"p2","account":{"@entity":"_elysiandb_core_user","id":"admin"}}"#,
+    );
+    write(
+        "node",
+        r#"{"id":"n1","owner":{"@entity":"person","id":"p1"}}"#,
+    );
+
+    let reply = migrate(
+        "node",
+        r#"[{"set":[{"owner":{"@entity":"person","id":"p2"}},{"owner.account.email":"x"}]}]"#,
+    );
+
+    assert_eq!(reply.0, 403, "{}", reply.1);
+    assert_stored(
+        "node",
+        "n1",
+        r#"{"id":"n1","owner":{"@entity":"person","id":"p1"}}"#,
+    );
+}
+
+#[test]
+fn a_document_linked_by_a_migration_belongs_to_the_caller() {
+    let _s = setup_users();
+    write("book", r#"{"id":"b1"}"#);
+    let queries = api::parse_migration_query(
+        br#"[{"set":[{"label":{"@entity":"label","id":"l1","name":"n"}}]}]"#,
+        b"book",
+    );
+
+    let (updated, result) = api::execute_migrations_as(&queries, Some(b"carol"));
+
+    assert_eq!((updated, result), (1, Ok(())));
+    assert_stored(
+        "label",
+        "l1",
+        r#"{"id":"l1","name":"n","_elysiandb_core_username":"carol"}"#,
+    );
+}
+
+#[test]
+fn a_transaction_and_an_import_check_relink_stored_copies() {
+    let _s = setup();
+    write("person", r#"{"id":"p1","name":"New"}"#);
+    seed(
+        "team",
+        "t1",
+        r#"{"id":"t1","members":[{"@entity":"person","id":"p1","name":"Old"}]}"#,
+    );
+
+    let tx = elysiandb::transaction::begin_transaction(b"anonymous").expect("begin");
+    let op = elysiandb::transaction::TxOperation {
+        kind: "update".to_string(),
+        entity: b"team".to_vec(),
+        id: b"t1".to_vec(),
+        data: map(r#"{"title":"T"}"#),
+        fields: api::ByteFields::new(),
+    };
+    elysiandb::transaction::add_operation(&tx.id, &tx.owner, op).expect("add");
+    elysiandb::transaction::commit_transaction(&tx.id, &tx.owner).expect("commit");
+
+    assert_stored("person", "p1", r#"{"id":"p1","name":"New"}"#);
+    assert_stored(
+        "team",
+        "t1",
+        r#"{"id":"t1","title":"T","members":[{"@entity":"person","id":"p1"}]}"#,
+    );
 }

@@ -77,15 +77,15 @@ pub fn migrate_controller(ctx: &mut RequestCtx) {
     let username = security::get_current_username(ctx);
     let (updated, result) = api::execute_migrations_as(&migration_queries, owner(&username));
     if let Err(err) = result {
-        if let MigrationError::NotAnObject(cause) = &err {
-            std::panic::panic_any(cause.to_string());
-        }
-
         observe::audit(
             ctx,
             "migration failed",
             kv!["entity" => entity.as_slice(), "updated" => updated, "err" => log::display(&err)],
         );
+        if let MigrationError::NotAnObject(cause) = &err {
+            std::panic::panic_any(cause.to_string());
+        }
+
         send_failure(ctx, &err);
         return;
     }
