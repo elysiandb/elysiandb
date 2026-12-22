@@ -1464,3 +1464,25 @@ fn the_check_of_one_document_ignores_the_changes_made_to_another() {
         Some(Value::Object(map(r#"{"x":1}"#)))
     );
 }
+
+#[test]
+fn a_replaced_field_written_through_a_link_fails_after_the_first_document() {
+    let _s = setup();
+    write("node", r#"{"id":"c1"}"#);
+    write(
+        "node",
+        r#"{"id":"c2","parent":{"@entity":"node","id":"c1"}}"#,
+    );
+    assert_eq!(api::entity_ids(b"node"), [b"c1".to_vec(), b"c2".to_vec()]);
+    let body = r#"[{"set":[{"meta":"text"},{"parent.meta.x":1}]}]"#;
+    let updated = r#"{"id":"c1","meta":"text","parent":{"meta":{"x":1}}}"#;
+    let untouched = r#"{"id":"c2","parent":{"@entity":"node","id":"c1"}}"#;
+
+    for _ in 0..2 {
+        let reply = migrate("node", body);
+
+        assert_eq!(reply.0, 500, "{}", reply.1);
+        assert_stored("node", "c1", updated);
+        assert_stored("node", "c2", untouched);
+    }
+}
