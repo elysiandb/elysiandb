@@ -1183,7 +1183,7 @@ Example response:
 * the `fields` property is missing or invalid
 * the entity type already exists
 
-In all error cases, nothing is created.
+In all these cases, nothing is created.
 
 ---
 
