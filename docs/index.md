@@ -1459,16 +1459,16 @@ A path can go through a link: `{ "set": [{ "author.name": "X" }] }` changes the 
 
 * When the linked document does not exist, nothing is written for that path. The migration still answers `200` and logs one `WARN` with the entity and the number of paths skipped.
 * To change a link, replace it as a whole: `{ "set": [{ "author": { "@entity": "author", "id": "p2" } }] }`. The linked document is not read or changed, and does not have to exist. Other fields in the object are written to the linked document, as in a nested write.
-* `id`, any `@entity` segment, and `id` or `@id` on a link are refused with `400`. A field named `id` in an ordinary object, such as `meta.id`, can be set.
+* `id`, any `@entity` segment, and `id` or `@id` on a link are refused with `400`. A field named `id` in an ordinary object, such as `meta.id`, can be set. A value that turns its own path into a link is refused with `400`.
 * The owner of a linked document cannot be changed: `_elysiandb_core_username` through a link, or in an object with `@entity`, is refused with `400`.
 * A value or a link that targets a core entity is refused with `403`.
 * A value that does not match the manual schema of a linked document is refused with `400`. The document that is migrated is not checked against its own manual schema.
 
 ### What a migration guarantees
 
-A migration is not all or nothing. Each document is migrated in its own transaction, and writes made by other requests during the migration are kept. The whole body is checked on every document before anything is written. A path and its value that would make a document deeper than 10000 levels are refused with `400`. If a migration fails or is interrupted, some documents may already be updated: send the same request again. Documents created while an operation runs may not be migrated. A document deleted and created again during the migration may be migrated. The migration stops at the first write that the database refuses.
+A migration is not all or nothing. Each document is migrated in its own transaction, and writes made by other requests during the migration are kept. The whole body is checked on every document before anything is written. A path and its value that would make a document deeper than 10000 levels are refused with `400`. If a migration fails or is interrupted, some documents may already be updated: read the next paragraph before you send it again. Documents created while an operation runs may not be migrated. A document deleted and created again during the migration may be migrated. The migration stops at the first write that the database refuses.
 
-Running the same request again once the cause of a failure is fixed is safe, except for a value that creates a nested document without an `id`: each run creates another one.
+Running the same request again once the cause of a failure is fixed is safe, with two exceptions. A value that creates a nested document without an `id` creates another one each time. A request that replaces a link and also sets a field through that link can change the newly linked document: check the documents before you run it again.
 
 ### Expected Response
 

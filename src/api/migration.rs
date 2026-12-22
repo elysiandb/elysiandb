@@ -223,7 +223,7 @@ fn properties(query: &MigrationQuery) -> impl Iterator<Item = (&String, &Value)>
 
 fn check_request(queries: &[MigrationQuery]) -> Result<(), MigrationError> {
     if let Some(query) = queries.iter().find(|q| q.action != ACTION_SET) {
-        return Err(MigrationError::UnsupportedAction(query.action.clone()));
+        return Err(MigrationError::UnsupportedAction(shown(&query.action)));
     }
 
     let core = queries.iter().flat_map(properties).any(|(_, value)| {
@@ -511,6 +511,14 @@ fn apply(
         }
         if !read_document(tx, pass, target)? {
             return Ok(());
+        }
+        if let Some(held) = pass.table.get(target)
+            && !matches!(
+                walk(&held.doc, set.key, &parts, at).map_err(stop)?,
+                Next::Arrive
+            )
+        {
+            return Err(stop(MigrationError::LinkPath(shown(set.key))));
         }
     }
 

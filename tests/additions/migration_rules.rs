@@ -411,14 +411,17 @@ fn an_operation_writes_to_the_document_the_previous_one_linked() {
     let _s = setup();
     write("person", r#"{"id":"p1","name":"old"}"#);
     write("person", r#"{"id":"p9","name":"nine"}"#);
+    write("node", r#"{"id":"c2"}"#);
     write(
         "node",
         r#"{"id":"c1","owner":{"@entity":"person","id":"p1"}}"#,
     );
-    write(
+    seed(
         "node",
+        "c2",
         r#"{"id":"c2","parent":{"@entity":"node","id":"c1"}}"#,
     );
+    assert_eq!(api::entity_ids(b"node"), [b"c2".to_vec(), b"c1".to_vec()]);
 
     assert_ok(migrate(
         "node",
@@ -511,7 +514,7 @@ fn a_long_path_gives_a_short_answer_and_one_log_line() {
     let _s = setup();
     library();
     let long = "k".repeat(5000);
-    let path = format!("{long}\\n\\\"q.@entity");
+    let path = format!("\\n\\\"q{long}.@entity");
     let (captured, _restore) = capture_log();
 
     let reply = set("book", &format!(r#"{{"{path}":1}}"#));
@@ -528,6 +531,11 @@ fn a_long_path_gives_a_short_answer_and_one_log_line() {
             == 1,
         "{text}"
     );
+    let escaped = text
+        .lines()
+        .filter(|l| l.contains("migration failed") && l.contains("kkkkkkkk"))
+        .count();
+    assert_eq!(escaped, 1, "{text}");
 }
 
 #[test]
@@ -1402,4 +1410,57 @@ fn two_fields_of_a_linked_document_are_written_once() {
 
     assert_eq!(logged(b"person", b"p1"), before + 1);
     assert_stored("person", "p1", r#"{"id":"p1","name":"Bob","zip":"69"}"#);
+}
+
+#[test]
+fn a_long_action_name_gives_a_short_answer() {
+    let _s = setup();
+    library();
+    let action = "k".repeat(5000);
+
+    let reply = migrate("book", &format!(r#"[{{"{action}":[{{}}]}}]"#));
+
+    assert_eq!(reply.0, 400, "{}", reply.1);
+    assert!(reply.1.len() < 400, "{}", reply.1.len());
+}
+
+#[test]
+fn a_value_that_links_its_own_path_is_refused() {
+    let _s = setup();
+    write("node", r#"{"id":"c1"}"#);
+
+    let reply = set(
+        "node",
+        r#"{"meta.owner":{"@entity":"node","id":"c1","meta":{"@entity":"person","id":"p1"}}}"#,
+    );
+
+    assert_eq!(reply.0, 400, "{}", reply.1);
+    assert_stored("node", "c1", r#"{"id":"c1"}"#);
+    assert_eq!(count("person"), 0);
+}
+
+#[test]
+fn the_check_of_one_document_ignores_the_changes_made_to_another() {
+    let _s = setup();
+    write("node", r#"{"id":"c1","meta":"text"}"#);
+    write(
+        "node",
+        r#"{"id":"c2","parent":{"@entity":"node","id":"c1"}}"#,
+    );
+
+    let reply = migrate("node", r#"[{"set":[{"meta":{}},{"parent.meta.x":1}]}]"#);
+
+    assert_eq!(reply.0, 500, "{}", reply.1);
+    assert_stored("node", "c1", r#"{"id":"c1","meta":"text"}"#);
+    assert_stored(
+        "node",
+        "c2",
+        r#"{"id":"c2","parent":{"@entity":"node","id":"c1"}}"#,
+    );
+    assert_ok(migrate("node", r#"[{"set":[{"meta":{}}]}]"#));
+    assert_ok(migrate("node", r#"[{"set":[{"parent.meta.x":1}]}]"#));
+    assert_eq!(
+        stored("node", "c1").and_then(|doc| doc.get("meta").cloned()),
+        Some(Value::Object(map(r#"{"x":1}"#)))
+    );
 }
