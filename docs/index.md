@@ -426,6 +426,7 @@ A document write (`POST`, `PUT` or `DELETE` under `/api/<entity>`, or `POST /api
 | ------ | ---- | ---- | --------------- |
 | `503` | `{"error":"server shutting down"}`, with `Retry-After: 1` | The server shuts down | Nothing of the request, except as said below |
 | `500` | `{"error":"cannot encode the document"}` | A document of the request cannot be encoded | Nothing of the request |
+| `500` | `{"error":"Error processing request"}` | A stored document or schema needed by the write cannot be read; the log names it | Nothing of the request. An import checks the schemas and the nested documents it updates before it erases anything, so one that cannot be read then changes nothing; a read that starts failing during the import can leave it partial |
 | `507` | `{"error":"entity cannot hold more documents"}`, without `Retry-After` | A document is created in an entity that has no sequence numbers left | Nothing of the request. Updates of the existing documents of that entity still work |
 | `503` | `{"error":"storage write failed"}`, with `Retry-After: 30` | Checkpoints are stopped and one of their bounds is reached (see Stopped checkpoints), or a disk error on the log lasts (see Degraded cases). Deletions are refused as well | Nothing of the request, except as said below |
 
@@ -1251,7 +1252,7 @@ Each write **extends** the inferred schema; it never replaces it:
 * Writes that are not checked against an inferred schema update the type of the fields they write: partial updates (`PUT`), migrations, sub-entities written through nested `@entity` objects, and imports. The schema always describes the last value written to each field.
 * `null` is accepted for any field and does not set its type. A field first seen with `null` takes the type of the first non-null value written later.
 * `DELETE /api/<entity>` also removes the inferred schema of the entity. A manual schema is kept.
-* When the stored schema of an entity cannot be read, every write to that entity answers `500` and writes nothing. `PUT /api/<entity>/schema` writes a new schema and lets writes through again. `DELETE /api/<entity>` removes the schema only when its content is damaged; on any other read error it answers `500` and removes nothing.
+* When the stored schema of an entity cannot be read, every request that creates or updates a document of that entity answers `500` and writes nothing. `PUT /api/<entity>/schema` writes a new schema and lets writes through again. `DELETE /api/<entity>` still works when the content of the schema is damaged: it removes the type and that schema, even a manual one. On any other read error, it answers `500` and removes nothing.
 * A schema that would be stored deeper than 10000 levels is refused with `400`, by `PUT /api/<entity>/schema` and by the creation of a type. A document too deep for its inferred schema is accepted and leaves the schema unchanged.
 
 This applies whatever the value of `api.schema.strict`. Strict mode (rejecting unknown fields and reporting missing `required` fields) only applies to **manual** schemas: with `strict = true`, inferred fields are recorded as `required = true`, but this flag is only enforced once the schema becomes manual, for example after `PUT /api/<entity>/schema`.
