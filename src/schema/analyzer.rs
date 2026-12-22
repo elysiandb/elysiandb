@@ -731,7 +731,7 @@ fn storable_structure(id: &[u8], fields: Map) -> Map {
 pub fn storable_within_limit(entity: &Entity) -> Option<Map> {
     let (fields, depth) = fields_to_map_and_depth(&entity.fields);
 
-    (1 + 2 * depth <= MAX_NESTING_DEPTH).then(|| storable_structure(&entity.id, fields))
+    (2 * depth < MAX_NESTING_DEPTH).then(|| storable_structure(&entity.id, fields))
 }
 
 fn field_map(v: &Field) -> Map {

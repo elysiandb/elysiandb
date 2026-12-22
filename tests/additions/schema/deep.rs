@@ -1,4 +1,4 @@
-use elysiandb::gocompat::json::{self, Map, Value};
+use elysiandb::gocompat::json::{Map, Value};
 use elysiandb::schema::{self, ValidationError};
 
 use super::{serial, set_schema_config, sub_map};

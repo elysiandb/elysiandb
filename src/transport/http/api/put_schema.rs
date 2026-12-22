@@ -30,7 +30,7 @@ pub(crate) fn encode_storable(entity: &[u8], storable: &Map) -> Vec<u8> {
 
 pub(crate) fn refuse_too_deep(ctx: &mut RequestCtx) {
     ctx.set_status_code(STATUS_BAD_REQUEST);
-    ctx.set_body_string(&format!(r#"{{"error":"{SCHEMA_TOO_DEEP_MESSAGE}"}}"#));
+    ctx.set_body_string(format!(r#"{{"error":"{SCHEMA_TOO_DEEP_MESSAGE}"}}"#));
 }
 
 pub(crate) fn report_unsaved(ctx: &mut RequestCtx) {

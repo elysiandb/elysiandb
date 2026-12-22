@@ -234,8 +234,9 @@ fn failure_message(err: &BoxError) -> String {
         Some(WriteFailure::ReferencePathTooLong) => "reference path too long",
         Some(WriteFailure::TooManyReferences) => "too many references",
         Some(WriteFailure::TooLarge) => "write too large",
+        Some(WriteFailure::Unreadable) => "Error processing request",
         None if stops_import(err) => return err.to_string(),
-        Some(WriteFailure::Unreadable) | None => "Error processing request",
+        None => "Error processing request",
     };
 
     message.to_string()
@@ -503,10 +504,15 @@ fn check_import_schemas<T: ImportItem>(data: &BTreeMap<Vec<u8>, Vec<T>>) -> bool
         }
         Ok(())
     });
-    let readable = result.is_ok();
-    log_write_error("import", b"*", result);
+    let Err(err) = result else {
+        return true;
+    };
+    if failure_of(&err) != Some(WriteFailure::Unreadable) {
+        return true;
+    }
+    log_write_error("import", b"*", Err(err));
 
-    readable
+    false
 }
 
 fn empty_for_import(entity: &[u8]) -> Result<(), BoxError> {

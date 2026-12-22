@@ -532,13 +532,13 @@ fn test_a_disk_that_fills_before_empty_entities_leaves_them_as_they_were() {
 struct Meddling {
     doc: Map,
     accesses: Cell<usize>,
-    change_on_second_access: bool,
+    change_inside_the_batch: bool,
 }
 
 impl Meddling {
     fn accessed(&self) {
         self.accesses.set(self.accesses.get() + 1);
-        if self.change_on_second_access && self.accesses.get() == 2 {
+        if self.change_inside_the_batch && self.accesses.get() == 3 {
             let Some(e) = storage::engine() else {
                 panic!("the storage engine is not open");
             };
@@ -597,7 +597,7 @@ fn test_a_batch_run_again_writes_every_nested_entity_and_rejects_once() {
             Meddling {
                 doc: item,
                 accesses: Cell::new(0),
-                change_on_second_access: i == 3,
+                change_inside_the_batch: i == 3,
             }
         })
         .collect();
@@ -690,7 +690,7 @@ impl Repairing {
 impl ImportItem for Repairing {
     fn document(&self) -> Option<&Map> {
         self.accesses.set(self.accesses.get() + 1);
-        if self.accesses.get() == 3
+        if self.accesses.get() == 4
             && let Some(fs) = &self.repair
         {
             fs.fail_log_writes(false);

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -752,6 +753,31 @@ fn an_import_empties_nothing_when_a_schema_cannot_be_read() {
 
     f.reads_work();
     assert_nothing_imported();
+}
+
+#[test]
+fn an_import_that_meets_an_unreadable_document_says_so() {
+    let _s = setup();
+    write("person", r#"{"id":"p1","name":"Ann"}"#);
+    damage("person", "p1");
+    let book = r#"{"id":"b1","author":{"@entity":"person","id":"p1","name":"Bob"}}"#;
+
+    assert_failed(send(
+        "POST",
+        "/api/import",
+        &format!(r#"{{"book":[{book}]}}"#),
+    ));
+    assert_eq!(bytes("person", "p1").as_deref(), Some(BROKEN));
+    assert_eq!(bytes("book", "b1"), None);
+
+    let mut data = BTreeMap::from([(b"book".to_vec(), vec![map(book)])]);
+    let rejected = api::import_all(&mut data);
+    let messages: Vec<&str> = rejected
+        .iter()
+        .flat_map(|r| r.errors.iter().map(|e| e.message.as_str()))
+        .collect();
+    assert_eq!(messages, ["Error processing request"]);
+    assert_eq!(bytes("book", "b1"), None);
 }
 
 #[test]
