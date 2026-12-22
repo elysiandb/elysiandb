@@ -1216,6 +1216,8 @@ curl -X POST http://localhost:8089/api/book \
 
 ElysianDB provides two complementary schema systems: **automatic inference** and **manual strict schemas**, both now supporting **required fields**.
 
+If your application forwards data from its own users to ElysianDB, check it first: accept only the fields and types you expect, and reject everything else. ElysianDB does not know what each of your users is allowed to set.
+
 ---
 
 ## 1. Automatic Schema Inference
@@ -2581,6 +2583,8 @@ PUT /api/tx/{txId}/entity/{entity}/{id}
 
 Body contains the fields to update.
 
+The document must already be stored when the update is queued. Otherwise the request is answered `400` with `{"error":"entity not found"}`, even if an earlier operation of the same transaction creates the document: put all of its fields in the write.
+
 Delete:
 
 ```
@@ -2588,6 +2592,8 @@ DELETE /api/tx/{txId}/entity/{entity}/{id}
 ```
 
 Each operation is stored in memory and not applied until commit.
+
+An operation is part of the transaction only when its request is answered `200`. An operation answered with an error, such as `400` or `403`, is not queued and the transaction stays open: a commit applies the queued operations without it. To apply either every operation or none, roll back as soon as one is refused.
 
 #### Commit
 
@@ -2611,9 +2617,8 @@ Transactions are isolated from the live datastore until committed. Operations ac
 
 Before writing anything, a commit checks the whole sequence of operations against the current data:
 
-* each update must target a document that exists at that point of the sequence, taking the earlier writes and deletes of the transaction into account (an update after a delete of the same document fails)
+* each update must target a document that exists at that point of the sequence (an update after a delete of the same document fails)
 * each write must pass schema validation, taking into account the schema changes made by the earlier operations of the transaction
-* sub-entities created by nested writes count as existing documents for the next operations
 
 If any check fails, the transaction is aborted, and no changes are applied. Otherwise the operations are applied sequentially:
 
@@ -2626,8 +2631,9 @@ Commits run one at a time. Requests outside transactions are not blocked during 
 ### Error Handling
 
 * Unknown transaction identifiers return an error for commit or when retrieving the transaction.
-* Write validation errors cause commit to fail, without applying any operation.
-* Updates on missing entities cause commit to fail, without applying any operation, including when the entity was deleted by another request after the update was queued.
+* An operation refused when it is added is not part of the transaction (see Add Operations).
+* Write validation errors found at commit cause the commit to fail, without applying any operation.
+* An update is refused when its document is not stored. If the document is deleted after the update was queued, by another request or by the transaction itself, the commit fails without applying any operation.
 * Rollback on unknown transactions succeeds without effect.
 
 ### Use Cases

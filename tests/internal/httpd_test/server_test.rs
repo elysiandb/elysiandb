@@ -1338,3 +1338,231 @@ fn test_a_panic_under_a_fatal_guard_still_ends_the_process() {
     assert_eq!(out.status.code(), Some(2), "{:?}", out.status);
     assert_eq!(text(&out.stderr), "fatal error: guarded failure\n");
 }
+
+fn send_in_pieces(ts: &TestServer, raw: &[u8], cuts: &[usize]) -> (String, bool) {
+    let mut c = ts.connect();
+    let _ = c.set_nodelay(true);
+    let mut from = 0;
+    for &to in cuts.iter().chain(std::iter::once(&raw.len())) {
+        if to <= from {
+            continue;
+        }
+        let _ = c.write_all(&raw[from..to]);
+        from = to;
+        std::thread::sleep(Duration::from_micros(300));
+    }
+    let (out, closed) = read_response(
+        &mut c,
+        Until::Quiet(Duration::from_millis(400), Duration::from_secs(10)),
+    );
+    (mask_date(&out), closed)
+}
+
+fn piece_plans(raw: &[u8]) -> Vec<Vec<usize>> {
+    let every: Vec<usize> = (1..raw.len()).collect();
+    let around_line_ends: Vec<usize> = raw
+        .iter()
+        .enumerate()
+        .filter(|&(_, &b)| b == b'\r' || b == b'\n')
+        .flat_map(|(i, _)| [i, i + 1])
+        .collect();
+    let odd: Vec<usize> = (1..raw.len()).step_by(7).collect();
+    vec![Vec::new(), every, around_line_ends, odd]
+}
+
+#[test]
+fn test_requests_sent_in_pieces_get_the_same_bytes_as_sent_whole() {
+    let _g = serial();
+    let _logs = LogCapture::start();
+    let ts = server();
+    let pipeline = [
+        b"GET /plain HTTP/1.1\r\nHost: h\r\n\r\n".as_slice(),
+        b"\r\nPOST /c HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\n\r\nabc",
+        b"POST /c HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2;e=1\r\nde\r\n0\r\nX-T: 1\r\nX-U: 2\r\n\r\n",
+        b"POST /c HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nz\r\n0\r\n\r\n",
+        b"GET /c HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n",
+    ]
+    .concat();
+    let served = |status: &str, body: &str, close: bool| {
+        format!(
+            "HTTP/1.1 {status}\r\nServer: ElysianDB\r\nDate: <DATE>\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n{}\r\n{body}",
+            body.len(),
+            if close { "Connection: close\r\n" } else { "" }
+        )
+    };
+    let bad = served("400 Bad Request", "bad request", true);
+    let cases: Vec<(Vec<u8>, String)> = vec![
+        (
+            pipeline,
+            [
+                served("200 OK", "hello", false),
+                served("200 OK", "POST /c|/c|/c|h|abc", false),
+                served("200 OK", "POST /c|/c|/c|h|abcde", false),
+                served("200 OK", "POST /c|/c|/c|h|z", false),
+                served("200 OK", "GET /c|/c|/c|h|", true),
+            ]
+            .concat(),
+        ),
+        (b"BAD\r\n".to_vec(), bad.clone()),
+        (b"GET / HTTP/1.x\r\n".to_vec(), bad.clone()),
+        (b"GET / HTTP/1.1\r\nHost: h\r\nBad Header\r\n\r\n".to_vec(), bad.clone()),
+        (
+            b"POST /c HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nz\r\n0\r\n X: 1\r\n\r\n".to_vec(),
+            bad.clone(),
+        ),
+    ];
+    for (raw, want) in &cases {
+        for cuts in piece_plans(raw) {
+            let (got, closed) = send_in_pieces(&ts, raw, &cuts);
+            assert_eq!(&got, want, "{} {cuts:?}", text(raw));
+            assert!(closed, "{} {cuts:?}", text(raw));
+        }
+    }
+}
+
+fn served_then_closed(ts: &TestServer, raw: &[u8]) -> (String, bool) {
+    let mut c = ts.connect();
+    let _ = c.write_all(raw);
+    let (out, closed) = read_response(&mut c, Until::Close(Duration::from_secs(10)));
+    (mask_date(&out), closed)
+}
+
+const NEXT: &[u8] = b"GET /next HTTP/1.1\r\nHost: h\r\n\r\n";
+
+fn hello_answer(connection: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\nServer: ElysianDB\r\nDate: <DATE>\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 21\r\n{connection}\r\nPOST /c|/c|/c|h|hello"
+    )
+}
+
+#[test]
+fn test_a_chunked_request_with_a_declared_length_closes_after_its_response() {
+    let _g = serial();
+    let ts = server();
+    for head in [
+        "Transfer-Encoding: chunked\r\nContent-Length: 5\r\n",
+        "Content-Length: 5\r\nTransfer-Encoding: chunked\r\n",
+        "Content-Length: 5\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n",
+        "Transfer-Encoding: chunked\r\nContent-Length: zz\r\n",
+    ] {
+        let raw = [
+            format!("POST /c HTTP/1.1\r\nHost: h\r\n{head}\r\n5\r\nhello\r\n0\r\n\r\n").as_bytes(),
+            NEXT,
+        ]
+        .concat();
+        let (got, closed) = served_then_closed(&ts, &raw);
+        assert_eq!(got, hello_answer("Connection: close\r\n"), "{head}");
+        assert!(closed, "{head}");
+    }
+
+    let raw = [
+        b"POST /c HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+            .as_slice(),
+        b"GET /c HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n",
+    ]
+    .concat();
+    let (got, closed) = served_then_closed(&ts, &raw);
+    assert_eq!(parse_responses(got.as_bytes()).len(), 2, "{got}");
+    assert!(got.starts_with(&hello_answer("")), "{got}");
+    assert!(closed);
+}
+
+#[test]
+fn test_a_chunked_http10_request_closes_after_its_response() {
+    let _g = serial();
+    let ts = server();
+    for connection in ["", "Connection: keep-alive\r\n"] {
+        let raw = [
+            format!(
+                "POST /c HTTP/1.0\r\nHost: h\r\nTransfer-Encoding: chunked\r\n{connection}\r\n5\r\nhello\r\n0\r\n\r\n"
+            )
+            .as_bytes(),
+            NEXT,
+        ]
+        .concat();
+        let (got, closed) = served_then_closed(&ts, &raw);
+        assert_eq!(got, hello_answer("Connection: close\r\n"), "{connection}");
+        assert!(closed, "{connection}");
+    }
+
+    let raw = [
+        b"POST /c HTTP/1.0\r\nHost: h\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello"
+            .as_slice(),
+        b"GET /c HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n",
+    ]
+    .concat();
+    let (got, closed) = served_then_closed(&ts, &raw);
+    assert_eq!(parse_responses(got.as_bytes()).len(), 2, "{got}");
+    assert!(
+        got.starts_with(&hello_answer("Connection: keep-alive\r\n")),
+        "{got}"
+    );
+    assert!(closed);
+}
+
+const BAD_REQUEST: &str = "HTTP/1.1 400 Bad Request\r\nServer: ElysianDB\r\nDate: <DATE>\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad request";
+
+const LAST: &[u8] = b"GET /c HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n";
+
+const LAST_ANSWER: &str = "HTTP/1.1 200 OK\r\nServer: ElysianDB\r\nDate: <DATE>\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 15\r\nConnection: close\r\n\r\nGET /c|/c|/c|h|";
+
+#[test]
+fn test_chunked_trailer_lines_are_read_as_sent() {
+    let _g = serial();
+    let _logs = LogCapture::start();
+    let ts = server();
+    let head =
+        b"POST /c HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n";
+    let served = [hello_answer("").as_str(), LAST_ANSWER].concat();
+    for trailers in [b"0ab: 1\r\n\r\n".as_slice(), b"0x-a: 1\r\nX-U: 2\r\n\r\n"] {
+        let raw = [head.as_slice(), trailers, LAST].concat();
+        for cuts in [Vec::new(), vec![head.len() + 1]] {
+            let (got, closed) = send_in_pieces(&ts, &raw, &cuts);
+            assert_eq!(got, served, "{} {cuts:?}", text(trailers));
+            assert!(closed, "{} {cuts:?}", text(trailers));
+        }
+    }
+
+    let raw = [head.as_slice(), b"0\r\n\r\n", NEXT].concat();
+    let (got, closed) = served_then_closed(&ts, &raw);
+    assert_eq!(got, BAD_REQUEST);
+    assert!(closed);
+}
+
+fn chunked_post(size_line: &str, rest: &str, then: &[u8]) -> Vec<u8> {
+    [
+        format!(
+            "POST /c HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n{size_line}\r\n{rest}"
+        )
+        .as_bytes(),
+        then,
+    ]
+    .concat()
+}
+
+#[test]
+fn test_a_chunk_size_followed_by_other_text_is_refused() {
+    let _g = serial();
+    let _logs = LogCapture::start();
+    let ts = server();
+    for line in ["5xyz", "5-1", "5\0", "5 x", "5 5", "0x5", "5;a\nb"] {
+        let raw = chunked_post(line, "hello\r\n0\r\n\r\n", NEXT);
+        let (got, closed) = served_then_closed(&ts, &raw);
+        assert_eq!(got, BAD_REQUEST, "{line:?}");
+        assert!(closed, "{line:?}");
+    }
+    let raw = chunked_post("5", "hello\r\n0xyz\r\n\r\n", NEXT);
+    let (got, closed) = served_then_closed(&ts, &raw);
+    assert_eq!(got, BAD_REQUEST);
+    assert!(closed);
+
+    let served = [hello_answer("").as_str(), LAST_ANSWER].concat();
+    for line in ["5", "5 ", "5 ;a=b", "5\t;a", "5;a=\"x y\"", "5 ; a"] {
+        for last in ["0", "0 ", "0;z", "0 \t; z"] {
+            let raw = chunked_post(line, &format!("hello\r\n{last}\r\n\r\n"), LAST);
+            let (got, closed) = served_then_closed(&ts, &raw);
+            assert_eq!(got, served, "{line:?} {last:?}");
+            assert!(closed, "{line:?} {last:?}");
+        }
+    }
+}
