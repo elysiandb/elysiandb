@@ -30,8 +30,8 @@ use crate::storage;
 
 use super::archive::{
     FORMAT, FORMAT_VERSION, IncompleteRestoreError, KEY_PATH, KV_ENCODING_BASE64, KV_PATH, KvEntry,
-    MANIFEST_PATH, Manifest, entity_path, hex, invalid_archive, json_text, quote, schema_path,
-    text, value_text,
+    MANIFEST_PATH, Manifest, UnfinishedRestoreError, entity_path, hex, invalid_archive, json_text,
+    quote, schema_path, text, value_text,
 };
 use super::create::{contains, create_temp, simple_document_id};
 
@@ -274,7 +274,9 @@ pub fn apply<R: Read + Send>(src: R, manifest: &Manifest) -> Result<Report, BoxE
     mark_restoring()?;
     let _fatal = crate::sync::FatalOnPanic;
 
-    security::write_key(&key)?;
+    if let Err(err) = security::write_key(&key) {
+        return Err(Box::new(UnfinishedRestoreError { err: Box::new(err) }));
+    }
 
     match replace_data(&mut archive, manifest) {
         Ok(report) => {

@@ -7,7 +7,7 @@ mod status;
 pub use archive::{
     ArchiveError, EntityManifest, FILE_NAME_EXTENSION, FORMAT, FORMAT_VERSION,
     IncompleteRestoreError, KEY_PATH, KV_ENCODING_BASE64, KV_PATH, KvEntry, MANIFEST_PATH,
-    Manifest, entity_path, file_name, schema_path,
+    Manifest, UnfinishedRestoreError, entity_path, file_name, schema_path,
 };
 pub use create::{Options, Source, create, prepare, write_file};
 pub(crate) use create::{close_file, create_temp};
