@@ -685,7 +685,7 @@ fn test_a_short_head_above_the_limit_never_outgrows_the_first_bytes() {
     st.leftover = head("GET", "/", &format!("X-Pad: {}\r\n", "p".repeat(3000)));
     st.leftover.truncate(3000);
     st.leftover.shrink_to_fit();
-    st.stage = Stage::Head;
+    st.stage = Stage::Head(Heading::default());
     peer.write_all(&[b'p'; 8000]).expect("send");
     while st.leftover.len() < RECEIVE_FIRST {
         server.inner.fill(&mut st, Instant::now());
@@ -834,7 +834,7 @@ fn test_a_resumed_request_leads_only_without_room() {
         hold.resize(if crowded { LIMIT } else { 0 });
         let (mut st, _peer) = pair();
         st.leftover = post("/body", BODY, 100);
-        st.stage = Stage::Head;
+        st.stage = Stage::Head(Heading::default());
         inner.resumed(st);
         assert_eq!(inner.received.led(), crowded);
         *inner.poller.lock() = None;
@@ -1223,4 +1223,39 @@ fn test_requests_that_never_wait_are_not_reported() {
     drop(full);
     assert_eq!(s.held(), 0);
     assert!(s.server.inner.last_held_log.lock().is_none());
+}
+
+#[test]
+fn test_a_head_received_byte_by_byte_is_parsed_once_its_lines_can_end() {
+    let server = still(0);
+    let mut raw = b"\r\n\r\nGET /h HTTP/1.1\r\n".to_vec();
+    for i in 0..200 {
+        raw.extend_from_slice(format!("X-{i}: v\r\n").as_bytes());
+    }
+    raw.extend_from_slice(b"\r\n");
+    let (mut st, _peer) = pair();
+    st.stage = Stage::Head(Heading::default());
+    for (i, &b) in raw.iter().enumerate() {
+        st.leftover.push(b);
+        let verdict = server.inner.frame(&mut st);
+        if i + 1 < raw.len() {
+            assert_eq!(verdict, Verdict::More, "{i}");
+            let Stage::Head(h) = st.stage else {
+                panic!("{i} {:?}", st.stage);
+            };
+            assert_eq!(h.searched, i + 1);
+            assert!(h.parsed <= 1, "{i} {}", h.parsed);
+        } else {
+            assert_eq!(verdict, Verdict::Go);
+        }
+    }
+    assert_eq!(st.stage, Stage::Ready);
+
+    let (mut st, _peer) = pair();
+    for &b in b"BAD\r" {
+        st.leftover.push(b);
+        assert_eq!(server.inner.frame(&mut st), Verdict::More);
+    }
+    st.leftover.push(b'\n');
+    assert_eq!(server.inner.frame(&mut st), Verdict::Go);
 }

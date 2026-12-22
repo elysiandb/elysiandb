@@ -416,7 +416,7 @@ impl Request {
                     return Ok(());
                 }
                 Err(_) if read_eof => return Err(TrailerOutcome::Eof),
-                Err(TrailerError::Eof | TrailerError::Invalid) => {
+                Err(TrailerError::Invalid) => {
                     return Err(TrailerOutcome::Fail(RequestError::bad(
                         REASON_INVALID_CHUNKED_BODY,
                     )));
@@ -653,20 +653,24 @@ fn parse_chunk_size<R: Read>(r: &mut BufReader<R>) -> Result<i64, RequestError> 
         Err(HexErr::Io(e)) => return Err(RequestError::direct_io(e)),
         Err(HexErr::Empty | HexErr::TooLarge) => return Err(broken_chunk(None)),
     };
+    let mut extension = false;
     loop {
         let c = match r.read_byte() {
             Ok(c) => c,
             Err(ReadErr::Eof) => return Err(broken_chunk(None)),
             Err(ReadErr::Io(e)) => return Err(broken_chunk(Some(&e))),
         };
-        if c != b'\r' {
-            if c == b'\n' {
-                return Err(broken_chunk(None));
+        match c {
+            b'\r' => {
+                r.unread_byte();
+                break;
             }
-            continue;
+            b'\n' => return Err(broken_chunk(None)),
+            _ if extension => {}
+            b' ' | b'\t' => {}
+            b';' => extension = true,
+            _ => return Err(broken_chunk(None)),
         }
-        r.unread_byte();
-        break;
     }
     for exp in [b'\r', b'\n'] {
         match r.read_byte() {
