@@ -837,7 +837,7 @@ fn an_error_names_the_path_of_the_field_it_is_about() {
 #[test]
 fn a_migration_that_stops_writes_the_audit_and_the_document() {
     let _s = setup();
-    write("node", r#"{"id":"n1","size":"L"}"#);
+    write("node", r#"{"id":"n1","size":{}}"#);
     seed(
         "node",
         "n2",
@@ -849,8 +849,19 @@ fn a_migration_that_stops_writes_the_audit_and_the_document() {
 
     let text = captured.text();
     assert_eq!(reply.0, 500, "{}", reply.1);
-    assert!(text.contains("migration failed"), "{text}");
-    assert!(text.contains("updated="), "{text}");
+    assert!(
+        text.contains("msg=\"migration stopped\"") && text.contains("id=n2 migrated=1 "),
+        "{text}"
+    );
+    assert!(
+        text.contains("msg=\"migration failed\"") && text.contains("updated=1 "),
+        "{text}"
+    );
+    assert_stored(
+        "node",
+        "n1",
+        r#"{"id":"n1","parent":{"size":{"width":3}},"size":"L"}"#,
+    );
 }
 
 #[test]
@@ -900,7 +911,7 @@ fn a_document_linked_by_a_migration_belongs_to_the_caller() {
 }
 
 #[test]
-fn a_transaction_and_an_import_check_relink_stored_copies() {
+fn a_transaction_update_relinks_stored_copies() {
     let _s = setup();
     write("person", r#"{"id":"p1","name":"New"}"#);
     seed(
@@ -926,4 +937,321 @@ fn a_transaction_and_an_import_check_relink_stored_copies() {
         "t1",
         r#"{"id":"t1","title":"T","members":[{"@entity":"person","id":"p1"}]}"#,
     );
+}
+
+#[test]
+fn the_write_simulation_relinks_stored_copies() {
+    let _s = setup();
+    let mut simulation = api::WriteSimulation::new(
+        Box::new(|_| None),
+        Box::new(|_, _| {
+            Some(map(
+                r#"{"id":"t1","members":[{"@entity":"person","id":"p1","name":"Old"}]}"#,
+            ))
+        }),
+    );
+
+    assert!(simulation.update(b"team", b"t1", &map(r#"{"title":"T"}"#)));
+
+    assert_eq!(
+        simulation.read(b"team", b"t1"),
+        Some(map(
+            r#"{"id":"t1","title":"T","members":[{"@entity":"person","id":"p1"}]}"#
+        ))
+    );
+}
+
+fn links(prefix: &str, count: usize) -> String {
+    let items: Vec<String> = (0..count)
+        .map(|i| format!(r#"{{"@entity":"item","id":"{prefix}{i}"}}"#))
+        .collect();
+    format!("[{}]", items.join(","))
+}
+
+#[test]
+fn an_import_check_uses_the_stored_links() {
+    let _s = setup();
+    seed(
+        "person",
+        "p1",
+        &format!(
+            r#"{{"id":"p1","friend":{{"@entity":"person","id":"p2","pals":{}}}}}"#,
+            links("a", 5000)
+        ),
+    );
+    let team = map(&format!(
+        r#"{{"id":"t1","lead":{{"@entity":"person","id":"p1","more":{}}}}}"#,
+        links("b", 5000)
+    ));
+    let data = std::collections::BTreeMap::from([(b"team".to_vec(), vec![team])]);
+
+    assert!(api::import_reference_rejections(&data).is_empty());
+}
+
+#[test]
+fn an_object_without_an_id_under_a_linked_document_is_created_once() {
+    let _s = setup();
+    write("book", r#"{"id":"b1"}"#);
+    write("book", r#"{"id":"b2"}"#);
+
+    assert_ok(set(
+        "book",
+        r#"{"author":{"@entity":"author","id":"a1","pet":{"@entity":"pet","name":"x"}}}"#,
+    ));
+
+    assert_eq!(count("pet"), 1);
+    for book in ["b1", "b2"] {
+        assert_stored(
+            "book",
+            book,
+            &format!(r#"{{"id":"{book}","author":{{"@entity":"author","id":"a1"}}}}"#),
+        );
+    }
+}
+
+#[test]
+fn a_later_operation_sees_what_an_earlier_one_set_through_another_field() {
+    let _s = setup();
+    write("person", r#"{"id":"p1"}"#);
+    write(
+        "node",
+        r#"{"id":"n1","a":{"@entity":"person","id":"p1"},"b":{"@entity":"person","id":"p1"}}"#,
+    );
+
+    assert_ok(migrate("node", r#"[{"set":[{"a.tag":{}},{"b.tag.x":1}]}]"#));
+
+    assert_stored("person", "p1", r#"{"id":"p1","tag":{"x":1}}"#);
+}
+
+#[test]
+fn an_object_that_targets_the_migrated_document_is_written_to_it() {
+    let _s = setup();
+    write("node", r#"{"id":"n1"}"#);
+
+    assert_ok(set(
+        "node",
+        r#"{"self":{"@entity":"node","id":"n1","title":"T"}}"#,
+    ));
+
+    assert_stored(
+        "node",
+        "n1",
+        r#"{"id":"n1","title":"T","self":{"@entity":"node","id":"n1"}}"#,
+    );
+}
+
+#[test]
+fn an_owner_refused_in_a_later_operation_leaves_nothing_written() {
+    let _s = setup();
+    write("node", r#"{"id":"n1"}"#);
+
+    let reply = migrate(
+        "node",
+        r#"[{"set":[{"a":1},{"x":{"@entity":"label","id":"l1","_elysiandb_core_username":"bob"}}]}]"#,
+    );
+
+    assert_eq!(reply.0, 400, "{}", reply.1);
+    assert_stored("node", "n1", r#"{"id":"n1"}"#);
+}
+
+#[test]
+fn a_document_reached_by_no_path_is_not_counted() {
+    let _s = setup();
+    write("person", r#"{"id":"p1"}"#);
+    write("node", r#"{"id":"n1","owner":{"@entity":"person","id":"p1"}}"#);
+    write(
+        "node",
+        r#"{"id":"n2","owner":{"@entity":"person","id":"gone"}}"#,
+    );
+    let queries = api::parse_migration_query(br#"[{"set":[{"owner.age":3}]}]"#, b"node");
+
+    assert_eq!(api::execute_migrations_count(&queries), (1, Ok(())));
+}
+
+#[test]
+fn a_refused_request_writes_nothing_to_the_store() {
+    let _s = setup();
+    write("node", r#"{"id":"n1"}"#);
+    let engine = storage::engine().expect("the store is open");
+    let types = engine.types();
+    let version = engine.snapshot(b"node").version();
+
+    let reply = migrate(
+        "node",
+        r#"[{"set":[{"child":{"@entity":"label","id":"l1","n":1}},{"child.n.x":1}]}]"#,
+    );
+
+    assert_eq!(reply.0, 500, "{}", reply.1);
+    assert_eq!(engine.types(), types);
+    assert_eq!(engine.snapshot(b"node").version(), version);
+}
+
+#[test]
+fn a_schema_learned_by_an_operation_is_seen_by_the_next() {
+    let _s = setup();
+    write("author", r#"{"id":"a1","name":"Ann"}"#);
+    write("book", r#"{"id":"b1","author":{"@entity":"author","id":"a1"}}"#);
+    api::update_entity_schema(b"author", &map(r#"{"name":"string"}"#));
+
+    let reply = migrate(
+        "book",
+        r#"[{"set":[{"author.age":3},{"author.age":"x"}]}]"#,
+    );
+
+    assert_eq!(reply.0, 400, "{}", reply.1);
+    assert_stored("author", "a1", r#"{"id":"a1","name":"Ann"}"#);
+}
+
+#[test]
+fn the_unreadable_document_is_the_error_before_an_impossible_path() {
+    let _s = setup();
+    write("author", r#"{"id":"a1","name":"Ann"}"#);
+    write(
+        "book",
+        r#"{"id":"b1","title":"T","author":{"@entity":"author","id":"a1"}}"#,
+    );
+    damage("author", "a1");
+
+    let reply = set("book", r#"{"author.age":1,"title.size":2}"#);
+
+    assert_eq!(
+        reply,
+        (500, r#"{"error":"Error processing request"}"#.to_string())
+    );
+}
+
+fn deep_path(segments: usize) -> String {
+    vec!["a"; segments].join(".")
+}
+
+#[test]
+fn a_path_that_makes_a_document_too_deep_writes_nothing() {
+    let _s = setup();
+    write("item", r#"{"id":"i1"}"#);
+    let value = format!("{}1{}", r#"{"v":"#.repeat(100), "}".repeat(100));
+    let too_deep = refused("Migration failed: path is too deep: at most 10000 levels");
+
+    assert_eq!(
+        set("item", &format!(r#"{{"{}":{value}}}"#, deep_path(9990))),
+        too_deep
+    );
+    assert_eq!(
+        set("item", &format!(r#"{{"{}":true}}"#, deep_path(10001))),
+        too_deep
+    );
+
+    assert_stored("item", "i1", r#"{"id":"i1"}"#);
+}
+
+#[test]
+fn a_path_of_the_deepest_allowed_level_is_read_back() {
+    let _s = crate::hook::setup_with(|cfg| {
+        cfg.api.hooks.enabled = false;
+        cfg.api.schema.enabled = false;
+    });
+    write("item", r#"{"id":"i1"}"#);
+
+    assert_ok(set("item", &format!(r#"{{"{}":true}}"#, deep_path(10000))));
+
+    assert!(stored("item", "i1").is_some_and(|doc| doc.contains_key("a")));
+}
+
+fn nested(levels: usize) -> String {
+    format!("{}1{}", r#"{"a":"#.repeat(levels), "}".repeat(levels))
+}
+
+fn setup_without_schema() -> crate::hook::Setup {
+    crate::hook::setup_with(|cfg| {
+        cfg.api.hooks.enabled = false;
+        cfg.api.schema.enabled = false;
+    })
+}
+
+fn request(method: &str, path: &str, body: &str) -> (u16, String) {
+    let h = boot::new_http_handler(boot::new_router());
+    let mut req = Request::new();
+    req.header.set_method(method);
+    req.set_request_uri(path);
+    req.header.set_content_type("application/json");
+    req.set_body(body.as_bytes());
+    let mut ctx = RequestCtx::new();
+    ctx.init(&req, None);
+    h(&mut ctx);
+
+    (
+        ctx.response.status_code(),
+        String::from_utf8_lossy(ctx.response.body()).into_owned(),
+    )
+}
+
+#[test]
+fn a_deep_document_keeps_the_depth_limit_when_migrated() {
+    let _s = setup_without_schema();
+    let body = format!(r#"{{"id":"i1","z":{}}}"#, nested(9999));
+    assert_eq!(request("POST", "/api/item", &body).0, 200);
+
+    assert_ok(set("item", r#"{"note":1}"#));
+    let value = nested(100);
+    assert_eq!(
+        set("item", &format!(r#"{{"{}":{value}}}"#, deep_path(9990))),
+        refused("Migration failed: path is too deep: at most 10000 levels")
+    );
+    assert_ok(set("item", &format!(r#"{{"{}":{value}}}"#, deep_path(9900))));
+
+    let doc = stored("item", "i1").expect("i1");
+    assert!(doc.contains_key("a") && doc.contains_key("z"));
+}
+
+#[test]
+fn ordinary_writes_stay_within_the_depth_limit() {
+    let _s = setup_without_schema();
+    let dotted = vec!["a"; 12000].join(".");
+
+    let over = format!(r#"{{"id":"d0","a":{}}}"#, nested(10000));
+    assert_eq!(request("POST", "/api/item", &over).0, 400);
+    assert_eq!(count("item"), 0);
+
+    let full = format!(r#"{{"id":"d1","a":{}}}"#, nested(9999));
+    assert_eq!(request("POST", "/api/item", &full).0, 200);
+    let sub = format!(
+        r#"{{"id":"b1","x":{{"@entity":"part","id":"s1","a":{}}}}}"#,
+        nested(9998)
+    );
+    assert_eq!(request("POST", "/api/book", &sub).0, 200);
+    let named = format!(r#"{{"id":"d2","{dotted}":1}}"#);
+    assert_eq!(request("POST", "/api/item", &named).0, 200);
+
+    let update = format!(
+        r#"{{"b":{},"{dotted}":1,"x":{{"@entity":"part","id":"s1","{dotted}":{}}}}}"#,
+        nested(9999),
+        nested(9998)
+    );
+    assert_eq!(request("PUT", "/api/item/d1", &update).0, 200);
+
+    let imported = format!(r#"{{"box":[{{"id":"m1","a":{}}}]}}"#, nested(9997));
+    assert_eq!(request("POST", "/api/import", &imported).0, 200);
+
+    let begun = request("POST", "/api/tx/begin", "");
+    let id = begun.1.split('"').nth(3).expect("a transaction id");
+    let queued = format!(
+        r#"{{"id":"t1","{dotted}":1,"x":{{"@entity":"part","id":"s2","a":{}}}}}"#,
+        nested(9998)
+    );
+    let added = request("POST", &format!("/api/tx/{id}/entity/item"), &queued);
+    assert_eq!(added.0, 200, "{}", added.1);
+    assert_eq!(request("POST", &format!("/api/tx/{id}/commit"), "").0, 200);
+
+    for (entity, id) in [
+        ("item", "d1"),
+        ("item", "d2"),
+        ("item", "t1"),
+        ("book", "b1"),
+        ("part", "s1"),
+        ("part", "s2"),
+        ("box", "m1"),
+    ] {
+        assert!(stored(entity, id).is_some(), "{entity}/{id}");
+    }
+    let item = stored("item", "d2").expect("d2");
+    assert!(item.contains_key(&dotted));
 }

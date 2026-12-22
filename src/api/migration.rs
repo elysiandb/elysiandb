@@ -33,6 +33,7 @@ json_struct! {
 pub const ACTION_SET: &str = "set";
 
 const SHOWN_PATH: usize = 128;
+const MAX_DEPTH: usize = 10000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MigrationError {
@@ -44,6 +45,7 @@ pub enum MigrationError {
     LinkPath(String),
     LinkOwner(String),
     CoreTarget,
+    TooDeep,
     Schema(Vec<ValidationError>),
     Failed,
 }
@@ -68,6 +70,9 @@ impl fmt::Display for MigrationError {
                 "cannot set \"{path}\": the owner of a linked document cannot be changed"
             ),
             MigrationError::CoreTarget => f.write_str("core entity reference"),
+            MigrationError::TooDeep => {
+                write!(f, "path is too deep: at most {MAX_DEPTH} levels")
+            }
             MigrationError::Schema(errors) => match errors.first() {
                 Some(err) => err.to_error().fmt(f),
                 None => f.write_str("schema validation failed"),
@@ -192,6 +197,26 @@ fn carries_owner(value: &Value) -> bool {
     false
 }
 
+fn depth_of(value: &Value) -> usize {
+    let mut deepest = 0;
+    let mut stack = vec![(value, 1)];
+    while let Some((value, level)) = stack.pop() {
+        match value {
+            Value::Object(m) => {
+                deepest = deepest.max(level);
+                stack.extend(m.values().map(|v| (v, level + 1)));
+            }
+            Value::Array(items) => {
+                deepest = deepest.max(level);
+                stack.extend(items.iter().map(|v| (v, level + 1)));
+            }
+            _ => {}
+        }
+    }
+
+    deepest
+}
+
 fn properties(query: &MigrationQuery) -> impl Iterator<Item = (&String, &Value)> {
     query.properties.iter().flatten()
 }
@@ -220,6 +245,9 @@ fn check_request(queries: &[MigrationQuery]) -> Result<(), MigrationError> {
         if carries_owner(value) {
             return Err(MigrationError::LinkOwner(shown(path)));
         }
+        if path.split('.').count() + depth_of(value) > MAX_DEPTH {
+            return Err(MigrationError::TooDeep);
+        }
     }
 
     Ok(())
@@ -232,6 +260,7 @@ type Applied = (Vec<u8>, Vec<u8>, usize, usize, usize);
 struct Held {
     doc: Map,
     dirty: bool,
+    touched: bool,
     checked: BTreeMap<String, String>,
 }
 
@@ -297,6 +326,7 @@ fn read_document(tx: &mut Tx<'_>, pass: &mut Pass, target: &Target) -> Result<bo
         Held {
             doc,
             dirty: false,
+            touched: false,
             checked: BTreeMap::new(),
         },
     );
@@ -372,7 +402,7 @@ fn flush(tx: &mut Tx<'_>, pass: &mut Pass) -> Result<(), BoxError> {
 
 fn check_table(tx: &mut Tx<'_>, pass: &mut Pass) -> Result<(), BoxError> {
     for (target, held) in pass.table.iter_mut() {
-        if !held.dirty {
+        if !std::mem::take(&mut held.touched) {
             continue;
         }
 
@@ -382,6 +412,7 @@ fn check_table(tx: &mut Tx<'_>, pass: &mut Pass) -> Result<(), BoxError> {
         if let Some(limit) = reference_limit(&target.0, &held.doc) {
             return Err(stop(MigrationError::References(limit)));
         }
+        update_schema_if_needed(tx, &target.0, &held.doc);
     }
 
     Ok(())
@@ -470,10 +501,13 @@ fn apply(
     let last = parts[parts.len() - 1];
     let mut holder = Map::from([(last.to_string(), set.value.clone())]);
     let explicit = explicit_targets(set.value);
+    link_written(&mut holder, |name, id| {
+        applied.contains(&posed_key(name, id, set))
+    });
     let subs = extract_sub_entities(b"", &mut holder);
     if !subs.is_empty() {
         for sub in subs {
-            write_posed(tx, job, pass, applied, set, &explicit, sub)?;
+            write_posed(tx, job, pass, set, &explicit, sub)?;
         }
         if !read_document(tx, pass, target)? {
             return Ok(());
@@ -487,6 +521,7 @@ fn apply(
     set_nested_field(&mut held.doc, &parts[at..].join("."), value)
         .map_err(|err| stop(MigrationError::NotAnObject(err)))?;
     held.dirty = true;
+    held.touched = true;
     if at > 0 {
         held.checked
             .insert(parts[at].to_string(), parts[..at].join("."));
@@ -517,11 +552,40 @@ fn explicit_targets(value: &Value) -> HashSet<Target> {
     targets
 }
 
+fn posed_key(name: &[u8], id: &[u8], set: &Set<'_>) -> Applied {
+    (name.to_vec(), id.to_vec(), set.op, set.index, usize::MAX)
+}
+
+fn link_written(map: &mut Map, written: impl Fn(&[u8], &[u8]) -> bool) {
+    let mut stack: Vec<&mut Value> = map.values_mut().collect();
+    while let Some(value) = stack.pop() {
+        match value {
+            Value::Object(m) => {
+                let target = sub_entity_name(m).zip(explicit_id(m).map(str::to_string));
+                match target {
+                    Some((name, id)) if written(name.as_bytes(), id.as_bytes()) => {
+                        *m = Map::from([
+                            ("@entity".to_string(), Value::String(name)),
+                            ("id".to_string(), Value::String(id)),
+                        ]);
+                    }
+                    _ => stack.extend(m.values_mut()),
+                }
+            }
+            Value::Array(items) => stack.extend(
+                items
+                    .iter_mut()
+                    .filter(|item| matches!(item, Value::Object(_))),
+            ),
+            _ => {}
+        }
+    }
+}
+
 fn write_posed(
     tx: &mut Tx<'_>,
     job: &Job<'_>,
     pass: &mut Pass,
-    applied: &HashSet<Applied>,
     set: &Set<'_>,
     explicit: &HashSet<Target>,
     sub: Map,
@@ -532,18 +596,9 @@ fn write_posed(
     };
     let id = explicit_id(&sub).unwrap_or_default().as_bytes().to_vec();
     let posed: Target = (name, id);
-    let once: Option<Applied> = explicit.contains(&posed).then(|| {
-        (
-            posed.0.clone(),
-            posed.1.clone(),
-            set.op,
-            set.index,
-            usize::MAX,
-        )
-    });
-    if once.as_ref().is_some_and(|once| applied.contains(once)) {
-        return Ok(());
-    }
+    let once: Option<Applied> = explicit
+        .contains(&posed)
+        .then(|| posed_key(&posed.0, &posed.1, set));
 
     if let Some(held) = pass.table.remove(&posed) {
         persist(tx, &posed, held)?;
@@ -620,6 +675,7 @@ fn migrate_root(
 
     if empty && let Some(held) = pass.table.get_mut(&root) {
         held.dirty = true;
+        held.touched = true;
     }
 
     Ok(arrived)
@@ -695,8 +751,8 @@ fn check_entity(
             let none = HashSet::new();
             let mut targets = vec![id.clone()];
             for (op, query) in queries.iter().enumerate() {
-                for target in targets.clone() {
-                    migrate_root(tx, job, &mut pass, &none, (op, query), &target)?;
+                for target in &targets {
+                    migrate_root(tx, job, &mut pass, &none, (op, query), target)?;
                 }
                 check_table(tx, &mut pass)?;
                 pass.pending.clear();

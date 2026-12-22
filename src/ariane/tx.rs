@@ -52,6 +52,15 @@ pub struct Tx<'e> {
     decoded: HashMap<Vec<u8>, Decoded>,
     failure: Option<BoxError>,
     ensured: BTreeSet<Vec<u8>>,
+    rehearsal: bool,
+}
+
+struct Writing<'e>(&'e Engine);
+
+impl Drop for Writing<'_> {
+    fn drop(&mut self) {
+        self.0.writers.done();
+    }
 }
 
 fn doc_key(entity: &[u8], id: &[u8]) -> Vec<u8> {
@@ -106,7 +115,13 @@ impl Engine {
             decoded: HashMap::new(),
             failure: None,
             ensured: BTreeSet::new(),
+            rehearsal: false,
         }
+    }
+
+    fn writing(&self) -> Writing<'_> {
+        self.writers.add(1);
+        Writing(self)
     }
 
     pub fn update<F>(&self, mut f: F) -> Result<(), BoxError>
@@ -117,14 +132,7 @@ impl Engine {
             return Err(Box::new(Error::Closed));
         }
 
-        self.writers.add(1);
-        struct Done<'a>(&'a Engine);
-        impl Drop for Done<'_> {
-            fn drop(&mut self) {
-                self.0.writers.done();
-            }
-        }
-        let _done = Done(self);
+        let _writing = self.writing();
 
         self.wait_for_dirty();
         self.wait_for_backlog();
@@ -165,7 +173,9 @@ impl Engine {
             return Err(Box::new(Error::Closed));
         }
 
+        let _writing = self.writing();
         let mut tx = self.new_tx();
+        tx.rehearsal = true;
         let result = f(&mut tx);
         if let Some(err) = tx.failure.take() {
             return Err(err);
@@ -775,6 +785,13 @@ impl<'e> Tx<'e> {
 
     fn record(&mut self, op: TxOp) {
         let key = doc_key(&op.entity, &op.id);
+        if self.rehearsal
+            && let Some(&at) = self.overlay.get(&key)
+        {
+            self.decoded.remove(&key);
+            self.ops[at] = op;
+            return;
+        }
         self.ops.push(op);
         self.overlay.insert(key, self.ops.len() - 1);
     }
