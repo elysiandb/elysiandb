@@ -46,6 +46,7 @@ mod restore;
 mod restricted_walk;
 mod schema;
 mod segments;
+mod sessions;
 mod smooth_writes;
 mod split_recovery;
 mod stopped_checkpoints;

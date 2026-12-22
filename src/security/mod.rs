@@ -6,6 +6,7 @@ mod http_protection;
 mod login;
 mod login_guard;
 mod login_source;
+mod private_file;
 mod session;
 mod session_cookie;
 mod token;
