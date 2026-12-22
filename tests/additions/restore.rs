@@ -948,3 +948,117 @@ fn test_a_synced_restore_of_large_keys_waits_for_the_log_every_8_mb() {
         1 << 20
     );
 }
+
+const UNFINISHED: &str = "the restore did not finish, run it again: ";
+
+fn block_the_key(folder: &Path) {
+    let key_path = folder.join(security::KEY_FILENAME);
+    std::fs::remove_file(&key_path).unwrap_or_else(|err| panic!("{err}"));
+    std::fs::create_dir_all(key_path.join("blocked")).unwrap_or_else(|err| panic!("{err}"));
+}
+
+fn unblock_the_key(folder: &Path) {
+    let key_path = folder.join(security::KEY_FILENAME);
+    std::fs::remove_dir_all(&key_path).unwrap_or_else(|err| panic!("{err}"));
+}
+
+fn write_item(id: &str) {
+    let mut d = Map::from([("id".to_string(), Value::String(id.to_string()))]);
+    assert!(api::write_entity(b"items", &mut d).is_empty());
+}
+
+fn has_item(id: &str) -> bool {
+    elysiandb::engine::read_entity_by_id(b"items", id.as_bytes()).is_some()
+}
+
+fn archive_then_change() -> (Vec<u8>, PathBuf, Vec<u8>) {
+    if let Err(err) = security::init_admin_user_if_not_exists() {
+        panic!("cannot create the default admin: {err}");
+    }
+    write_item("archived");
+    let mut data = Vec::new();
+    if let Err(err) = backup::create(&mut data, elysiandb::gocompat::time::Time::now()) {
+        panic!("cannot create the archive: {err}");
+    }
+    write_item("later");
+
+    let folder = match globals::config() {
+        Some(cfg) => PathBuf::from(&cfg.store.folder),
+        None => panic!("the configuration is not set"),
+    };
+    let key =
+        std::fs::read(folder.join(security::KEY_FILENAME)).unwrap_or_else(|err| panic!("{err}"));
+    (data, folder, key)
+}
+
+#[test]
+fn test_a_restore_runs_again_after_a_key_write_failure() {
+    let _s = crate::hook::setup_with(|cfg| cfg.api.hooks.enabled = false);
+    let (data, folder, key) = archive_then_change();
+
+    block_the_key(&folder);
+    let err = backup::restore(Cursor::new(data.clone())).expect_err("the failure was dropped");
+    assert!(
+        err.downcast_ref::<backup::UnfinishedRestoreError>()
+            .is_some(),
+        "another error: {err}"
+    );
+    assert!(err.to_string().starts_with(UNFINISHED), "{err}");
+    assert!(
+        marker(&folder).exists(),
+        "the failed restore left no marker"
+    );
+    assert!(has_item("later"), "the data was changed");
+
+    unblock_the_key(&folder);
+    backup::restore(Cursor::new(data)).unwrap_or_else(|err| panic!("{err}"));
+    assert!(!marker(&folder).exists(), "the marker is still there");
+    assert!(has_item("archived"));
+    assert!(!has_item("later"), "the data was not replaced");
+    assert_eq!(
+        std::fs::read(folder.join(security::KEY_FILENAME)).ok(),
+        Some(key)
+    );
+}
+
+#[test]
+fn test_the_restore_command_runs_again_after_a_key_write_failure() {
+    let _s = crate::hook::setup_with(|cfg| cfg.api.hooks.enabled = false);
+    let (data, folder, key) = archive_then_change();
+
+    block_the_key(&folder);
+    let err = backup::restore(Cursor::new(data.clone())).expect_err("the failure was dropped");
+    assert!(err.to_string().starts_with(UNFINISHED), "{err}");
+    let _ = storage::close();
+
+    let dir = TempDir::new();
+    let config = write_config(dir.path(), &folder, free_port());
+    let archive = dir.path().join("archive.tar.gz");
+    std::fs::write(&archive, &data).unwrap_or_else(|err| panic!("{err}"));
+    let archive = archive.to_string_lossy().into_owned();
+    let command = ["restore", archive.as_str(), "--force"];
+
+    let (code, text) = run_binary(&config, &command);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains(UNFINISHED), "{text}");
+    assert!(marker(&folder).exists());
+
+    unblock_the_key(&folder);
+    std::fs::write(folder.join(security::KEY_FILENAME), "another-key")
+        .unwrap_or_else(|err| panic!("{err}"));
+    let (code, text) = run_binary(&config, &command);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("Restore completed."), "{text}");
+    assert!(text.contains("items: 1 documents"), "{text}");
+    assert!(!marker(&folder).exists(), "the marker is still there");
+    assert_eq!(
+        std::fs::read(folder.join(security::KEY_FILENAME)).ok(),
+        Some(key)
+    );
+
+    let output = dir.path().join("out");
+    std::fs::create_dir(&output).unwrap_or_else(|err| panic!("{err}"));
+    let output = output.to_string_lossy().into_owned();
+    let (code, text) = run_binary(&config, &["backup", "--output", &output]);
+    assert_eq!(code, Some(0), "{text}");
+}
