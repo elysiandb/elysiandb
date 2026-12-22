@@ -390,12 +390,16 @@ fn complete_export(running: &Running) -> Vec<u8> {
 }
 
 fn post_import(running: &Running, dump: &[u8]) -> (String, String) {
+    post(running, "/api/import", dump)
+}
+
+fn post(running: &Running, path: &str, body: &[u8]) -> (String, String) {
     let mut request = format!(
-        "POST /api/import HTTP/1.1\r\nHost: h\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-        dump.len()
+        "POST {path} HTTP/1.1\r\nHost: h\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
     )
     .into_bytes();
-    request.extend_from_slice(dump);
+    request.extend_from_slice(body);
     let raw = read_all(running, &request);
     let head = find(&raw, b"\r\n\r\n").expect("no response head");
     let status = String::from_utf8_lossy(&raw[..find(&raw, b"\r\n").expect("a status line")]);
@@ -1168,4 +1172,74 @@ fn test_held_log_and_page_files_are_closed_once_every_hold_is_dropped() {
     tracked.wait_released(|| put(&e, 1, "released"));
     e.close()
         .unwrap_or_else(|err| panic!("cannot close: {err}"));
+}
+
+fn send_again_and_check(running: Running, id: &str) {
+    let replacement = format!(r#"{{"id":"{id}","body":"sent again"}}"#);
+    let (status, answer) = post(&running, "/api/items", replacement.as_bytes());
+    assert!(status.starts_with("HTTP/1.1 200 "), "{status}: {answer}");
+    let body = complete_export(&running);
+    let kept = documents(&body);
+    assert_eq!(kept.len(), 5);
+    assert_eq!(kept.get(id).map(String::as_str), Some("sent again"));
+    drop(running);
+
+    reopen();
+    let running = Running::serve(boot::new_http_server());
+    assert!(
+        complete_export(&running) == body,
+        "the restart changed the data"
+    );
+}
+
+#[test]
+fn test_sending_a_damaged_or_truncated_document_again_replaces_it() {
+    let _setup = without_hooks();
+    let _store = small_cache_store();
+    let whole = format!(r#"{{"id":"d00002","body":"{}"}}"#, text(2, 100));
+    let forms: [&[u8]; 3] = [
+        b"\x00\xffnot json",
+        &whole.as_bytes()[..whole.len() / 2],
+        b"[1]",
+    ];
+    for bytes in forms {
+        fill(5, 100);
+        store_raw(b"items", "d00002", bytes);
+        let (captured, _restore) = capture();
+        let running = Running::serve(boot::new_http_server());
+        assert_cut(&read_all(&running, HTTP_11));
+        running.wait_closed();
+        let logged = lines(&captured, UNREADABLE_DOCUMENT);
+        let line = logged.last().expect("no error names the document");
+        assert_eq!(field(line, "entity"), "items");
+        assert_eq!(field(line, "id"), "d00002");
+
+        send_again_and_check(running, "d00002");
+    }
+}
+
+#[test]
+fn test_sending_a_document_the_disk_refuses_again_replaces_it() {
+    let _setup = without_hooks();
+    let damage = Damage::default();
+    let _store = store_with(|hooks| {
+        hooks.fs = Some(Arc::new(DamagedFs {
+            damage: damage.clone(),
+        }));
+        hooks.value_cache_bytes = Some(Arc::new(|_: &Config| 1));
+    });
+    fill(4, 100);
+    write_document("unreadable-doc", MARKER.to_string());
+    reopen();
+    let (captured, _restore) = capture();
+    let running = Running::serve(boot::new_http_server());
+    damage.armed.store(true, Ordering::SeqCst);
+    assert_cut(&read_all(&running, HTTP_11));
+    running.wait_closed();
+    assert!(damage.refused.load(Ordering::SeqCst) >= 1);
+    let logged = lines(&captured, UNREADABLE_DOCUMENT);
+    let line = logged.last().expect("no error names the document");
+    assert_eq!(field(line, "id"), "unreadable-doc");
+
+    send_again_and_check(running, "unreadable-doc");
 }
