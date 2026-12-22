@@ -43,7 +43,7 @@ It provides:
 * Very high throughput and low latency
 * Full compatibility with all ElysianDB features
 
-This engine is production-ready and optimized for speed, prototyping, and controlled workloads.
+ElysianDB is in active development and not yet recommended for production. It is optimized for speed, prototyping, and controlled workloads.
 
 ## What You Get Out of the Box
 

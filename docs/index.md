@@ -697,7 +697,7 @@ It offers:
 
 See Storage engine internals below.
 
-This engine is **production-ready**. It is well suited for prototyping, embedded deployments, internal tools, and high-performance read-heavy workloads.
+ElysianDB is in active development and **not yet recommended for production**. It is well suited for prototyping, embedded deployments, internal tools, and high-performance read-heavy workloads.
 
 ---
 
