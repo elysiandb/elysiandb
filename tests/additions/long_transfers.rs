@@ -69,12 +69,13 @@ impl Running {
     }
 
     pub(crate) fn get(&self, path: &str) -> TcpStream {
+        self.send(format!("GET {path} HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n").as_bytes())
+    }
+
+    pub(crate) fn send(&self, request: &[u8]) -> TcpStream {
         let mut conn = TcpStream::connect(self.addr).expect("connect");
         conn.set_read_timeout(Some(PATIENCE)).expect("read timeout");
-        conn.write_all(
-            format!("GET {path} HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n").as_bytes(),
-        )
-        .expect("request");
+        conn.write_all(request).expect("request");
         conn
     }
 
