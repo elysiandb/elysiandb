@@ -52,6 +52,8 @@ pub struct Hooks {
     pub api_key_resolver: Option<ApiKeyResolver>,
     pub get_json_by_key: Option<GetJsonByKey>,
     pub fs: Option<Arc<dyn crate::durable::Fs>>,
+    pub retired_file_grace: Option<Duration>,
+    pub segment_size: Option<i64>,
 }
 
 static HOOKS: RwLock<Hooks> = RwLock::new(Hooks {
@@ -62,6 +64,8 @@ static HOOKS: RwLock<Hooks> = RwLock::new(Hooks {
     api_key_resolver: None,
     get_json_by_key: None,
     fs: None,
+    retired_file_grace: None,
+    segment_size: None,
 });
 
 pub fn hooks() -> Hooks {
@@ -111,6 +115,8 @@ pub fn options(cfg: &Config, mode: OpenMode) -> ariane::Options {
     let page_cache_bytes = page_cache_bytes(cfg);
     let dirty_flush_bytes = dirty_flush_bytes(cfg);
     let min_free_bytes = min_free_bytes(cfg);
+    let retired_file_grace = HOOKS.read().retired_file_grace.unwrap_or_default();
+    let segment_size = HOOKS.read().segment_size.unwrap_or_default();
 
     ariane::Options {
         folder: PathBuf::from(&cfg.store.folder),
@@ -144,6 +150,8 @@ pub fn options(cfg: &Config, mode: OpenMode) -> ariane::Options {
         min_free_bytes,
         free_space: HOOKS.read().free_space_probe.clone(),
         fs: HOOKS.read().fs.clone(),
+        retired_file_grace,
+        segment_size,
         ..ariane::Options::default()
     }
 }
