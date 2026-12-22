@@ -224,6 +224,46 @@ fn plain_write_keeps_the_ttl_of_a_live_key() {
     assert_eq!(storage::count_keys(), (4, 4));
 }
 
+#[test]
+fn an_explicit_ttl_replaces_the_ttl_of_a_live_key() {
+    let _setup = setup();
+    let keys = ["http-put", "tcp-set"];
+    for key in keys {
+        put_at(key, OLD, unix_now() + 3600);
+    }
+
+    let before = unix_now();
+    assert_eq!(http("PUT", "/kv/http-put?ttl=60", NEW).0, 204);
+    assert_eq!(tcp("SET TTL=60 tcp-set new"), "OK");
+    let after = unix_now();
+
+    for key in keys {
+        let Some((value, expires_at)) = stored(key) else {
+            panic!("{key} is missing");
+        };
+        assert_eq!(value, NEW, "{key}");
+        assert!(
+            (before + 60..=after + 60).contains(&expires_at),
+            "{key}: expires at {expires_at}, written between {before} and {after}"
+        );
+    }
+}
+
+#[test]
+fn a_read_by_pattern_deletes_the_expired_key() {
+    let _setup = setup();
+    put_expired("http-glob:1");
+    put_expired("tcp-glob:1");
+
+    assert_eq!(
+        read("GET /kv/http-glob:*"),
+        "200 [{\"key\":\"http-glob:*\",\"value\":null}]"
+    );
+    assert_eq!(stored("http-glob:1"), None);
+    assert_eq!(read("GET tcp-glob:*"), "tcp-glob:*=not found");
+    assert_eq!(stored("tcp-glob:1"), None);
+}
+
 const READS: [(&str, &str, &str); 7] = [
     (
         "http-get",
