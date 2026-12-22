@@ -319,3 +319,38 @@ fn copies_are_turned_back_into_links() {
         )
     );
 }
+
+#[test]
+fn a_document_deleted_during_a_migration_stays_deleted() {
+    for documents in [2000, 8000] {
+        let _s = setup();
+        for i in 0..documents {
+            write("item", &format!(r#"{{"id":"i{i:05}","title":"old"}}"#));
+        }
+        let gone = format!("i{:05}", documents - 1);
+        let remade = format!("i{:05}", documents - 2);
+        let raced = during_a_migration(
+            "item",
+            documents,
+            r#"[{"set":[{"touched":true}]}]"#,
+            "i00000",
+            &Value::Bool(true),
+            || {
+                api::delete_entity_by_id(b"item", gone.as_bytes());
+                api::delete_entity_by_id(b"item", remade.as_bytes());
+                write("item", &format!(r#"{{"id":"{remade}","title":"new"}}"#));
+            },
+        );
+        if !raced {
+            continue;
+        }
+        assert_eq!(stored("item", &gone), None);
+        assert_stored(
+            "item",
+            &remade,
+            &format!(r#"{{"id":"{remade}","title":"new","touched":true}}"#),
+        );
+        return;
+    }
+    panic!("the migration always finished before the changes");
+}

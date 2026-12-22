@@ -1,10 +1,14 @@
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
 
 use elysiandb::api;
+use elysiandb::ariane::{self, Engine};
 use elysiandb::boot;
 use elysiandb::gocompat::json::{self, Map, Value};
 use elysiandb::httpd::{Request, RequestCtx};
+use elysiandb::journal::{self, KIND_DOC_PUT};
 use elysiandb::log;
 use elysiandb::storage;
 
@@ -1260,4 +1264,136 @@ fn ordinary_writes_stay_within_the_depth_limit() {
     }
     let item = stored("item", "d2").expect("d2");
     assert!(item.contains_key(&dotted));
+}
+
+struct Stop<'a>(&'a AtomicBool);
+
+impl Drop for Stop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+fn against_a_writer(
+    change: impl Fn(&Engine) + Sync,
+    request: impl FnOnce() -> (u16, String),
+) -> (u16, String) {
+    let e = storage::engine().expect("the store is open");
+    let before = e.stats().conflicts;
+    let started = AtomicBool::new(false);
+    let stop = AtomicBool::new(false);
+
+    let reply = thread::scope(|scope| {
+        let _stop = Stop(&stop);
+        scope.spawn(|| {
+            while !stop.load(Ordering::SeqCst) {
+                change(&e);
+                started.store(true, Ordering::SeqCst);
+            }
+        });
+        while !started.load(Ordering::SeqCst) {
+            thread::yield_now();
+        }
+
+        request()
+    });
+
+    assert!(
+        e.stats().conflicts > before,
+        "the request met no concurrent write"
+    );
+
+    reply
+}
+
+#[test]
+fn a_retried_migration_creates_one_document() {
+    let _s = setup();
+    write("memo", r#"{"id":"m1"}"#);
+    let name = "x".repeat(1 << 20);
+    let posed = format!(r#"{{"label":{{"@entity":"label","name":"{name}"}}}}"#);
+    let memo = map(r#"{"id":"m1"}"#);
+
+    let reply = against_a_writer(
+        |e| {
+            e.update(|tx| tx.put(b"memo", b"m1", &memo)).expect("write");
+        },
+        || set("memo", &posed),
+    );
+
+    assert_ok(reply);
+    assert_eq!(count("label"), 1);
+}
+
+#[test]
+fn a_linked_document_changed_during_a_migration_gets_both_changes() {
+    let _s = setup();
+    write("person", r#"{"id":"p1","visits":0}"#);
+    write(
+        "memo",
+        r#"{"id":"m1","author":{"@entity":"person","id":"p1"}}"#,
+    );
+    let bio = "x".repeat(1 << 20);
+    let visits = AtomicI64::new(0);
+
+    let reply = against_a_writer(
+        |e| {
+            let next = visits.load(Ordering::SeqCst) + 1;
+            e.update(|tx| {
+                let mut person = tx.read(b"person", b"p1").expect("p1");
+                person.insert("visits".to_string(), Value::Number(next as f64));
+                tx.put(b"person", b"p1", &person)
+            })
+            .expect("write");
+            visits.store(next, Ordering::SeqCst);
+        },
+        || set("memo", &format!(r#"{{"author.bio":"{bio}"}}"#)),
+    );
+
+    assert_ok(reply);
+    let person = stored("person", "p1").expect("p1");
+    assert_eq!(person.get("bio"), Some(&Value::String(bio)));
+    let expected = visits.load(Ordering::SeqCst) as f64;
+    assert_eq!(person.get("visits"), Some(&Value::Number(expected)));
+}
+
+fn logged(entity: &[u8], id: &[u8]) -> usize {
+    let e = storage::engine().expect("the store is open");
+    let folder = e.folder().join(ariane::LOG_FOLDER);
+    let j = journal::open(&folder, journal::Options::default()).expect("open the log");
+    let mut found = 0;
+    for segment in j.segments().expect("list the segments") {
+        j.scan_segment(segment.id, |records| {
+            found += records
+                .iter()
+                .filter(|r| r.kind == KIND_DOC_PUT && r.entity == entity && r.key == id)
+                .count();
+            Ok(())
+        })
+        .expect("read the log");
+    }
+    j.abandon();
+
+    found
+}
+
+#[test]
+fn two_fields_of_a_linked_document_are_written_once() {
+    let _s = crate::hook::setup_with(|cfg| {
+        cfg.api.hooks.enabled = false;
+        cfg.api.schema.enabled = true;
+        cfg.store.durability = "fsync".to_string();
+    });
+    write("person", r#"{"id":"p1","name":"Ann","zip":"75"}"#);
+    write(
+        "memo",
+        r#"{"id":"m1","author":{"@entity":"person","id":"p1"}}"#,
+    );
+    let before = logged(b"person", b"p1");
+    assert_eq!(before, 1);
+
+    assert_ok(set("memo", r#"{"author.name":"Bob","author.zip":"69"}"#));
+
+    assert_eq!(logged(b"person", b"p1"), before + 1);
+    assert_stored("person", "p1", r#"{"id":"p1","name":"Bob","zip":"69"}"#);
 }
