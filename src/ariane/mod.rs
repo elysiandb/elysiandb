@@ -75,4 +75,4 @@ pub use trigram::{
     pattern_trigrams, posting_add, posting_each, posting_key, posting_remove, search_grams,
     search_spec,
 };
-pub use tx::{Tx, TxBytes};
+pub use tx::{Tx, TxBytes, Unreadable};

@@ -52,6 +52,10 @@ pub trait BatchCommitter {
 
 pub struct RealStorage;
 
+fn is_unreadable(entity: &[u8], id: &[u8]) -> bool {
+    engine::entity_exists(entity, id) && engine::read_entity_by_id(entity, id).is_none()
+}
+
 impl BatchCommitter for RealStorage {
     fn commit_batch(&self, ops: &[TxOperation]) -> (bool, Result<(), BoxError>) {
         let batch: Vec<BatchOperation> = ops
@@ -84,7 +88,9 @@ impl Preflighter for RealStorage {
                     }
                 }
                 "update" => {
-                    if !simulation.update(&op.entity, &op.id, &op.data) {
+                    if !simulation.update(&op.entity, &op.id, &op.data)
+                        && !is_unreadable(&op.entity, &op.id)
+                    {
                         return Err(errors::new("update failed"));
                     }
                 }

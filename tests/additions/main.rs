@@ -54,6 +54,7 @@ mod streams;
 mod tcp_routing;
 mod transactions;
 mod unknown_records;
+mod unreadable_reads;
 mod version_header;
 mod workers;
 mod writes;

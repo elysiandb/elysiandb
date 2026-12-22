@@ -140,6 +140,7 @@ pub enum WriteFailure {
     ReferencePathTooLong,
     TooManyReferences,
     TooLarge,
+    Unreadable,
 }
 
 thread_local! {
@@ -164,6 +165,10 @@ impl std::error::Error for Unencodable {}
 fn failure_of(err: &BoxError) -> Option<WriteFailure> {
     if err.downcast_ref::<Unencodable>().is_some() {
         return Some(WriteFailure::Unencodable);
+    }
+
+    if errors::find::<ariane::Unreadable>(err.as_ref()).is_some() {
+        return Some(WriteFailure::Unreadable);
     }
 
     if err.downcast_ref::<NotOpen>().is_some()
@@ -803,9 +808,19 @@ pub fn get_entity_schema(entity: &[u8]) -> Option<Map> {
 }
 
 fn delete_all_entities_tx(tx: &mut Tx<'_>, entity: &[u8]) {
-    let current = tx.read(schema_entity(), entity);
-    if !schema::is_manual_schema(entity, current.as_ref()) {
-        tx.delete(schema_entity(), entity);
+    match tx.try_read(schema_entity(), entity) {
+        Ok(current) => {
+            if !schema::is_manual_schema(entity, current.as_ref()) {
+                tx.delete(schema_entity(), entity);
+            }
+        }
+        Err(err) => {
+            API_LOG.error(
+                "removing an unreadable schema with its entity type",
+                kv!["entity" => entity, "err" => log::display(&err)],
+            );
+            tx.delete(schema_entity(), entity);
+        }
     }
 
     tx.reset_entity(entity);

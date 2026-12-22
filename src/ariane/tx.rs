@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -22,6 +23,27 @@ const MAX_SEQ: u64 = u32::MAX as u64 - SEQ_RESERVE;
 pub const FAILED_WRITE_WAIT: Duration = Duration::from_secs(2);
 const RETRY_FIRST: Duration = Duration::from_millis(20);
 const RETRY_MAX: Duration = Duration::from_secs(1);
+
+#[derive(Debug)]
+pub struct Unreadable {
+    entity: Vec<u8>,
+    id: Vec<u8>,
+    cause: String,
+}
+
+impl fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "cannot read the document {} of {}: {}",
+            String::from_utf8_lossy(&self.id),
+            String::from_utf8_lossy(&self.entity),
+            self.cause
+        )
+    }
+}
+
+impl std::error::Error for Unreadable {}
 
 struct TxOp {
     kind: Kind,
@@ -130,10 +152,11 @@ impl Engine {
         let mut attempt = 0usize;
         loop {
             let mut tx = self.new_tx();
-            f(&mut tx)?;
+            let result = f(&mut tx);
             if let Some(err) = tx.failure.take() {
                 return Err(err);
             }
+            result?;
 
             match self.commit(&mut tx) {
                 Err(err) if super::engine::is_error(err.as_ref(), Error::Conflict) => {
@@ -168,10 +191,11 @@ impl Engine {
                 ents.iter().map(|ent| ent.lock_for_commit()).collect();
 
             let mut tx = self.new_tx();
-            f(&mut tx)?;
+            let result = f(&mut tx);
             if let Some(err) = tx.failure.take() {
                 return Err(err);
             }
+            result?;
 
             let written = self.written_entities(&tx);
             let held = |n: &Vec<u8>| ents.iter().any(|ent| ent.name == *n);
@@ -613,7 +637,13 @@ impl<'e> Tx<'e> {
         let lsn = doc.lsn();
         self.reads.entry(key).or_insert(lsn);
 
-        doc.bytes().ok().map(TxBytes::Stored)
+        match doc.bytes() {
+            Ok(bytes) => Some(TxBytes::Stored(bytes)),
+            Err(err) => {
+                self.fail_read(entity, id, &err);
+                None
+            }
+        }
     }
 
     pub fn read_shared(&mut self, entity: &[u8], id: &[u8]) -> Option<Arc<Map>> {
@@ -643,8 +673,11 @@ impl<'e> Tx<'e> {
             }
         };
         let doc = match decoded {
-            Ok(Some(m)) => Some(Arc::new(m)),
-            _ => None,
+            Ok(m) => m.map(Arc::new),
+            Err(err) => {
+                self.fail_read(entity, id, &err);
+                None
+            }
         };
 
         self.decoded.insert(
@@ -663,8 +696,20 @@ impl<'e> Tx<'e> {
     pub fn read(&mut self, entity: &[u8], id: &[u8]) -> Option<Map> {
         let b = self.read_bytes(entity, id)?;
         match decode_map(&b) {
-            Ok(Some(m)) => Some(m),
-            _ => None,
+            Ok(m) => m,
+            Err(err) => {
+                self.fail_read(entity, id, &err);
+                None
+            }
+        }
+    }
+
+    pub(crate) fn try_read(&mut self, entity: &[u8], id: &[u8]) -> Result<Option<Map>, BoxError> {
+        let before = self.failure.take();
+        let doc = self.read(entity, id);
+        match std::mem::replace(&mut self.failure, before) {
+            Some(err) => Err(err),
+            None => Ok(doc),
         }
     }
 
@@ -814,6 +859,14 @@ impl<'e> Tx<'e> {
 
     pub fn is_empty(&self) -> bool {
         self.ops.is_empty()
+    }
+
+    fn fail_read(&mut self, entity: &[u8], id: &[u8], cause: &dyn fmt::Display) {
+        self.fail(Box::new(Unreadable {
+            entity: entity.to_vec(),
+            id: id.to_vec(),
+            cause: cause.to_string(),
+        }));
     }
 
     pub fn fail(&mut self, err: BoxError) {

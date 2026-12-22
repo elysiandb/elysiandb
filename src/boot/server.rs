@@ -133,6 +133,7 @@ fn send_write_failure(ctx: &mut RequestCtx, failure: WriteFailure) {
         WriteFailure::ReferencePathTooLong => (STATUS_BAD_REQUEST, "reference path too long"),
         WriteFailure::TooManyReferences => (STATUS_BAD_REQUEST, "too many references"),
         WriteFailure::TooLarge => (STATUS_INSUFFICIENT_STORAGE, "write too large"),
+        WriteFailure::Unreadable => (STATUS_INTERNAL_SERVER_ERROR, "Error processing request"),
     };
 
     ctx.response.reset();
