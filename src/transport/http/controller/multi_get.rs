@@ -91,8 +91,7 @@ fn handle_mget_single_key(
 
     seen.insert(key.clone());
 
-    if storage::key_has_expired(&key) {
-        storage::delete_by_key(&key);
+    if storage::drop_expired_key(&key) {
         results.push(MultiGetEntry { key, val: None });
 
         metrics::kv_miss();
