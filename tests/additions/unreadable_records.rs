@@ -826,6 +826,37 @@ fn an_import_reads_only_what_it_writes() {
 }
 
 #[test]
+fn an_import_writes_a_nested_document_of_the_entity_it_replaces() {
+    let _s = setup();
+    write("person", r#"{"id":"p1","name":"Ann"}"#);
+    damage("person", "p1");
+
+    let dump = r#"{"person":[{"id":"p2","friend":{"@entity":"person","id":"p1","name":"Bob"}}]}"#;
+    assert_eq!(send("POST", "/api/import", dump).0, 200);
+
+    let written = bytes("person", "p1").expect("p1");
+    assert_ne!(written, BROKEN);
+    assert!(bytes("person", "p2").is_some());
+}
+
+#[test]
+fn an_import_reads_a_nested_document_of_an_entity_replaced_later() {
+    let _s = setup();
+    write("person", r#"{"id":"p1","name":"Ann"}"#);
+    damage("person", "p1");
+    write("book", r#"{"id":"b0"}"#);
+    let kept = bytes("book", "b0");
+
+    let dump = r#"{"book":[{"id":"b1","author":{"@entity":"person","id":"p1","name":"Bob"}}],"person":[{"id":"p2"}]}"#;
+    assert_failed(send("POST", "/api/import", dump));
+
+    assert_eq!(bytes("book", "b0"), kept);
+    assert_eq!(bytes("book", "b1"), None);
+    assert_eq!(bytes("person", "p1").as_deref(), Some(BROKEN));
+    assert_eq!(bytes("person", "p2"), None);
+}
+
+#[test]
 fn a_new_schema_lets_writes_through_again() {
     let _s = setup();
     write("thing", r#"{"id":"t1","n":1}"#);
