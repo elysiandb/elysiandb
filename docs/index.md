@@ -429,7 +429,7 @@ A document write (`POST`, `PUT` or `DELETE` under `/api/<entity>`, or `POST /api
 
 **A `503` or a `507` does not always mean that nothing changed.** With crash recovery on, or `store.durability: fsync`, a write is applied first, then written to the log, and answered once the log has it. If writing the log fails and still fails after 2 seconds of retries, the answer is `503` `storage write failed` or `507` `disk full`; if the server shuts down during those retries, it is `503` `server shutting down`. The write has then been applied: reads already return it, and it may or may not still be there after a restart (the server keeps trying to write it while it runs). The answer is the same as for a write refused before being applied, so read the data back before concluding that it failed or sending it again: a `POST` without an `id` sent twice can create two documents.
 
-An import is not all or nothing: each entity of the dump is emptied, then written in batches of 1,000 documents, each batch on its own. An import refused with one of these answers can leave entities replaced, partly replaced or emptied, and the answer gives the first error met. On a `500` or a `507`, the import goes on with the other batches and entities. On a `503`, nothing more is written once the storage has closed for the shutdown: the entities written before stay replaced, the entity in progress can be left emptied or partly written, and the next ones are left as they were. The case above applies to each emptying and each batch. Run the import again once the cause is gone.
+An import is not all or nothing: each entity of the dump is emptied, then written in batches of 1,000 documents, each batch on its own. An import refused with one of these answers can leave entities replaced, partly replaced or emptied, and the answer gives the first error met. On a `500` or a `507`, the import goes on with the other batches and entities. On a `503`, nothing more is written once the storage has closed for the shutdown: the entities written before stay replaced, the entity in progress can be left emptied or partly written, and the next ones are left as they were. Run the import again once the cause is gone.
 
 A full disk and a failing log disk refuse writes as well (see Degraded cases). Deletions are served while free space is under `store.minFreeDiskMB`, and refused during a disk error on the log. Stopped checkpoints that reach one of their bounds refuse both writes and deletions: `DELETE` under `/api/` and `/kv/` gets the same `503` as a write, and TCP answers `ERR` to `SET`, `DEL` and `RESET` (see Stopped checkpoints).
 
@@ -791,7 +791,7 @@ The API cache keeps its own limit, `api.cache.maxMB` (128 MB by default), and re
 
 **During a disk error on the log, keep the server running.** Do not stop it, restart it, or let an orchestrator or a supervisor replace it while the problem `recovery_write_failing` is raised. This error does not change the answers of `/health` and `/ready`, since reads are served. Repair the storage instead (free space, quota, volume): the log write is retried by itself, and writes resume without a restart. With `store.durability: write`, the last confirmed writes that were not synced yet are held in memory until that retry succeeds, so stopping the server at that point has the effect of a power cut. With the default durability, or `fsync`, a stop loses no confirmed write.
 
-A write or a deletion answered `507`, `503` or, over TCP, `ERR` while it was being written to the log has been applied: reads already see it, and it may or may not still be there after a restart (see [Write errors](#write-errors)). Read the data back before sending it again. With `store.crashRecovery.enabled` on, the opposite, a write answered as done that is lost, happens only in two cases, both with `store.durability: write`: a power cut, and a stop of the server during a disk error on the log.
+A write or a deletion answered `507`, `503` or, over TCP, `ERR` while it was being written to the log has been applied: reads already see it, and it may or may not still be there after a restart (see Write errors). Read the data back before sending it again. With `store.crashRecovery.enabled` on, the opposite, a write answered as done that is lost, happens only in two cases, both with `store.durability: write`: a power cut, and a stop of the server during a disk error on the log.
 
 ### Stopped checkpoints
 
@@ -2603,7 +2603,7 @@ POST /api/tx/{txId}/commit
 
 Checks all queued operations, then executes them in order. If any write validation fails or an update targets a non-existing document, the commit aborts, returns `400` with `{"error":"validation error"}` or `{"error":"update failed"}`, and no operation is applied.
 
-A commit can also be answered with one of the [write errors](#write-errors). Its operations are written together: none is applied or, in the case described there, all of them are. Read the data back before running the transaction again.
+A commit can also be answered with one of the errors listed under Write errors. Its operations are written together: none is applied or, in the case described there, all of them are. Read the data back before running the transaction again.
 
 #### Rollback
 
