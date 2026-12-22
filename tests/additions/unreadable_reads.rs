@@ -381,25 +381,58 @@ fn a_write_stops_when_the_schema_cannot_be_read() {
 
     f.reads_work();
     assert_eq!(bytes("thing", "t2"), None);
+    assert_eq!(
+        send("POST", "/api/thing", r#"{"id":"t2","n":2}"#).0,
+        200
+    );
 }
 
 #[test]
-fn a_type_is_deleted_when_its_schema_cannot_be_read() {
+fn a_type_is_kept_when_its_schema_cannot_be_read() {
     let f = Failing::start("");
     write("thing", r#"{"id":"t1","n":1}"#);
+    api::update_entity_schema(b"thing", &map(r#"{"n":"number"}"#));
+    write("thing", r#"{"id":"t2","n":2}"#);
+    let before = bytes("_elysiandb_core_schema", "thing").expect("a schema");
     f.reads_fail();
 
     let (captured, _restore) = capture_log();
-    let deleted = send("DELETE", "/api/thing", "");
-    assert!(deleted.0 < 300, "{deleted:?}");
+    assert_failed(send("DELETE", "/api/thing", ""));
     let text = captured.text();
-    assert!(
-        text.contains("removing an unreadable schema with its entity type"),
-        "{text}"
-    );
+    assert!(!text.contains("removing an unreadable schema"), "{text}");
+    assert!(!text.contains("entities destroyed"), "{text}");
 
     f.reads_work();
+    assert!(bytes("thing", "t1").is_some());
+    assert_eq!(
+        bytes("_elysiandb_core_schema", "thing"),
+        Some(before.clone())
+    );
+
+    let deleted = send("DELETE", "/api/thing", "");
+    assert!(deleted.0 < 300, "{deleted:?}");
     assert_eq!(bytes("thing", "t1"), None);
+    assert_eq!(bytes("_elysiandb_core_schema", "thing"), Some(before));
+}
+
+#[test]
+fn a_damaged_schema_is_removed_with_its_type_and_said_once() {
+    let _s = setup();
+    write("thing", r#"{"id":"t1","n":1}"#);
+    damage("_elysiandb_core_schema", "thing");
+    let (captured, _restore) = capture_log();
+
+    let deleted = send("DELETE", "/api/thing", "");
+
+    assert!(deleted.0 < 300, "{deleted:?}");
+    let text = captured.text();
+    assert_eq!(
+        text.matches("removing an unreadable schema with its entity type")
+            .count(),
+        1,
+        "{text}"
+    );
+    assert!(text.contains("entities destroyed"), "{text}");
     assert_eq!(bytes("_elysiandb_core_schema", "thing"), None);
 }
 
@@ -668,4 +701,303 @@ fn a_write_stops_when_the_manual_schema_cannot_be_read() {
     f.reads_work();
     assert_eq!(bytes("thing", "t2"), None);
     assert_eq!(bytes("_elysiandb_core_schema", "thing"), Some(before));
+}
+
+#[test]
+fn a_long_name_is_cut_in_the_log_on_a_character() {
+    let _s = setup();
+    api::forget_unreadable_reports();
+    let (captured, _restore) = capture_log();
+    let long = format!("a{}", "é".repeat(600));
+    let shown = format!("a{}", "é".repeat(511));
+    let document = ariane::Unreadable::new(long.as_bytes(), long.as_bytes(), &"boom");
+
+    api::report_unreadable(&document);
+
+    let text = captured.text();
+    assert_eq!(text.matches(&shown).count(), 2, "{text}");
+    assert!(!text.contains(&format!("{shown}é")), "{text}");
+    assert_eq!(
+        document.to_string(),
+        format!("cannot read the document {shown} of {shown}: boom")
+    );
+}
+
+const IMPORT: &str = r#"{"alpha":[{"id":"a2"}],"beta":[{"id":"b2"}]}"#;
+
+fn assert_nothing_imported() {
+    assert!(bytes("alpha", "a1").is_some());
+    assert!(bytes("beta", "b1").is_some());
+    assert_eq!(bytes("alpha", "a2"), None);
+    assert_eq!(bytes("beta", "b2"), None);
+}
+
+#[test]
+fn an_import_over_a_damaged_schema_empties_nothing() {
+    let _s = setup();
+    write("alpha", r#"{"id":"a1"}"#);
+    write("beta", r#"{"id":"b1"}"#);
+    damage("_elysiandb_core_schema", "beta");
+
+    assert_failed(send("POST", "/api/import", IMPORT));
+
+    assert_nothing_imported();
+}
+
+#[test]
+fn an_import_empties_nothing_when_a_schema_cannot_be_read() {
+    let f = Failing::start("");
+    write("alpha", r#"{"id":"a1"}"#);
+    write("beta", r#"{"id":"b1"}"#);
+    f.reads_fail();
+
+    assert_failed(send("POST", "/api/import", IMPORT));
+
+    f.reads_work();
+    assert_nothing_imported();
+}
+
+#[test]
+fn a_new_schema_lets_writes_through_again() {
+    let _s = setup();
+    write("thing", r#"{"id":"t1","n":1}"#);
+    damage("_elysiandb_core_schema", "thing");
+    assert_failed(send("POST", "/api/thing", r#"{"id":"t2","n":2}"#));
+
+    let replaced = send(
+        "PUT",
+        "/api/thing/schema",
+        r#"{"fields":{"n":{"type":"number"}}}"#,
+    );
+
+    assert_eq!(replaced.0, 200, "{replaced:?}");
+    assert_eq!(
+        send("POST", "/api/thing", r#"{"id":"t2","n":2}"#).0,
+        200
+    );
+}
+
+fn open_engine(dir: &TempDir) -> Arc<ariane::Engine> {
+    ariane::open(ariane::Options {
+        folder: dir.path().to_path_buf(),
+        shards: 4,
+        ..ariane::Options::default()
+    })
+    .expect("open the engine")
+}
+
+#[test]
+fn a_damaged_document_is_present() {
+    let dir = TempDir::new();
+    let e = open_engine(&dir);
+    e.update(|tx| tx.put_bytes(b"items", b"d", BROKEN.to_vec(), None))
+        .expect("write");
+
+    e.update(|tx| {
+        assert!(tx.exists(b"items", b"d"));
+        assert!(!tx.exists(b"items", b"missing"));
+        tx.put(b"items", b"i1", &map(r#"{"id":"i1"}"#))
+    })
+    .expect("an existence check read the content");
+    e.close().expect("close");
+}
+
+#[test]
+fn a_read_that_fails_after_conflicts_still_fails_the_write() {
+    let dir = TempDir::new();
+    let e = open_engine(&dir);
+    e.update(|tx| {
+        tx.put(b"items", b"c", &map(r#"{"id":"c"}"#))?;
+        tx.put_bytes(b"items", b"d", BROKEN.to_vec(), None)
+    })
+    .expect("write");
+
+    let other = e.clone();
+    let mut calls = 0;
+    let result = e.update(|tx| {
+        calls += 1;
+        tx.read(b"items", b"c");
+        if calls <= 8 {
+            let writer = other.clone();
+            let n = calls;
+            std::thread::spawn(move || {
+                writer.update(|tx| tx.put(b"items", b"c", &map(&format!(r#"{{"n":{n}}}"#))))
+            })
+            .join()
+            .expect("writer thread")
+            .expect("concurrent write");
+        } else {
+            tx.read(b"items", b"d");
+        }
+        tx.put(b"items", b"e", &map(r#"{"id":"e"}"#))
+    });
+
+    let err = result.expect_err("the update succeeded");
+    assert!(err.to_string().contains("cannot read the document d"), "{err}");
+    assert_eq!(calls, 9);
+    assert!(e.snapshot(b"items").get(b"e").is_none());
+    e.close().expect("close");
+}
+
+#[test]
+fn a_crowded_table_counts_what_it_did_not_name() {
+    let start = Instant::now();
+    let later = start + Duration::from_secs(61);
+    let mut reports = api::UnreadableReports::new();
+    for i in 0..1000u32 {
+        reports.note(start, b"e", &i.to_le_bytes());
+    }
+    reports.note(start, b"e", b"more");
+    reports.note(start, b"e", b"again");
+    for i in 0..1000u32 {
+        reports.note(later, b"e", &i.to_le_bytes());
+    }
+
+    assert_eq!(
+        reports.note(later, b"e", b"last"),
+        Report::Crowded { count: 2 }
+    );
+}
+
+#[test]
+fn a_very_deep_document_does_not_block_its_type() {
+    let _s = setup();
+    let deep = format!("{}1{}", r#"{"a":"#.repeat(5100), "}".repeat(5100));
+    write("thing", r#"{"id":"t1","n":1}"#);
+    let before = bytes("_elysiandb_core_schema", "thing").expect("a schema");
+
+    assert_eq!(send("POST", "/api/thing", &deep).0, 200);
+    assert_eq!(
+        bytes("_elysiandb_core_schema", "thing"),
+        Some(before.clone())
+    );
+    assert_eq!(send("POST", "/api/thing", r#"{"id":"t2","n":2}"#).0, 200);
+
+    assert_eq!(send("POST", "/api/other", &deep).0, 200);
+    assert_eq!(bytes("_elysiandb_core_schema", "other"), None);
+    assert_eq!(send("POST", "/api/other", r#"{"id":"o2"}"#).0, 200);
+}
+
+fn nested_schema(levels: usize) -> String {
+    format!(
+        r#"{{"fields":{}{{"a":"number"}}{}}}"#,
+        r#"{"a":{"fields":"#.repeat(levels - 1),
+        "}}".repeat(levels - 1)
+    )
+}
+
+#[test]
+fn a_schema_at_the_deepest_level_is_accepted_and_read_back() {
+    let _s = setup();
+    write("thing", r#"{"id":"t1"}"#);
+
+    let replaced = send("PUT", "/api/thing/schema", &nested_schema(4999));
+
+    assert_eq!(replaced.0, 200);
+    let stored = api::read_entity_by_id(b"_elysiandb_core_schema", b"thing");
+    assert!(stored.is_some_and(|schema| schema.contains_key("_manual")));
+    assert_eq!(send("POST", "/api/thing", r#"{"id":"t2"}"#).0, 200);
+}
+
+#[test]
+fn a_schema_one_level_too_deep_is_refused_and_nothing_changes() {
+    let _s = setup();
+    write("thing", r#"{"id":"t1","n":1}"#);
+    let before = bytes("_elysiandb_core_schema", "thing").expect("a schema");
+    let refused = (
+        400,
+        r#"{"error":"schema is too deep: at most 10000 levels"}"#.to_string(),
+    );
+
+    assert_eq!(
+        send("PUT", "/api/thing/schema", &nested_schema(5000)),
+        refused
+    );
+    assert_eq!(bytes("_elysiandb_core_schema", "thing"), Some(before));
+
+    assert_eq!(
+        send("POST", "/api/fresh/create", &nested_schema(5000)),
+        refused
+    );
+    assert_eq!(bytes("_elysiandb_core_schema", "fresh"), None);
+    assert!(!api::entity_type_exists(b"fresh"));
+}
+
+fn deep_fields(prefix: &str, suffix: &str) -> Vec<u8> {
+    format!(
+        "{prefix}{}1{}{suffix}",
+        r#"{"a":"#.repeat(10001),
+        "}".repeat(10001)
+    )
+    .into_bytes()
+}
+
+fn store_schema(entity: &str, value: Vec<u8>) {
+    let engine = storage::engine().expect("the store is open");
+    engine
+        .update(|tx| {
+            tx.put_bytes(
+                b"_elysiandb_core_schema",
+                entity.as_bytes(),
+                value.clone(),
+                None,
+            )
+        })
+        .expect("store the schema");
+}
+
+#[test]
+fn a_stored_inferred_schema_that_is_too_deep_is_rewritten() {
+    let _s = setup();
+    write("thing", r#"{"id":"t1","n":1}"#);
+    store_schema("thing", deep_fields(r#"{"fields":"#, r#","id":"thing"}"#));
+
+    assert_eq!(send("POST", "/api/thing", r#"{"id":"t2","n":2}"#).0, 200);
+
+    let schema = api::read_entity_by_id(b"_elysiandb_core_schema", b"thing");
+    assert!(schema.is_some());
+}
+
+#[test]
+fn a_stored_manual_schema_that_is_too_deep_is_kept() {
+    let _s = setup();
+    write("thing", r#"{"id":"t1","n":1}"#);
+    let value = deep_fields(r#"{"_manual":true,"fields":"#, r#","id":"thing"}"#);
+    store_schema("thing", value.clone());
+
+    assert_failed(send("POST", "/api/thing", r#"{"id":"t2","n":2}"#));
+    assert_eq!(bytes("_elysiandb_core_schema", "thing"), Some(value));
+
+    let replaced = send(
+        "PUT",
+        "/api/thing/schema",
+        r#"{"fields":{"n":{"type":"number"}}}"#,
+    );
+    assert_eq!(replaced.0, 200, "{replaced:?}");
+    assert_eq!(send("POST", "/api/thing", r#"{"id":"t2","n":2}"#).0, 200);
+}
+
+#[test]
+fn an_inferred_schema_damaged_before_the_depth_limit_is_not_rewritten() {
+    let _s = setup();
+    write("thing", r#"{"id":"t1","n":1}"#);
+    let value = deep_fields(r#"{"fields":{"b":?,"c":"#, r#"},"id":"thing"}"#);
+    store_schema("thing", value.clone());
+
+    assert_failed(send("POST", "/api/thing", r#"{"id":"t2","n":2}"#));
+    assert_eq!(bytes("_elysiandb_core_schema", "thing"), Some(value));
+}
+
+#[test]
+fn a_very_deep_document_leaves_a_manual_schema_as_it_was() {
+    let _s = setup();
+    let deep = format!("{}1{}", r#"{"z":"#.repeat(5100), "}".repeat(5100));
+    write("thing", r#"{"id":"t1","n":1}"#);
+    api::update_entity_schema(b"thing", &map(r#"{"n":"number"}"#));
+    let before = bytes("_elysiandb_core_schema", "thing").expect("a schema");
+
+    assert_eq!(send("POST", "/api/thing", &deep).0, 200);
+
+    assert_eq!(bytes("_elysiandb_core_schema", "thing"), Some(before));
+    assert_eq!(send("POST", "/api/thing", r#"{"id":"t2","n":2}"#).0, 200);
 }

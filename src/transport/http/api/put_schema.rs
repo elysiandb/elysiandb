@@ -1,4 +1,4 @@
-use crate::api::{self, ByteFields};
+use crate::api::{self, ByteFields, SCHEMA_TOO_DEEP_MESSAGE};
 use crate::engine;
 use crate::gocompat::json::{self, Map, Value};
 use crate::httpd::{RequestCtx, STATUS_BAD_REQUEST, STATUS_NOT_FOUND, STATUS_OK};
@@ -26,6 +26,11 @@ pub(crate) fn encode_storable(entity: &[u8], storable: &Map) -> Vec<u8> {
     api::encode_document(storable, &ByteFields::id(entity)).unwrap_or_default()
 }
 
+pub(crate) fn refuse_too_deep(ctx: &mut RequestCtx) {
+    ctx.set_status_code(STATUS_BAD_REQUEST);
+    ctx.set_body_string(&format!(r#"{{"error":"{SCHEMA_TOO_DEEP_MESSAGE}"}}"#));
+}
+
 pub fn put_schema_controller(ctx: &mut RequestCtx) {
     let entity = ctx.param("entity").to_vec();
 
@@ -51,7 +56,11 @@ pub fn put_schema_controller(ctx: &mut RequestCtx) {
         }
     };
 
-    let storable = engine::update_entity_schema(&entity, &fields_raw);
+    let Some(storable) = engine::try_update_entity_schema(&entity, &fields_raw) else {
+        refuse_too_deep(ctx);
+
+        return;
+    };
 
     observe::audit(ctx, "schema changed", kv!["entity" => entity.as_slice()]);
     let out = encode_storable(&entity, &storable);

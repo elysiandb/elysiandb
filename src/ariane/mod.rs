@@ -78,3 +78,4 @@ pub use trigram::{
 };
 pub use tx::{Tx, TxBytes};
 pub use unreadable::Unreadable;
+pub(crate) use unreadable::shown_name;

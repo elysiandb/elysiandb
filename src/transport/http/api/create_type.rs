@@ -5,10 +5,18 @@ use crate::httpd::{RequestCtx, STATUS_BAD_REQUEST, STATUS_OK};
 use crate::kv;
 use crate::transport::http::observe;
 
-use super::put_schema::{SchemaPayloadError, encode_storable, schema_fields};
+use super::put_schema::{SchemaPayloadError, encode_storable, refuse_too_deep, schema_fields};
 
 pub fn create_type_controller(ctx: &mut RequestCtx) {
     let entity = ctx.param("entity").to_vec();
+    if schema_fields(ctx.post_body())
+        .is_ok_and(|fields| engine::schema_too_deep(&entity, &fields))
+    {
+        refuse_too_deep(ctx);
+
+        return;
+    }
+
     if let Err(err) = engine::create_entity_type(&entity) {
         ctx.set_status_code(STATUS_BAD_REQUEST);
         ctx.set_body(errors::message_bytes(err.as_ref()));

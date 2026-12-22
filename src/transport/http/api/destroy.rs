@@ -19,12 +19,12 @@ pub fn destroy_controller(ctx: &mut RequestCtx) {
 
     if engine::try_delete_all_entities(&entity) {
         let _ = acl::delete_acl_for_entity_type(&entity);
+        observe::audit(
+            ctx,
+            "entities destroyed",
+            kv!["entity" => entity.as_slice()],
+        );
     }
-    observe::audit(
-        ctx,
-        "entities destroyed",
-        kv!["entity" => entity.as_slice()],
-    );
 
     ctx.set_status_code(STATUS_NO_CONTENT);
 

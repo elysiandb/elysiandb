@@ -1241,6 +1241,8 @@ Each write **extends** the inferred schema; it never replaces it:
 * Writes that are not checked against an inferred schema update the type of the fields they write: partial updates (`PUT`), migrations, sub-entities written through nested `@entity` objects, and imports. The schema always describes the last value written to each field.
 * `null` is accepted for any field and does not set its type. A field first seen with `null` takes the type of the first non-null value written later.
 * `DELETE /api/<entity>` also removes the inferred schema of the entity. A manual schema is kept.
+* When the stored schema of an entity cannot be read, every write to that entity answers `500` and writes nothing. `PUT /api/<entity>/schema` writes a new schema and lets writes through again. `DELETE /api/<entity>` removes the schema only when its content is damaged; on any other read error it answers `500` and removes nothing.
+* A schema that would be stored deeper than 10000 levels is refused with `400`, by `PUT /api/<entity>/schema` and by the creation of a type. A document too deep for its inferred schema is accepted and leaves the schema unchanged.
 
 This applies whatever the value of `api.schema.strict`. Strict mode (rejecting unknown fields and reporting missing `required` fields) only applies to **manual** schemas: with `strict = true`, inferred fields are recorded as `required = true`, but this flag is only enforced once the schema becomes manual, for example after `PUT /api/<entity>/schema`.
 

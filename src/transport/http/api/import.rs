@@ -84,7 +84,10 @@ pub fn import_controller(ctx: &mut RequestCtx) {
     }
 
     let start = Instant::now();
-    let rejected = engine::import_all(&mut dump);
+    let Some(rejected) = engine::try_import_all(&mut dump) else {
+        ctx.set_status_code(STATUS_INTERNAL_SERVER_ERROR);
+        return;
+    };
     for entity in dump.keys() {
         purge_cache::<Vec<u8>>(entity, &[]);
     }

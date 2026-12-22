@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -24,6 +24,7 @@ use super::guard::{self, Guard, GuardError};
 use super::include::{apply_includes_with, extract_auto_includes, merge_includes};
 use super::plan::{ListQuery, plan};
 use super::references::{batch_end, reference_count};
+use super::simulation::nested_entity_types_of_map;
 use super::relationship::{extract_sub_entities, merge_with_existing};
 use super::unreadable::report_unreadable;
 
@@ -464,6 +465,41 @@ pub fn delete_entity_documents(entity: &[u8]) {
     );
 }
 
+fn read_schema_for_import(tx: &mut Tx<'_>, entity: &[u8]) {
+    if schema_enabled() && entity != schema_entity() {
+        tx.read_shared(schema_entity(), entity);
+    }
+}
+
+fn check_import_schemas<T: ImportItem>(data: &BTreeMap<Vec<u8>, Vec<T>>) -> bool {
+    let mut entities: BTreeSet<Vec<u8>> = data.keys().cloned().collect();
+    for item in data.values().flatten().filter_map(ImportItem::document) {
+        entities.extend(nested_entity_types_of_map(item));
+    }
+    let result = update(|tx| {
+        for entity in &entities {
+            read_schema_for_import(tx, entity);
+        }
+        Ok(())
+    });
+    let readable = result.is_ok();
+    log_write_error("import", b"*", result);
+
+    readable
+}
+
+fn empty_for_import(entity: &[u8]) -> bool {
+    let result = update(|tx| {
+        read_schema_for_import(tx, entity);
+        tx.reset_entity(entity);
+        Ok(())
+    });
+    let emptied = result.is_ok();
+    log_write_error("delete_documents", entity, result);
+
+    emptied
+}
+
 #[derive(Debug)]
 struct ValidationFailed;
 
@@ -649,20 +685,41 @@ fn sub_entity_owner_fields(sub: &mut Map, exists: bool, owner: Option<&[u8]>) ->
     fields
 }
 
-pub fn update_entity_schema(entity: &[u8], fields_raw: &Map) -> Map {
-    let fields = schema::map_to_fields(fields_raw);
+pub const SCHEMA_TOO_DEEP_MESSAGE: &str = "schema is too deep: at most 10000 levels";
 
+fn cannot_be_read_back(data: &Map, fields: &ByteFields) -> bool {
+    encode_document(data, fields).is_ok_and(|encoded| decode_map(&encoded).is_err())
+}
+
+pub fn update_entity_schema(entity: &[u8], fields_raw: &Map) -> Map {
+    try_update_entity_schema(entity, fields_raw).unwrap_or_default()
+}
+
+fn manual_schema(entity: &[u8], fields_raw: &Map) -> Map {
     let entity_schema = schema::Entity {
         id: entity.to_vec(),
-        fields,
+        fields: schema::map_to_fields(fields_raw),
     };
 
     let mut storable = schema::schema_entity_to_storable_structure(&entity_schema);
     storable.insert("_manual".to_string(), Value::Bool(true));
 
+    storable
+}
+
+pub fn schema_too_deep(entity: &[u8], fields_raw: &Map) -> bool {
+    cannot_be_read_back(&manual_schema(entity, fields_raw), &ByteFields::id(entity))
+}
+
+pub fn try_update_entity_schema(entity: &[u8], fields_raw: &Map) -> Option<Map> {
+    if schema_too_deep(entity, fields_raw) {
+        return None;
+    }
+
+    let mut storable = manual_schema(entity, fields_raw);
     write_entity_bytes(schema_entity(), &mut storable, &ByteFields::id(entity));
 
-    storable
+    Some(storable)
 }
 
 fn entity_type_message(entity: &[u8], suffix: &[u8]) -> Vec<u8> {
@@ -758,6 +815,10 @@ fn update_schema_if_needed(tx: &mut Tx<'_>, entity: &[u8], data: &Map) {
         }
     }
 
+    if cannot_be_read_back(&merged, &schema_fields) {
+        return;
+    }
+
     write_entity_tx(tx, schema_entity(), &mut merged, true, &schema_fields);
 }
 
@@ -826,24 +887,36 @@ pub fn get_entity_schema(entity: &[u8]) -> Option<Map> {
     read_entity_by_id(schema_entity(), entity)
 }
 
-fn delete_all_entities_tx(tx: &mut Tx<'_>, entity: &[u8]) {
-    match tx.try_read(schema_entity(), entity) {
+fn delete_all_entities_tx(tx: &mut Tx<'_>, entity: &[u8]) -> Result<Option<BoxError>, BoxError> {
+    let damaged = match tx.try_read(schema_entity(), entity) {
         Ok(current) => {
             if !schema::is_manual_schema(entity, current.as_ref()) {
                 tx.delete(schema_entity(), entity);
             }
+            None
         }
         Err(err) => {
-            API_LOG.error(
-                "removing an unreadable schema with its entity type",
-                kv!["entity" => entity, "err" => log::display(&err)],
-            );
+            if !errors::find::<ariane::Unreadable>(err.as_ref())
+                .is_some_and(ariane::Unreadable::is_damaged)
+            {
+                return Err(err);
+            }
             tx.delete(schema_entity(), entity);
+            Some(err)
         }
-    }
+    };
 
     tx.reset_entity(entity);
     tx.drop_type(entity);
+
+    Ok(damaged)
+}
+
+fn log_removed_schema(entity: &[u8], err: &BoxError) {
+    API_LOG.error(
+        "removing an unreadable schema with its entity type",
+        kv!["entity" => entity, "err" => log::display(err)],
+    );
 }
 
 pub fn delete_all_entities(entity: &[u8]) {
@@ -851,27 +924,37 @@ pub fn delete_all_entities(entity: &[u8]) {
 }
 
 pub fn try_delete_all_entities(entity: &[u8]) -> bool {
+    let mut damaged = None;
     let result = update(|tx| {
-        delete_all_entities_tx(tx, entity);
+        damaged = delete_all_entities_tx(tx, entity)?;
         Ok(())
     });
     let deleted = result.is_ok();
+    if let Some(err) = damaged.filter(|_| deleted) {
+        log_removed_schema(entity, &err);
+    }
     log_write_error("delete_all", entity, result);
 
     deleted
 }
 
 pub fn delete_all() {
-    log_write_error(
-        "delete_all",
-        b"*",
-        update(|tx| {
-            for entity in list_entity_types() {
-                delete_all_entities_tx(tx, &entity);
+    let mut damaged = Vec::new();
+    let result = update(|tx| {
+        damaged.clear();
+        for entity in list_entity_types() {
+            if let Some(err) = delete_all_entities_tx(tx, &entity)? {
+                damaged.push((entity, err));
             }
-            Ok(())
-        }),
-    );
+        }
+        Ok(())
+    });
+    if result.is_ok() {
+        for (entity, err) in &damaged {
+            log_removed_schema(entity, err);
+        }
+    }
+    log_write_error("delete_all", b"*", result);
 }
 
 pub fn update_entity_by_id(entity: &[u8], id: &[u8], updated: &Map) -> Option<Map> {
@@ -1062,9 +1145,21 @@ pub fn new_import_rejection(
 const IMPORT_BATCH: usize = 1000;
 
 pub fn import_all<T: ImportItem>(data: &mut BTreeMap<Vec<u8>, Vec<T>>) -> Vec<ImportRejection> {
+    try_import_all(data).unwrap_or_default()
+}
+
+pub fn try_import_all<T: ImportItem>(
+    data: &mut BTreeMap<Vec<u8>, Vec<T>>,
+) -> Option<Vec<ImportRejection>> {
+    if !check_import_schemas(data) {
+        return None;
+    }
+
     let mut rejections = Vec::new();
     for (entity, items) in data.iter_mut() {
-        delete_entity_documents(entity);
+        if !empty_for_import(entity) {
+            continue;
+        }
 
         let mut start = 0;
         while start < items.len() {
@@ -1107,7 +1202,7 @@ pub fn import_all<T: ImportItem>(data: &mut BTreeMap<Vec<u8>, Vec<T>>) -> Vec<Im
         );
     }
 
-    rejections
+    Some(rejections)
 }
 
 #[derive(Clone, Debug, Default)]
