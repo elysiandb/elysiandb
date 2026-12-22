@@ -1152,6 +1152,8 @@ ElysianDB converts this payload into a **manual schema** for the entity.
 
 #### Behavior
 
+A refused request changes nothing. The type and its schema are saved together: if they cannot be saved, the answer is one of the write errors (see Write errors, including what a `503` or a `507` can leave behind) or `500` `{"error":"Error processing request"}`.
+
 On success:
 
 * The entity type is registered.
