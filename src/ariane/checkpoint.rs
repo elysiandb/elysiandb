@@ -908,6 +908,7 @@ impl Engine {
 
         let start = Instant::now();
         let current = self.pages.current_segment();
+        let no_moves = self.moves.lock_first();
         let pos = self.journal().position();
         let lsn = self.journal().next_lsn().wrapping_sub(1);
         let last = self.last_checkpoint();
@@ -933,6 +934,7 @@ impl Engine {
                 lag,
             });
         }
+        drop(no_moves);
 
         let types = {
             let _g = self.types_mu.lock();

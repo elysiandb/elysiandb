@@ -1325,3 +1325,46 @@ fn record_lengths_add_up_to_the_segment_files() {
     }
     j.abandon();
 }
+
+#[test]
+fn upkeep_while_checkpoints_are_asked_for() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let (e, _) = open(dir.path());
+    let mut docs = small_docs(&e, 20);
+    start(&e, dir.path());
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let saver = {
+        let e = e.clone();
+        let stop = stop.clone();
+        thread::spawn(move || {
+            let mut longest = Duration::ZERO;
+            loop {
+                let asked = Instant::now();
+                e.checkpoint().unwrap_or_else(|err| panic!("{err}"));
+                longest = longest.max(asked.elapsed());
+                if stop.load(Ordering::SeqCst) {
+                    return longest;
+                }
+            }
+        })
+    };
+
+    for wave in 0..ROUNDS {
+        let ids: Vec<String> = (0..ENTRIES).filter(|i| i % 4 != wave % 4).map(id).collect();
+        for chunk in ids.chunks(20) {
+            put_docs(&e, &mut docs, chunk, Some(&format!("wave-{wave}")));
+        }
+        checkpoint(&e);
+        compact(&e, usize::MAX);
+    }
+    stop.store(true, Ordering::SeqCst);
+    let longest = saver
+        .join()
+        .unwrap_or_else(|_| panic!("a checkpoint failed"));
+
+    assert!(longest < GUARD, "a checkpoint waited {longest:?}");
+    assert!(e.stats().compacted_segments > 0, "setup: nothing was moved");
+    check_across_restarts(e, dir.path(), &Keys::new(), &docs);
+}

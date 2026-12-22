@@ -19,7 +19,7 @@ use crate::sync::{Condvar, Mutex, MutexGuard, RwLock, Ticker, WaitGroup, spawn};
 
 use super::cache::ValueCache;
 use super::checkpoint::{CheckpointState, CkptState};
-use super::compact::{CompactionState, SegmentLive};
+use super::compact::{CompactionState, MoveLock, SegmentLive};
 use super::entity::{Draft, Entity, EntityState, Index, Prepared, Root, Slot, decode_slot_value};
 use super::indexkey::{IndexSpec, RefLimit, RefPath, key_seq, seq_key};
 use super::kv::{KvStore, ShardGuards};
@@ -343,6 +343,7 @@ pub struct Engine {
     pub(crate) ck_state: ArcSwapOption<CheckpointState>,
     pub(crate) segment_live: ArcSwapOption<SegmentLive>,
     pub(crate) compaction: Mutex<CompactionState>,
+    pub(crate) moves: MoveLock,
     pub(crate) dirty: AtomicI64,
     pub(crate) backlog_bytes: AtomicI64,
     pub(crate) bell: Bell,
@@ -449,6 +450,7 @@ pub fn open(mut opts: Options) -> Result<Arc<Engine>, BoxError> {
         ck_state: ArcSwapOption::empty(),
         segment_live: ArcSwapOption::empty(),
         compaction: Mutex::new(CompactionState::default()),
+        moves: MoveLock::default(),
         dirty: AtomicI64::new(0),
         backlog_bytes: AtomicI64::new(0),
         bell: Bell::default(),

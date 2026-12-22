@@ -1,12 +1,13 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::gocompat::errors::BoxError;
 use crate::journal::record::{BATCH_HEADER_SIZE, encoded_len};
 use crate::journal::{self, Position, Record, SegmentInfo};
 use crate::log;
+use crate::sync::{Mutex, MutexGuard};
 
 use super::build::{IDLE_SWEEP_INTERVAL, INDEX_IDLE_AFTER};
 use super::engine::{ENGINE_LOG, Engine, WRITE_FAILURES, Wake};
@@ -24,6 +25,33 @@ pub const RECLAIM_SPACING: Duration = Duration::from_secs(2);
 pub const MAX_FLUSH_PAUSE: Duration = Duration::from_millis(250);
 pub const MAX_COMPACTION_BATCH: usize = 8;
 const EXAMINE_AGAIN_AFTER: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Default)]
+pub(crate) struct MoveLock {
+    held: Mutex<()>,
+    gate: Mutex<()>,
+    waiting: AtomicU32,
+}
+
+impl MoveLock {
+    fn lock_for_move(&self) -> MutexGuard<'_, ()> {
+        if self.waiting.load(Ordering::Acquire) > 0 {
+            drop(self.gate.lock());
+        }
+
+        self.held.lock()
+    }
+
+    pub(crate) fn lock_first(&self) -> MutexGuard<'_, ()> {
+        let gate = self.gate.lock();
+        self.waiting.fetch_add(1, Ordering::AcqRel);
+        let held = self.held.lock();
+        self.waiting.fetch_sub(1, Ordering::AcqRel);
+        drop(gate);
+
+        held
+    }
+}
 
 pub(crate) struct SegmentLive {
     pub(crate) bytes: BTreeMap<u32, i64>,
@@ -674,13 +702,9 @@ impl Engine {
         while start < recs.len() {
             let end = (start + COMPACTION_BATCH).min(recs.len());
 
-            let mut guard = match ent.apply.try_lock() {
-                Some(g) => g,
-                None => {
-                    self.warm_slots(&ent, recs[start..end].iter().map(|rec| rec.key.as_slice()));
-                    ent.apply.lock()
-                }
-            };
+            self.warm_slots(&ent, recs[start..end].iter().map(|rec| rec.key.as_slice()));
+            let _moving = self.moves.lock_for_move();
+            let mut guard = ent.apply.lock();
             let r = ent.root.load_full();
             let mut batch: Vec<Record> = Vec::new();
             for rec in &recs[start..end] {
