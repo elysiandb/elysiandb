@@ -533,7 +533,7 @@ The reads go through the disk at a limited rate, at the lowest disk and CPU prio
 
 **Disk space.** On the server, a backup needs no temporary file. It only keeps the log and page segments of its instant until it ends, even when compaction retires them: the additional space is at most what is rewritten during the backup. The destination needs the size of the archive.
 
-### Production procedure
+### Backup procedure
 
 1. Back up without stopping anything, from another machine or a mounted folder, and check the exit code:
    `ELYSIANDB_PASSWORD=... elysiandb backup --url http://<host>:8089 --user admin --output /backups`
