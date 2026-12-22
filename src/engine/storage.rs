@@ -10,9 +10,10 @@ pub use crate::api::{
     delete_all_entities, delete_entity_by_id, delete_entity_type, entity_exists,
     entity_type_exists, filter_fields, get_entity_schema, get_list_of_ids, import_all,
     is_core_entity_type, iterate_entities, list_entities, list_entity_types,
-    list_public_entity_types, read_entity_by_id, restore_entities, update_entity_by_id,
-    update_entity_schema, update_list_of_entities, write_entity, write_entity_bytes,
-    write_list_of_entities, write_list_of_entities_bytes,
+    list_public_entity_types, read_entity_by_id, restore_entities,
+    try_create_entity_type_with_schema, update_entity_by_id, update_entity_schema,
+    update_list_of_entities, write_entity, write_entity_bytes, write_list_of_entities,
+    write_list_of_entities_bytes,
 };
 
 pub fn validate_import<T: ImportItem>(data: &BTreeMap<Vec<u8>, Vec<T>>) -> Vec<ImportRejection> {

@@ -646,7 +646,7 @@ fn sub_entity_owner_fields(sub: &mut Map, exists: bool, owner: Option<&[u8]>) ->
     fields
 }
 
-pub fn update_entity_schema(entity: &[u8], fields_raw: &Map) -> Map {
+fn manual_schema(entity: &[u8], fields_raw: &Map) -> Map {
     let fields = schema::map_to_fields(fields_raw);
 
     let entity_schema = schema::Entity {
@@ -657,9 +657,45 @@ pub fn update_entity_schema(entity: &[u8], fields_raw: &Map) -> Map {
     let mut storable = schema::schema_entity_to_storable_structure(&entity_schema);
     storable.insert("_manual".to_string(), Value::Bool(true));
 
+    storable
+}
+
+pub fn update_entity_schema(entity: &[u8], fields_raw: &Map) -> Map {
+    let mut storable = manual_schema(entity, fields_raw);
     write_entity_bytes(schema_entity(), &mut storable, &ByteFields::id(entity));
 
     storable
+}
+
+pub fn try_create_entity_type_with_schema(
+    entity: &[u8],
+    fields_raw: &Map,
+) -> Result<Option<Map>, BoxError> {
+    let mut storable = manual_schema(entity, fields_raw);
+    let fields = ByteFields::id(entity);
+    fields.apply(&mut storable);
+    let mut written = None;
+    let mut taken = false;
+    let result = update(|tx| {
+        tx.exists(schema_entity(), entity);
+        taken = tx.type_exists(entity);
+        if taken {
+            return Ok(());
+        }
+        tx.ensure_type(entity);
+        let mut attempt = deep_copy_document(&storable);
+        write_entity_tx(tx, schema_entity(), &mut attempt, true, &fields);
+        written = Some(attempt);
+
+        Ok(())
+    });
+    let saved = result.is_ok();
+    log_write_error("create_type", entity, result);
+    if taken {
+        return Err(type_taken(entity));
+    }
+
+    Ok(written.filter(|_| saved))
 }
 
 fn entity_type_message(entity: &[u8], suffix: &[u8]) -> Vec<u8> {
@@ -671,13 +707,14 @@ fn entity_type_message(entity: &[u8], suffix: &[u8]) -> Vec<u8> {
 
 pub fn check_new_entity_type(entity: &[u8]) -> Result<(), BoxError> {
     if entity_type_exists(entity) {
-        return Err(errors::new_bytes(entity_type_message(
-            entity,
-            b"' already exists",
-        )));
+        return Err(type_taken(entity));
     }
 
     Ok(())
+}
+
+fn type_taken(entity: &[u8]) -> BoxError {
+    errors::new_bytes(entity_type_message(entity, b"' already exists"))
 }
 
 pub fn create_entity_type(entity: &[u8]) -> Result<(), BoxError> {

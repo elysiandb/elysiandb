@@ -1,7 +1,7 @@
 use crate::acl;
 use crate::engine;
 use crate::gocompat::errors::{self, BoxError};
-use crate::httpd::{RequestCtx, STATUS_BAD_REQUEST, STATUS_OK};
+use crate::httpd::{RequestCtx, STATUS_BAD_REQUEST, STATUS_INTERNAL_SERVER_ERROR, STATUS_OK};
 use crate::kv;
 use crate::transport::http::observe;
 
@@ -36,13 +36,20 @@ pub fn create_type_controller(ctx: &mut RequestCtx) {
         }
     };
 
-    if let Err(err) = engine::create_entity_type(&entity) {
-        refuse_type(ctx, &err);
+    let storable = match engine::try_create_entity_type_with_schema(&entity, &fields_raw) {
+        Ok(Some(storable)) => storable,
+        Ok(None) => {
+            ctx.set_status_code(STATUS_INTERNAL_SERVER_ERROR);
+            ctx.set_body_string(r#"{"error":"Error processing request"}"#);
 
-        return;
-    }
+            return;
+        }
+        Err(err) => {
+            refuse_type(ctx, &err);
 
-    let storable = engine::update_entity_schema(&entity, &fields_raw);
+            return;
+        }
+    };
 
     let _ = acl::init_acl();
 

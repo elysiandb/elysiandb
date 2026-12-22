@@ -1,4 +1,7 @@
-use std::time::Duration;
+use std::io::{self, Write};
+use std::path::Path;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use elysiandb::acl;
 use elysiandb::api;
@@ -7,8 +10,11 @@ use elysiandb::gocompat::base64::STD_ENCODING;
 use elysiandb::gocompat::json::{self, Map};
 use elysiandb::hook;
 use elysiandb::httpd::{Request, RequestCtx};
+use elysiandb::log;
 use elysiandb::security::{self, BasicUser, Role};
 use elysiandb::storage;
+
+use crate::page_sync::FailingSyncFs;
 
 const SCHEMA: &str = r#"{"fields":{"title":{"type":"string"}}}"#;
 
@@ -290,4 +296,224 @@ fn type_creation_messages_for_invalid_bodies() {
         );
         assert_eq!(state(), before, "{body}");
     }
+}
+
+const LAST_SEQ: u64 = u32::MAX as u64 - (1 << 16);
+
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct RestoreLog;
+
+impl Drop for RestoreLog {
+    fn drop(&mut self) {
+        log::set_output(None, false);
+    }
+}
+
+fn set_next_seq(path: &Path, next: u64) {
+    let text = std::fs::read_to_string(path).expect("read the manifest");
+    let key = "\"next_seq\": ";
+    let found: Vec<usize> = text.match_indices(key).map(|(i, _)| i).collect();
+    assert_eq!(found.len(), 1, "expected one entity in the manifest");
+    let start = found[0] + key.len();
+    let end = start
+        + text[start..]
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(0);
+    let edited = format!("{}{next}{}", &text[..start], &text[end..]);
+    std::fs::write(path, edited).expect("write the manifest");
+}
+
+#[test]
+fn type_creation_when_the_entity_is_full() {
+    let _s = setup("");
+    let mut fields = Map::new();
+    json::unmarshal(br#"{"n":"number"}"#, &mut fields).expect("json");
+    api::update_entity_schema(b"seed", &fields);
+    let path = storage::engine()
+        .expect("the store is open")
+        .folder()
+        .join("MANIFEST");
+    storage::close().expect("close the store");
+    set_next_seq(&path, LAST_SEQ);
+    storage::load_db();
+    let captured = Captured::default();
+    let _ = log::configure(&log::Options::default());
+    log::set_output(Some(Box::new(captured.clone())), false);
+    let _restore = RestoreLog;
+
+    let refused = send("POST", "/api/thing/create", SCHEMA);
+
+    assert_eq!(refused.0, 507, "{refused:?}");
+    assert!(!api::entity_type_exists(b"thing"));
+    assert!(bytes("_elysiandb_core_schema", "thing").is_none());
+    let text = captured.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let text = String::from_utf8_lossy(&text);
+    assert!(!text.contains("entity type created"), "{text}");
+
+    storage::close().expect("close the store");
+    set_next_seq(&path, 100);
+    storage::load_db();
+
+    let again = send("POST", "/api/thing/create", SCHEMA);
+    assert_eq!(again.0, 200, "{again:?}");
+    assert!(api::entity_type_exists(b"thing"));
+    assert!(bytes("_elysiandb_core_schema", "thing").is_some());
+}
+
+const SCHEMA_ENTITY: &[u8] = b"_elysiandb_core_schema";
+
+const GUARD: Duration = Duration::from_secs(30);
+
+#[test]
+fn type_creation_run_twice_at_once() {
+    let _s = setup("");
+    let engine = storage::engine().expect("the store is open");
+    let (held, holding) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let blocker = std::thread::spawn(move || {
+        let mut runs = 0;
+        engine.update(|tx| {
+            runs += 1;
+            tx.exists(SCHEMA_ENTITY, b"blocker");
+            if runs <= 8 {
+                let mut doc = Map::new();
+                json::unmarshal(format!(r#"{{"run":{runs}}}"#).as_bytes(), &mut doc).expect("json");
+                storage::engine()
+                    .expect("the store is open")
+                    .update(|other| other.put(SCHEMA_ENTITY, b"blocker", &doc))?;
+                tx.put(SCHEMA_ENTITY, b"blocker", &doc)?;
+            } else {
+                held.send(()).expect("say the lock is held");
+                released.recv_timeout(GUARD).expect("release the lock");
+            }
+
+            Ok(())
+        })
+    });
+    holding
+        .recv_timeout(GUARD)
+        .expect("the schema lock is held");
+
+    let creations = ["first", "second"].map(|field| {
+        std::thread::spawn(move || {
+            let body = format!(r#"{{"fields":{{"{field}":{{"type":"string"}}}}}}"#);
+            (field, send("POST", "/api/thing/create", &body))
+        })
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(creations.iter().all(|c| !c.is_finished()));
+    release.send(()).expect("let the creations write");
+    assert!(blocker.join().expect("the blocker").is_ok());
+
+    let mut replies = creations.map(|c| c.join().expect("a creation"));
+    replies.sort_by_key(|(_, reply)| reply.0);
+    let [(winner, created), (loser, refused)] = replies;
+    assert_eq!(created.0, 200, "{created:?}");
+    assert_eq!(
+        refused,
+        (400, "entity type 'thing' already exists".to_string())
+    );
+    let stored = bytes("_elysiandb_core_schema", "thing").expect("a schema");
+    let stored = String::from_utf8_lossy(&stored);
+    assert!(stored.contains(winner), "{stored}");
+    assert!(!stored.contains(loser), "{stored}");
+}
+
+struct FailingDisk {
+    fs: FailingSyncFs,
+    previous: storage::Hooks,
+}
+
+impl Drop for FailingDisk {
+    fn drop(&mut self) {
+        self.fs.fail_log_writes(false);
+        self.fs.free_log_disk();
+        storage::set_hooks(self.previous.clone());
+        let _ = storage::close();
+    }
+}
+
+fn setup_on_a_disk() -> (crate::hook::Setup, FailingDisk) {
+    let fs = FailingSyncFs::new();
+    let previous = storage::hooks();
+    let setup = crate::hook::setup_with(|cfg| {
+        let mut hooks = previous.clone();
+        hooks.fs = Some(Arc::new(fs.clone()));
+        storage::set_hooks(hooks);
+        cfg.api.hooks.enabled = false;
+        cfg.api.schema.enabled = true;
+        cfg.store.crash_recovery.enabled = Some(true);
+        cfg.store.durability = "write".to_string();
+    });
+
+    (setup, FailingDisk { fs, previous })
+}
+
+fn assert_creation_on_a_disk(
+    disk: &FailingDisk,
+    fail: impl Fn(&FailingSyncFs),
+    heal: impl Fn(&FailingSyncFs),
+    status: u16,
+    message: &str,
+) {
+    fail(&disk.fs);
+    let mut doc = Map::new();
+    json::unmarshal(br#"{"id":"o1","mark":"disk-marker"}"#, &mut doc).expect("json");
+    api::write_entity(b"other", &mut doc);
+    assert!(storage::write_refusal().is_some());
+
+    let refused = send("POST", "/api/thing/create", SCHEMA);
+
+    assert_eq!(refused, (status, format!(r#"{{"error":"{message}"}}"#)));
+    assert!(!api::entity_type_exists(b"thing"));
+    assert!(bytes("_elysiandb_core_schema", "thing").is_none());
+
+    heal(&disk.fs);
+    let deadline = Instant::now() + GUARD;
+    while storage::write_refusal().is_some() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(send("POST", "/api/thing/create", SCHEMA).0, 200);
+}
+
+#[test]
+fn type_creation_on_a_full_disk() {
+    let (_setup, disk) = setup_on_a_disk();
+
+    assert_creation_on_a_disk(
+        &disk,
+        |fs| fs.fill_log_disk_at("disk-marker"),
+        FailingSyncFs::free_log_disk,
+        507,
+        "disk full",
+    );
+}
+
+#[test]
+fn type_creation_on_a_failing_log() {
+    let (_setup, disk) = setup_on_a_disk();
+
+    assert_creation_on_a_disk(
+        &disk,
+        |fs| fs.fail_log_writes(true),
+        |fs| fs.fail_log_writes(false),
+        503,
+        "storage write failed",
+    );
 }
