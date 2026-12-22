@@ -42,6 +42,7 @@ pub const MODE_TOOL: OpenMode = OpenMode::Tool;
 pub type CacheBytes = Arc<dyn Fn(&Config) -> i64 + Send + Sync>;
 pub type ApiKeyResolver = Arc<dyn Fn(&Engine, &[u8]) -> Option<Vec<u8>> + Send + Sync>;
 pub type GetJsonByKey = Arc<dyn Fn(&[u8]) -> Result<Map, BoxError> + Send + Sync>;
+pub type ExpiredKeyRead = Arc<dyn Fn(&[u8]) + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub struct Hooks {
@@ -52,6 +53,8 @@ pub struct Hooks {
     pub api_key_resolver: Option<ApiKeyResolver>,
     pub get_json_by_key: Option<GetJsonByKey>,
     pub fs: Option<Arc<dyn crate::durable::Fs>>,
+    #[doc(hidden)]
+    pub expired_key_read: Option<ExpiredKeyRead>,
 }
 
 static HOOKS: RwLock<Hooks> = RwLock::new(Hooks {
@@ -62,6 +65,7 @@ static HOOKS: RwLock<Hooks> = RwLock::new(Hooks {
     api_key_resolver: None,
     get_json_by_key: None,
     fs: None,
+    expired_key_read: None,
 });
 
 pub fn hooks() -> Hooks {
@@ -481,7 +485,7 @@ pub fn get_by_wildcard_key_with_limit(pattern: &[u8], limit: i64) -> BTreeMap<Ve
     });
 
     for key in &expired {
-        delete_by_key(key);
+        delete_expired_key(key);
     }
 
     out
@@ -654,6 +658,25 @@ pub fn key_has_expired(key: &[u8]) -> bool {
     };
 
     Time::now().unix() >= exp
+}
+
+pub fn drop_expired_key(key: &[u8]) -> bool {
+    if !key_has_expired(key) {
+        return false;
+    }
+
+    delete_expired_key(key);
+
+    true
+}
+
+fn delete_expired_key(key: &[u8]) {
+    let hook = HOOKS.read().expired_key_read.clone();
+    if let Some(hook) = hook {
+        hook(key);
+    }
+
+    delete_by_key(key);
 }
 
 pub fn clean_expirated_keys(now: i64) {
