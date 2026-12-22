@@ -45,6 +45,7 @@ mod request_bodies;
 mod restore;
 mod restricted_walk;
 mod schema;
+mod segment_upkeep;
 mod segments;
 mod smooth_writes;
 mod split_recovery;

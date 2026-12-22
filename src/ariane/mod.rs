@@ -44,11 +44,11 @@ pub use composite::{
 };
 pub use dirty::{BRAKE_FULL_PERCENT, BRAKE_LIMIT, BRAKE_PER_OP, write_brake};
 pub use engine::{
-    Doc, ERR_CLOSED, ERR_CONFLICT, ERR_DISK_FULL, ERR_ENTITY_FULL, ERR_LOCKED,
-    ERR_REFERENCE_PATH_TOO_LONG, ERR_TOO_MANY_REFERENCES, ERR_WRITE_FAILED, Engine, Error,
-    FreeSpaceProbe, IndexView, KvExpiredHook, LOCK_FILE, LOG_FOLDER, MANIFEST_FILE, NotAnObject,
-    Options, ReplayEvent, ReplayHook, ReplayStep, SmoothingCounters, Snapshot, StopToken, is_error,
-    open, prefix_end,
+    CompactionClock, CompactionPostpone, Doc, ERR_CLOSED, ERR_CONFLICT, ERR_DISK_FULL,
+    ERR_ENTITY_FULL, ERR_LOCKED, ERR_REFERENCE_PATH_TOO_LONG, ERR_TOO_MANY_REFERENCES,
+    ERR_WRITE_FAILED, Engine, Error, FreeSpaceProbe, IndexView, KvExpiredHook, LOCK_FILE,
+    LOG_FOLDER, MANIFEST_FILE, NotAnObject, Options, ReplayEvent, ReplayHook, ReplayStep,
+    SmoothingCounters, Snapshot, StopToken, is_error, open, prefix_end,
 };
 pub use entity::{Slot, decode_doc, decode_map, decode_slot_value, encode_slot};
 pub use indexkey::{

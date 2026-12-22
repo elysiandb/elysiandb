@@ -4,6 +4,7 @@ use std::io::{self, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -626,16 +627,29 @@ fn test_compaction_moves_nothing_from_a_segment_with_an_unknown_record_type() {
         set_unknown_type(&target);
         let content = read(&target.path);
 
-        let e = open(dir.path());
+        let ahead = Arc::new(AtomicU64::new(0));
+        let seen = ahead.clone();
+        let mut opts = options(dir.path());
+        opts.compaction_clock = Some(Arc::new(move || {
+            Instant::now() + Duration::from_secs(seen.load(Ordering::SeqCst))
+        }));
+        let e = ariane::open(opts).unwrap_or_else(|err| panic!("cannot open the engine: {err}"));
         put(&e, "other", "before");
         checkpoint(&e);
         let count = logged_batches(dir.path());
         let lsn = last_lsn(dir.path());
-        for _ in 0..2 {
-            match e.compact(1000) {
-                Ok(n) => panic!("{name}: {n} segments were compacted"),
-                Err(err) => assert_eq!(err.to_string(), target.message(), "{name}"),
-            }
+        match e.compact(1000) {
+            Ok(n) => panic!("{name}: {n} segments were compacted"),
+            Err(err) => assert_eq!(err.to_string(), target.message(), "{name}"),
+        }
+        assert!(
+            matches!(e.compact(1000), Ok(0)),
+            "{name}: the second pass read the segment again"
+        );
+        ahead.store(600, Ordering::SeqCst);
+        match e.compact(1000) {
+            Ok(n) => panic!("{name}: {n} segments were compacted after the delay"),
+            Err(err) => assert_eq!(err.to_string(), target.message(), "{name}"),
         }
         flush(&e);
         assert_eq!(logged_batches(dir.path()), count, "{name}: a batch moved");

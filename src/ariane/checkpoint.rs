@@ -13,6 +13,7 @@ use crate::gocompat::json;
 use crate::gocompat::strconv;
 use crate::gocompat::time::{self as gotime, Time};
 use crate::hash::crc32c;
+use crate::journal::record::{BATCH_HEADER_SIZE, encoded_len};
 use crate::journal::{Location, Position};
 use crate::json_struct;
 use crate::log;
@@ -20,6 +21,7 @@ use crate::memory::{self, Level};
 use crate::pagetree::{Noted, Pins, Ref, Token, Tree};
 use crate::sync::MutexGuard;
 
+use super::compact::SegmentLive;
 use super::engine::{ENGINE_LOG, Engine, MANIFEST_FILE};
 use super::entity::{Entity, Index, Indexes, Root, Slot, add_live, encode_slot};
 use super::indexkey::{IndexSpec, RefPath, parse_index_name, seq_key};
@@ -1055,6 +1057,7 @@ impl Engine {
         }
 
         let mut live: BTreeMap<u32, i64> = doc_live.clone();
+        let mut weight: BTreeMap<u32, i64> = doc_live.clone();
 
         m.kv = format!("kv-{lsn:016}.ckpt").into_bytes();
         let mut records: Vec<KvRecord> = Vec::with_capacity(kv.len());
@@ -1069,6 +1072,9 @@ impl Engine {
                 length: loc.length,
             });
             *live.entry(loc.segment).or_default() += i64::from(loc.length);
+            let written = BATCH_HEADER_SIZE
+                + encoded_len(0, entry.expires_at, 0, key.len(), loc.length as usize);
+            *weight.entry(loc.segment).or_default() += written as i64;
         }
 
         let sync_ms = log::since(step);
@@ -1105,11 +1111,14 @@ impl Engine {
         ck.previous = ck.current.take();
         ck.current = Some(Arc::new(m));
         self.remove_old_checkpoints(&ck);
+        self.segment_live.store(Some(Arc::new(SegmentLive {
+            bytes: live.clone(),
+            weight,
+        })));
         self.ck_state.store(Some(Arc::new(CheckpointState {
             pos,
             at: Some(Instant::now()),
         })));
-        self.segment_live.store(Some(Arc::new(live.clone())));
         self.stats.checkpoints.fetch_add(1, Ordering::SeqCst);
         self.ahead_stopped.store(false, Ordering::SeqCst);
         self.stats

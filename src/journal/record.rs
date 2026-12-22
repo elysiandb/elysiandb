@@ -245,6 +245,31 @@ pub(crate) fn record_size(r: &Record) -> usize {
         + binary::MAX_VARINT_LEN64
 }
 
+fn uvarint_len(x: u64) -> usize {
+    (u64::BITS - (x | 1).leading_zeros()).div_ceil(7) as usize
+}
+
+#[doc(hidden)]
+pub fn encoded_len(
+    generation: u64,
+    expires_at: i64,
+    entity: usize,
+    key: usize,
+    value: usize,
+) -> usize {
+    let zigzag = ((expires_at << 1) ^ (expires_at >> 63)) as u64;
+
+    1 + 8
+        + uvarint_len(generation)
+        + uvarint_len(zigzag)
+        + uvarint_len(entity as u64)
+        + entity
+        + uvarint_len(key as u64)
+        + key
+        + uvarint_len(value as u64)
+        + value
+}
+
 pub(crate) fn segment_header(id: u32) -> [u8; SEGMENT_HEADER_SIZE] {
     let mut h = [0u8; SEGMENT_HEADER_SIZE];
     h[..8].copy_from_slice(SEGMENT_MAGIC);

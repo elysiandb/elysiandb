@@ -19,6 +19,7 @@ use crate::sync::{Condvar, Mutex, MutexGuard, RwLock, Ticker, WaitGroup, spawn};
 
 use super::cache::ValueCache;
 use super::checkpoint::{CheckpointState, CkptState};
+use super::compact::{CompactionState, SegmentLive};
 use super::entity::{Draft, Entity, EntityState, Index, Prepared, Root, Slot, decode_slot_value};
 use super::indexkey::{IndexSpec, RefLimit, RefPath, key_seq, seq_key};
 use super::kv::{KvStore, ShardGuards};
@@ -104,6 +105,8 @@ pub type KvExpiredHook = Arc<dyn Fn(usize) + Send + Sync>;
 pub type CheckpointHook = Arc<dyn Fn(Option<&BoxError>) + Send + Sync>;
 pub type FreeSpaceProbe = Arc<dyn Fn() -> Result<i64, BoxError> + Send + Sync>;
 pub type ReplayHook = Arc<dyn Fn(ReplayEvent<'_>) -> ReplayStep + Send + Sync>;
+pub type CompactionClock = Arc<dyn Fn() -> Instant + Send + Sync>;
+pub type CompactionPostpone = Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReplayStep {
@@ -161,6 +164,10 @@ pub struct Options {
     pub check_only: bool,
     #[doc(hidden)]
     pub on_replay_batch: Option<ReplayHook>,
+    #[doc(hidden)]
+    pub compaction_clock: Option<CompactionClock>,
+    #[doc(hidden)]
+    pub compaction_postpone: Option<CompactionPostpone>,
 }
 
 static ENGINE_INSTANCES: AtomicU64 = AtomicU64::new(0);
@@ -217,6 +224,10 @@ impl Bell {
 
     pub(crate) fn is_stopped(&self) -> bool {
         self.st.lock().stopped
+    }
+
+    pub(crate) fn flush_requested(&self) -> bool {
+        self.st.lock().flush
     }
 
     pub(crate) fn request_flush(&self) {
@@ -330,7 +341,8 @@ pub struct Engine {
     pub(crate) types_mu: Mutex<()>,
     pub(crate) kv: KvStore,
     pub(crate) ck_state: ArcSwapOption<CheckpointState>,
-    pub(crate) segment_live: ArcSwapOption<BTreeMap<u32, i64>>,
+    pub(crate) segment_live: ArcSwapOption<SegmentLive>,
+    pub(crate) compaction: Mutex<CompactionState>,
     pub(crate) dirty: AtomicI64,
     pub(crate) backlog_bytes: AtomicI64,
     pub(crate) bell: Bell,
@@ -436,6 +448,7 @@ pub fn open(mut opts: Options) -> Result<Arc<Engine>, BoxError> {
         kv: KvStore::new(shards),
         ck_state: ArcSwapOption::empty(),
         segment_live: ArcSwapOption::empty(),
+        compaction: Mutex::new(CompactionState::default()),
         dirty: AtomicI64::new(0),
         backlog_bytes: AtomicI64::new(0),
         bell: Bell::default(),
