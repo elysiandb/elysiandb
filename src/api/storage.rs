@@ -24,7 +24,7 @@ use super::guard::{self, Guard, GuardError};
 use super::include::{apply_includes_with, extract_auto_includes, merge_includes};
 use super::plan::{ListQuery, plan};
 use super::references::{batch_end, reference_count};
-use super::relationship::{extract_sub_entities, merge_with_existing};
+use super::relationship::{extract_sub_entities, merge_with_existing, relink_copies};
 use super::unreadable::report_unreadable;
 
 pub const CORE_ENTITY_TYPE_PREFIX: &str = "_elysiandb_core_";
@@ -131,6 +131,17 @@ where
     };
 
     e.update(f)
+}
+
+pub(super) fn rehearse<F>(f: F) -> Result<(), BoxError>
+where
+    F: FnMut(&mut Tx<'_>) -> Result<(), BoxError>,
+{
+    let Some(e) = db() else {
+        return Err(Box::new(NotOpen));
+    };
+
+    e.rehearse(f)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -490,7 +501,7 @@ pub(crate) fn schema_strict() -> bool {
     current_config().api.schema.strict
 }
 
-fn schema_entity() -> &'static [u8] {
+pub(super) fn schema_entity() -> &'static [u8] {
     schema::SCHEMA_ENTITY.as_bytes()
 }
 
@@ -618,23 +629,52 @@ fn write_sub_entities(tx: &mut Tx<'_>, entity: &[u8], data: &mut Map, owner: Opt
     }
 }
 
-fn write_sub_entity(tx: &mut Tx<'_>, mut sub: Map, owner: Option<&[u8]>) -> Vec<ValidationError> {
-    let sub_entity = match sub.remove("@entity").as_ref() {
+pub(super) struct SubEntity {
+    pub(super) entity: String,
+    pub(super) doc: Map,
+    fields: ByteFields,
+}
+
+pub(super) fn load_sub_entity(tx: &mut Tx<'_>, mut sub: Map, owner: Option<&[u8]>) -> SubEntity {
+    let entity = match sub.remove("@entity").as_ref() {
         Some(Value::String(s)) => s.clone(),
         _ => String::new(),
     };
     let id = string_field(&sub, "id").to_vec();
-    let existing = tx.read(sub_entity.as_bytes(), &id);
+    let mut existing = tx.read(entity.as_bytes(), &id);
+    if let Some(existing) = &mut existing {
+        relink_copies(existing);
+    }
     let fields = sub_entity_owner_fields(&mut sub, existing.is_some(), owner);
-    let mut merged = merge_with_existing(sub, existing);
-    write_entity_tx_as(
-        tx,
-        sub_entity.as_bytes(),
-        &mut merged,
-        false,
-        &fields,
-        owner,
-    )
+
+    SubEntity {
+        entity,
+        doc: merge_with_existing(sub, existing),
+        fields,
+    }
+}
+
+pub(super) fn check_sub_entity(tx: &mut Tx<'_>, sub: &SubEntity) -> Vec<ValidationError> {
+    validate_write(tx, sub.entity.as_bytes(), &sub.doc, false)
+}
+
+pub(super) fn store_sub_entity(tx: &mut Tx<'_>, sub: &SubEntity) {
+    persist_entity(tx, sub.entity.as_bytes(), &sub.doc, &sub.fields);
+    update_schema_if_needed(tx, sub.entity.as_bytes(), &sub.doc);
+}
+
+pub(super) fn write_sub_entity(
+    tx: &mut Tx<'_>,
+    sub: Map,
+    owner: Option<&[u8]>,
+) -> Vec<ValidationError> {
+    let sub = load_sub_entity(tx, sub, owner);
+    let errors = check_sub_entity(tx, &sub);
+    if errors.is_empty() {
+        store_sub_entity(tx, &sub);
+    }
+
+    errors
 }
 
 fn sub_entity_owner_fields(sub: &mut Map, exists: bool, owner: Option<&[u8]>) -> ByteFields {
@@ -717,7 +757,7 @@ fn put_document(
     tx.put_bytes(entity, id, value, decoded)
 }
 
-fn persist_entity(tx: &mut Tx<'_>, entity: &[u8], data: &Map, fields: &ByteFields) {
+pub(super) fn persist_entity(tx: &mut Tx<'_>, entity: &[u8], data: &Map, fields: &ByteFields) {
     let id = fields
         .value_in(data, "id")
         .unwrap_or_else(|| string_field(data, "id"));
@@ -733,7 +773,7 @@ fn persist_entity(tx: &mut Tx<'_>, entity: &[u8], data: &Map, fields: &ByteField
     tx.ensure_type(entity);
 }
 
-fn update_schema_if_needed(tx: &mut Tx<'_>, entity: &[u8], data: &Map) {
+pub(super) fn update_schema_if_needed(tx: &mut Tx<'_>, entity: &[u8], data: &Map) {
     if !schema_enabled() || entity == schema_entity() {
         return;
     }
@@ -898,7 +938,7 @@ pub fn update_entity_by_id_as(
     result
 }
 
-pub(crate) fn update_entity_by_id_tx(
+fn update_entity_by_id_tx(
     tx: &mut Tx<'_>,
     entity: &[u8],
     id: &[u8],
@@ -906,11 +946,12 @@ pub(crate) fn update_entity_by_id_tx(
     owner: Option<&[u8]>,
 ) -> Option<Map> {
     let mut existing = tx.read(entity, id)?;
+    relink_copies(&mut existing);
 
-    existing.extend(deep_copy_document(updated));
+    let mut sent = deep_copy_document(updated);
+    write_sub_entities(tx, entity, &mut sent, owner);
+    existing.extend(sent);
     existing.insert("id".to_string(), Value::String(text_of(id)));
-
-    write_sub_entities(tx, entity, &mut existing, owner);
 
     persist_entity(tx, entity, &existing, &ByteFields::id(id));
     update_schema_if_needed(tx, entity, &existing);

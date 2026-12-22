@@ -8,7 +8,7 @@ use crate::gocompat::json::{self, Map, Value};
 use crate::schema::{self, ValidationError};
 use crate::uuid;
 
-use super::relationship::{extract_sub_entities, merge_with_existing};
+use super::relationship::{extract_sub_entities, merge_with_existing, relink_copies};
 use super::storage::{
     ImportItem, ImportRejection, new_import_rejection, read_entity_by_id, schema_enabled,
     schema_strict,
@@ -183,6 +183,24 @@ impl ImportCheck {
         self.write(SCHEMAS, merged, pending)
     }
 
+    fn write_sub(&self, mut sub: Map, pending: &mut HashMap<DocKey, Map>) -> Option<ariane::Error> {
+        let name = match sub.remove("@entity").as_ref() {
+            Some(Value::String(s)) => s.as_bytes().to_vec(),
+            _ => Vec::new(),
+        };
+        let key = (name, string_bytes(&sub, "id"));
+        let mut stored = self.stored(pending, &key);
+        if let Some(stored) = &mut stored {
+            relink_copies(stored);
+        }
+        let merged = merge_with_existing(sub, stored);
+        if self.breaks_schema(pending, &key.0, &merged) {
+            return first_limit(&key.0, &merged);
+        }
+
+        self.store(&key.0, merged, pending)
+    }
+
     fn write(
         &self,
         entity: &[u8],
@@ -198,18 +216,21 @@ impl ImportCheck {
             doc.insert("id".to_string(), Value::String(uuid::new_v7()));
         }
 
-        for mut sub in extract_sub_entities(entity, &mut doc) {
-            let name = match sub.remove("@entity").as_ref() {
-                Some(Value::String(s)) => s.as_bytes().to_vec(),
-                _ => Vec::new(),
-            };
-            let key = (name, string_bytes(&sub, "id"));
-            let merged = merge_with_existing(sub, self.stored(pending, &key));
-            if let Some(err) = self.write(&key.0, merged, pending) {
+        for sub in extract_sub_entities(entity, &mut doc) {
+            if let Some(err) = self.write_sub(sub, pending) {
                 return Some(err);
             }
         }
 
+        self.store(entity, doc, pending)
+    }
+
+    fn store(
+        &self,
+        entity: &[u8],
+        doc: Map,
+        pending: &mut HashMap<DocKey, Map>,
+    ) -> Option<ariane::Error> {
         let stored = as_stored(&doc)?;
         if let Err(limit) = limited_document_refs(Some(&stored)) {
             return Some(ariane::Error::from(limit));

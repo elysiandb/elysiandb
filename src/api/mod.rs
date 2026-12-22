@@ -34,8 +34,8 @@ pub use index::{
     get_sorted_entity_ids_by_field, index_backlog, index_exists_for_field,
 };
 pub use migration::{
-    ACTION_SET, MigrationError, MigrationQuery, execute_migrations, execute_migrations_count,
-    parse_migration_query,
+    ACTION_SET, MigrationError, MigrationQuery, execute_migrations, execute_migrations_as,
+    execute_migrations_count, parse_migration_query,
 };
 pub use plan::{
     LaneSlot, ListQuery, ListResult, SeqFilter, acquire_hook_lane, deadline_from_config, eq_key,

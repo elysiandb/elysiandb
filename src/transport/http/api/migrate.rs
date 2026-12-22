@@ -2,16 +2,49 @@ use std::time::Instant;
 
 use crate::api::{self, MigrationError};
 use crate::engine;
-use crate::httpd::{RequestCtx, STATUS_BAD_REQUEST, STATUS_NOT_FOUND, STATUS_OK};
+use crate::gocompat::json::append_string;
+use crate::httpd::{
+    RequestCtx, STATUS_BAD_REQUEST, STATUS_INTERNAL_SERVER_ERROR, STATUS_NOT_FOUND, STATUS_OK,
+};
 use crate::kv;
 use crate::log;
+use crate::security;
 use crate::transport::http::observe;
+
+use super::core_entity::send_core_entity_forbidden;
+use super::create::{owner, send_validation_errors};
 
 fn quoted_entity_message(prefix: &[u8], entity: &[u8], suffix: &[u8]) -> Vec<u8> {
     let mut body = prefix.to_vec();
     body.extend_from_slice(entity);
     body.extend_from_slice(suffix);
     body
+}
+
+fn send_failure(ctx: &mut RequestCtx, err: &MigrationError) {
+    match err {
+        MigrationError::CoreTarget => {
+            observe::set_error(ctx, err);
+            send_core_entity_forbidden(ctx);
+        }
+        MigrationError::Schema(errors) => send_validation_errors(ctx, errors),
+        _ => {
+            let status = if *err == MigrationError::Failed {
+                STATUS_INTERNAL_SERVER_ERROR
+            } else {
+                STATUS_BAD_REQUEST
+            };
+            let mut body = br#"{"error" : "#.to_vec();
+            append_string(
+                &mut body,
+                format!("Migration failed: {err}").as_bytes(),
+                false,
+            );
+            body.push(b'}');
+            ctx.set_status_code(status);
+            ctx.set_body(body);
+        }
+    }
 }
 
 pub fn migrate_controller(ctx: &mut RequestCtx) {
@@ -41,7 +74,8 @@ pub fn migrate_controller(ctx: &mut RequestCtx) {
     }
 
     let start = Instant::now();
-    let (updated, result) = api::execute_migrations_count(&migration_queries);
+    let username = security::get_current_username(ctx);
+    let (updated, result) = api::execute_migrations_as(&migration_queries, owner(&username));
     if let Err(err) = result {
         if let MigrationError::NotAnObject(cause) = &err {
             std::panic::panic_any(cause.to_string());
@@ -52,8 +86,7 @@ pub fn migrate_controller(ctx: &mut RequestCtx) {
             "migration failed",
             kv!["entity" => entity.as_slice(), "updated" => updated, "err" => log::display(&err)],
         );
-        ctx.set_status_code(STATUS_BAD_REQUEST);
-        ctx.set_body(format!(r#"{{"error" : "Migration failed: {err}"}}"#));
+        send_failure(ctx, &err);
         return;
     }
 

@@ -157,6 +157,23 @@ impl Engine {
         }
     }
 
+    pub(crate) fn rehearse<F>(&self, mut f: F) -> Result<(), BoxError>
+    where
+        F: FnMut(&mut Tx<'_>) -> Result<(), BoxError>,
+    {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(Box::new(Error::Closed));
+        }
+
+        let mut tx = self.new_tx();
+        let result = f(&mut tx);
+        if let Some(err) = tx.failure.take() {
+            return Err(err);
+        }
+
+        result
+    }
+
     fn update_locked<F>(&self, mut names: BTreeSet<Vec<u8>>, f: &mut F) -> Result<(), BoxError>
     where
         F: FnMut(&mut Tx<'_>) -> Result<(), BoxError>,
@@ -847,6 +864,10 @@ impl<'e> Tx<'e> {
             return;
         }
         self.fail(Box::new(Unreadable::new(entity, id, cause)));
+    }
+
+    pub(crate) fn has_failed(&self) -> bool {
+        self.failure.is_some()
     }
 
     pub fn fail(&mut self, err: BoxError) {

@@ -4,7 +4,7 @@ use crate::gocompat::json::{Map, Value};
 use crate::gocompat::utf8;
 use crate::schema::{self, ValidationError};
 
-use super::relationship::{extract_sub_entities, merge_with_existing};
+use super::relationship::{extract_sub_entities, merge_with_existing, relink_copies};
 use super::storage::{schema_enabled, schema_strict};
 
 pub type SchemaLoader<'a> = Box<dyn Fn(&[u8]) -> Option<Map> + 'a>;
@@ -61,11 +61,12 @@ impl<'a> WriteSimulation<'a> {
             return false;
         };
 
+        let mut sent = deep_copy_map(updates);
+        self.write_sub_entities(entity, &mut sent);
         let mut merged = deep_copy_map(&existing);
-        merged.extend(deep_copy_map(updates));
+        relink_copies(&mut merged);
+        merged.extend(sent);
         merged.insert("id".to_string(), Value::String(utf8::decode_string(id)));
-
-        self.write_sub_entities(entity, &mut merged);
         self.store(entity, id, merged);
 
         true
@@ -97,9 +98,17 @@ impl<'a> WriteSimulation<'a> {
                 Some(Value::String(s)) => s.clone(),
                 _ => String::new(),
             };
-            let existing = self.read(sub_entity.as_bytes(), id.as_bytes());
+            let mut existing = self.read(sub_entity.as_bytes(), id.as_bytes());
+            if let Some(existing) = &mut existing {
+                relink_copies(existing);
+            }
             let merged = merge_with_existing(sub, existing);
-            self.write_checked(sub_entity.as_bytes(), &merged, false);
+            if self
+                .validate(sub_entity.as_bytes(), &merged, false)
+                .is_empty()
+            {
+                self.store(sub_entity.as_bytes(), id.as_bytes(), merged);
+            }
         }
     }
 

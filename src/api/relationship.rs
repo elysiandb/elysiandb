@@ -29,7 +29,7 @@ fn map_frame(map: Map, slot: Option<Slot>) -> Frame {
     }
 }
 
-fn sub_entity_name(m: &Map) -> Option<String> {
+pub(super) fn sub_entity_name(m: &Map) -> Option<String> {
     match m.get("@entity") {
         Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
         _ => None,
@@ -148,7 +148,7 @@ pub fn extract_sub_entities(_entity: &[u8], data: &mut Map) -> Vec<Map> {
     }
 }
 
-fn explicit_id(val: &Map) -> Option<&str> {
+pub(super) fn explicit_id(val: &Map) -> Option<&str> {
     ["id", "@id"]
         .into_iter()
         .find_map(|key| match val.get(key) {
