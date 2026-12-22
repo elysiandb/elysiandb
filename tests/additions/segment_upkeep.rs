@@ -1368,3 +1368,76 @@ fn upkeep_while_checkpoints_are_asked_for() {
     assert!(e.stats().compacted_segments > 0, "setup: nothing was moved");
     check_across_restarts(e, dir.path(), &Keys::new(), &docs);
 }
+
+#[test]
+fn upkeep_held_while_a_checkpoint_starts() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let (reached_tx, reached) = mpsc::sync_channel::<Vec<u8>>(1);
+    let (release, release_rx) = mpsc::sync_channel::<()>(1);
+    let gate = Mutex::new(Some((reached_tx, release_rx)));
+    let (e, _) = open_with(dir.path(), |o| {
+        o.compaction_postpone = Some(Arc::new(move |k: &[u8]| {
+            let Some((reached, release)) = lock(&gate).take() else {
+                return true;
+            };
+            let _ = reached.send(k.to_vec());
+            let _ = release.recv_timeout(GUARD);
+            false
+        }));
+    });
+    let mut docs = small_docs(&e, 20);
+    start(&e, dir.path());
+    for i in (0..ENTRIES).filter(|i| i % 4 != 0) {
+        delete_doc(&e, &mut docs, &id(i));
+    }
+    checkpoint(&e);
+    let mut keys = Keys::new();
+    put_key(&e, &mut keys, b"written-since", b"1");
+    let checkpoints = e.stats().checkpoints;
+
+    let pass = spawn_pass(&e);
+    let held = reached
+        .recv_timeout(GUARD)
+        .unwrap_or_else(|err| panic!("the held move never came: {err}"));
+    let before = e.snapshot(ITEMS).get(&held).map(|d| d.lsn());
+    let (asked_tx, asked) = mpsc::sync_channel(1);
+    let saver = {
+        let e = e.clone();
+        thread::spawn(move || {
+            let _ = asked_tx.send(());
+            e.checkpoint().map_err(|err| err.to_string())
+        })
+    };
+    wait_for(&asked);
+    thread::sleep(Duration::from_millis(300));
+    release.send(()).unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(join_pass(pass), Ok(1));
+    assert_eq!(
+        saver
+            .join()
+            .unwrap_or_else(|_| panic!("the checkpoint panicked")),
+        Ok(())
+    );
+    assert_eq!(e.stats().checkpoints, checkpoints + 1);
+
+    let newest = {
+        let snap = e.snapshot(ITEMS);
+        assert!(
+            snap.get(&held).map(|d| d.lsn()) > before,
+            "setup: the held document did not move"
+        );
+        docs.keys()
+            .filter_map(|id| snap.get(id.as_bytes()))
+            .map(|d| d.lsn())
+            .max()
+            .unwrap_or(0)
+    };
+    let manifest =
+        std::fs::read(dir.path().join(ariane::MANIFEST_FILE)).unwrap_or_else(|err| panic!("{err}"));
+    let saved = ariane::parse_manifest(&manifest)
+        .unwrap_or_else(|err| panic!("{err}"))
+        .lsn;
+    assert!(newest <= saved, "document {newest}, checkpoint {saved}");
+    check_across_restarts(e, dir.path(), &keys, &docs);
+}
