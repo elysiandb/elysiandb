@@ -63,6 +63,7 @@ pub use indexkey::{
     unique_keys,
 };
 pub use indexmeta::{IndexState, ORIGIN_ADVISOR, ORIGIN_HOOK, ORIGIN_QUERY, index_kind_name};
+pub(crate) use kv::has_expired;
 pub use kv::lower_key;
 pub use migrate::{LEGACY_FOLDER, MigrationReport};
 pub use pagecheck::{PageKind, PageRead};
