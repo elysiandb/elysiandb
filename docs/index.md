@@ -373,6 +373,8 @@ For some requests, there is a `X-Elysian-Cache` header with values : `HIT` or `M
 | `PUT`    | `/api/acl/<user_name>/<entity>`           | Update ACL for username and entity type                     |
 | `PUT`    | `/api/acl/<user_name>/<entity>/default`   | restore default ACL for username and entity type            |
 
+`DELETE` requests are never redirected: the address must be exact. For example, `DELETE /api/<entity>/`, with a trailing slash, answers `404` and deletes nothing. If your base URL ends with `/`, remove it: `//api/<entity>/<id>` also answers `404`.
+
 When a document is created without an `id`, including a nested sub-entity, the server generates a UUID v7 (RFC 9562, 36 lowercase characters). It starts with its creation time, so generated ids sort roughly by creation date, but that order is not guaranteed, and in an entity that holds older UUID v4 ids, sorting by id interleaves old and new ids.
 
 ### Entity Types
@@ -2129,7 +2131,7 @@ The Admin UI is served directly by the ElysianDB HTTP server and requires no ext
 
 The first start creates an `admin` account with the password `admin`, or with the value of `ELYSIANDB_ADMIN_PASSWORD` when it is set. The default password only works from the machine that runs ElysianDB, for example at `http://localhost:8089/admin`: log in there, or through an SSH tunnel, and change it from the Users page before opening the Admin UI from another machine (see Default admin password).
 
-The admin UI only manages entity names and document ids that a browser sends unchanged in an address. It refuses an empty name, `.`, `..` and their encoded forms such as `%2e`, and any name with a space, a control character, `/`, `\`, `#`, `?`, `"`, `<`, `>`, `^`, a backtick, `{`, `}` or a character outside plain ASCII; some browsers, Chrome among them, also refuse `|`. The REST API does not decode entity names and document ids: a document whose id holds `/`, `#` or `?` cannot be read, updated or deleted at `/api/<entity>/<id>`. It can still be read with a filter on `id`, and `PUT /api/<entity>` with a list, which takes ids from the body, can still update it.
+The admin UI only manages entity names and document ids that a browser sends unchanged in an address. It refuses an empty name, `.`, `..` and their encoded forms such as `%2e`, and any name with a space, a control character, `/`, `\`, `#`, `?`, `"`, `<`, `>`, `^`, a backtick, `{`, `}` or a character outside plain ASCII; some browsers, Chrome among them, also refuse `|`. The REST API does not decode entity names and document ids: a document whose id holds `/`, `#`, `?`, or a character that the client percent-encodes, such as a space or an accented letter, cannot be read, updated or deleted at `/api/<entity>/<id>`. It can still be read with a filter on `id`, and `PUT /api/<entity>` with a list, which takes ids from the body, can still update it. No route deletes it on its own.
 
 ---
 
