@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use crate::acl::USERNAME_FIELD;
-use crate::ariane::{self, Tx};
+use crate::ariane::{self, Tx, shown_name};
 use crate::gocompat::errors::{self, BoxError};
 use crate::gocompat::json::{self, Map, Value};
 use crate::gocompat::utf8;
@@ -726,8 +726,8 @@ fn stopped(entity: &[u8], id: &[u8], migrated: usize, err: BoxError) -> Migratio
     API_LOG.error(
         "migration stopped",
         kv![
-            "entity" => entity,
-            "id" => id,
+            "entity" => shown_name(entity),
+            "id" => shown_name(id),
             "migrated" => migrated,
             "err" => log::display(&err),
         ],

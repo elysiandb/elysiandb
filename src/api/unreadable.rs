@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use crate::ariane::Unreadable;
+use crate::ariane::{Unreadable, shown_name};
 use crate::crypto::sha256;
 use crate::kv;
 use crate::log;
@@ -99,16 +99,16 @@ pub fn report_unreadable(document: &Unreadable) {
         Report::Document { suppressed: 0 } => API_LOG.error(
             "a stored document cannot be read",
             kv![
-                "entity" => document.entity(),
-                "id" => document.id(),
+                "entity" => shown_name(document.entity()),
+                "id" => shown_name(document.id()),
                 "err" => log::display(&document.cause()),
             ],
         ),
         Report::Document { suppressed } => API_LOG.error(
             "a stored document cannot be read",
             kv![
-                "entity" => document.entity(),
-                "id" => document.id(),
+                "entity" => shown_name(document.entity()),
+                "id" => shown_name(document.id()),
                 "err" => log::display(&document.cause()),
                 "suppressed" => suppressed,
             ],

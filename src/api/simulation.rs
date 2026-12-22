@@ -130,8 +130,9 @@ impl<'a> WriteSimulation<'a> {
             return;
         }
 
-        let merged = schema::merge_analyzed_schema(entity, current.as_ref(), &doc);
-        self.schemas.insert(entity.to_vec(), Some(merged));
+        if let Some(merged) = schema::merge_analyzed_schema(entity, current.as_ref(), &doc) {
+            self.schemas.insert(entity.to_vec(), Some(merged));
+        }
     }
 
     fn validate(

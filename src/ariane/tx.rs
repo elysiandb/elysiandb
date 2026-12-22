@@ -7,9 +7,10 @@ use std::time::{Duration, Instant};
 
 use crate::durable::find_errno;
 use crate::gocompat::errors::BoxError;
-use crate::gocompat::json::{self, Map, Value};
+use crate::gocompat::json::{self, Map, SyntaxReason, Value};
 use crate::journal::{self, Kind, Record, Ticket};
 use crate::log;
+use crate::schema::SCHEMA_ENTITY;
 use crate::sync::MutexGuard;
 
 use super::engine::{ENGINE_LOG, Engine, Error, WRITE_FAILURES};
@@ -61,6 +62,15 @@ impl Drop for Writing<'_> {
     fn drop(&mut self) {
         self.0.writers.done();
     }
+}
+
+const INFERRED_SCHEMA_START: &[u8] = br#"{"fields":{"#;
+
+pub fn is_too_deep_inferred_schema(value: &[u8], err: &json::Error) -> bool {
+    value.starts_with(INFERRED_SCHEMA_START)
+        && err
+            .syntax()
+            .is_some_and(|err| matches!(err.reason, SyntaxReason::NestingTooDeep))
 }
 
 fn doc_key(entity: &[u8], id: &[u8]) -> Vec<u8> {
@@ -672,17 +682,21 @@ impl<'e> Tx<'e> {
             return c.doc.clone();
         }
 
-        let decoded = match &keep {
-            Some(a) => decode_map(a),
-            None => {
-                let i = self.overlay[&key];
-                decode_map(&self.ops[i].value)
-            }
+        let value: &[u8] = match &keep {
+            Some(a) => a,
+            None => &self.ops[self.overlay[&key]].value,
         };
+        let decoded = decode_map(value);
+        let is_schema = entity == SCHEMA_ENTITY.as_bytes();
+        let rebuilt = decoded
+            .as_ref()
+            .is_err_and(|err| is_schema && is_too_deep_inferred_schema(value, err));
         let doc = match decoded {
             Ok(m) => m.map(Arc::new),
             Err(err) => {
-                self.fail_read(entity, id, &err);
+                if !rebuilt {
+                    self.fail_decode(entity, id, &err);
+                }
                 None
             }
         };
@@ -702,10 +716,17 @@ impl<'e> Tx<'e> {
 
     pub fn read(&mut self, entity: &[u8], id: &[u8]) -> Option<Map> {
         let b = self.read_bytes(entity, id)?;
-        match decode_map(&b) {
+        let decoded = decode_map(&b);
+        let is_schema = entity == SCHEMA_ENTITY.as_bytes();
+        let rebuilt = decoded
+            .as_ref()
+            .is_err_and(|err| is_schema && is_too_deep_inferred_schema(&b, err));
+        match decoded {
             Ok(m) => m,
             Err(err) => {
-                self.fail_read(entity, id, &err);
+                if !rebuilt {
+                    self.fail_decode(entity, id, &err);
+                }
                 None
             }
         }
@@ -721,7 +742,19 @@ impl<'e> Tx<'e> {
     }
 
     pub fn exists(&mut self, entity: &[u8], id: &[u8]) -> bool {
-        self.read_bytes(entity, id).is_some()
+        let key = doc_key(entity, id);
+        if let Some(&i) = self.overlay.get(&key) {
+            return self.ops[i].kind != journal::KIND_DOC_DELETE;
+        }
+        if self.resets.contains(entity) || self.clear {
+            return false;
+        }
+        let found = self.e.snapshot(entity).get(id);
+        self.reads
+            .entry(key)
+            .or_insert(found.as_ref().map_or(0, |doc| doc.lsn()));
+
+        found.is_some()
     }
 
     pub fn put(&mut self, entity: &[u8], id: &[u8], doc: &Map) -> Result<(), BoxError> {
@@ -885,6 +918,10 @@ impl<'e> Tx<'e> {
 
     pub(crate) fn has_failed(&self) -> bool {
         self.failure.is_some()
+    }
+
+    fn fail_decode(&mut self, entity: &[u8], id: &[u8], cause: &dyn fmt::Display) {
+        self.fail(Box::new(Unreadable::damaged(entity, id, cause)));
     }
 
     pub fn fail(&mut self, err: BoxError) {

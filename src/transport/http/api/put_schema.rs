@@ -1,7 +1,9 @@
-use crate::api::{self, ByteFields};
+use crate::api::{self, ByteFields, SCHEMA_TOO_DEEP_MESSAGE};
 use crate::engine;
 use crate::gocompat::json::{self, Map, Value};
-use crate::httpd::{RequestCtx, STATUS_BAD_REQUEST, STATUS_NOT_FOUND, STATUS_OK};
+use crate::httpd::{
+    RequestCtx, STATUS_BAD_REQUEST, STATUS_INTERNAL_SERVER_ERROR, STATUS_NOT_FOUND, STATUS_OK,
+};
 use crate::kv;
 use crate::transport::http::observe;
 
@@ -24,6 +26,16 @@ pub(crate) fn schema_fields(body: &[u8]) -> Result<Map, SchemaPayloadError> {
 
 pub(crate) fn encode_storable(entity: &[u8], storable: &Map) -> Vec<u8> {
     api::encode_document(storable, &ByteFields::id(entity)).unwrap_or_default()
+}
+
+pub(crate) fn refuse_too_deep(ctx: &mut RequestCtx) {
+    ctx.set_status_code(STATUS_BAD_REQUEST);
+    ctx.set_body_string(format!(r#"{{"error":"{SCHEMA_TOO_DEEP_MESSAGE}"}}"#));
+}
+
+pub(crate) fn report_unsaved(ctx: &mut RequestCtx) {
+    ctx.set_status_code(STATUS_INTERNAL_SERVER_ERROR);
+    ctx.set_body_string(r#"{"error":"Error processing request"}"#);
 }
 
 pub fn put_schema_controller(ctx: &mut RequestCtx) {
@@ -51,7 +63,17 @@ pub fn put_schema_controller(ctx: &mut RequestCtx) {
         }
     };
 
-    let storable = engine::update_entity_schema(&entity, &fields_raw);
+    if engine::schema_too_deep(&entity, &fields_raw) {
+        refuse_too_deep(ctx);
+
+        return;
+    }
+
+    let Some(storable) = engine::try_update_entity_schema(&entity, &fields_raw) else {
+        report_unsaved(ctx);
+
+        return;
+    };
 
     observe::audit(ctx, "schema changed", kv!["entity" => entity.as_slice()]);
     let out = encode_storable(&entity, &storable);

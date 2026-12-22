@@ -1058,7 +1058,10 @@ fn an_owner_refused_in_a_later_operation_leaves_nothing_written() {
 fn a_document_reached_by_no_path_is_not_counted() {
     let _s = setup();
     write("person", r#"{"id":"p1"}"#);
-    write("node", r#"{"id":"n1","owner":{"@entity":"person","id":"p1"}}"#);
+    write(
+        "node",
+        r#"{"id":"n1","owner":{"@entity":"person","id":"p1"}}"#,
+    );
     write(
         "node",
         r#"{"id":"n2","owner":{"@entity":"person","id":"gone"}}"#,
@@ -1090,13 +1093,13 @@ fn a_refused_request_writes_nothing_to_the_store() {
 fn a_schema_learned_by_an_operation_is_seen_by_the_next() {
     let _s = setup();
     write("author", r#"{"id":"a1","name":"Ann"}"#);
-    write("book", r#"{"id":"b1","author":{"@entity":"author","id":"a1"}}"#);
+    write(
+        "book",
+        r#"{"id":"b1","author":{"@entity":"author","id":"a1"}}"#,
+    );
     api::update_entity_schema(b"author", &map(r#"{"name":"string"}"#));
 
-    let reply = migrate(
-        "book",
-        r#"[{"set":[{"author.age":3},{"author.age":"x"}]}]"#,
-    );
+    let reply = migrate("book", r#"[{"set":[{"author.age":3},{"author.age":"x"}]}]"#);
 
     assert_eq!(reply.0, 400, "{}", reply.1);
     assert_stored("author", "a1", r#"{"id":"a1","name":"Ann"}"#);
@@ -1196,7 +1199,10 @@ fn a_deep_document_keeps_the_depth_limit_when_migrated() {
         set("item", &format!(r#"{{"{}":{value}}}"#, deep_path(9990))),
         refused("Migration failed: path is too deep: at most 10000 levels")
     );
-    assert_ok(set("item", &format!(r#"{{"{}":{value}}}"#, deep_path(9900))));
+    assert_ok(set(
+        "item",
+        &format!(r#"{{"{}":{value}}}"#, deep_path(9900)),
+    ));
 
     let doc = stored("item", "i1").expect("i1");
     assert!(doc.contains_key("a") && doc.contains_key("z"));

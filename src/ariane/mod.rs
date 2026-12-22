@@ -64,6 +64,7 @@ pub use indexkey::{
     unique_keys,
 };
 pub use indexmeta::{IndexState, ORIGIN_ADVISOR, ORIGIN_HOOK, ORIGIN_QUERY, index_kind_name};
+pub(crate) use kv::has_expired;
 pub use kv::lower_key;
 pub use migrate::{LEGACY_FOLDER, MigrationReport};
 pub use pagecheck::{PageKind, PageRead};
@@ -76,5 +77,6 @@ pub use trigram::{
     pattern_trigrams, posting_add, posting_each, posting_key, posting_remove, search_grams,
     search_spec,
 };
-pub use tx::{Tx, TxBytes};
+pub use tx::{Tx, TxBytes, is_too_deep_inferred_schema};
 pub use unreadable::Unreadable;
+pub(crate) use unreadable::shown_name;

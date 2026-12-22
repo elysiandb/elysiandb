@@ -36,9 +36,7 @@ pub fn get_key_controller(ctx: &mut RequestCtx) {
 }
 
 fn handle_single_key(key: Vec<u8>, ctx: &mut RequestCtx) {
-    if storage::key_has_expired(&key) {
-        storage::delete_by_key(&key);
-
+    if storage::drop_expired_key(&key) {
         metrics::kv_miss();
         if stats_enabled() {
             stat::stats().increment_misses();
