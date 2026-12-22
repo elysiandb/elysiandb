@@ -401,6 +401,8 @@ The same applies to nested objects: a create, update or transactional write whos
 
 `PUT /api/<entity>/<id>` and `PUT /api/<entity>` merge the body into the stored document: fields absent from the body keep their stored value. To unset a field, send it with `null`; the field is then stored as `null`, which filters treat like a missing field.
 
+Only top-level fields are merged: a nested object in the body replaces the stored one. With `{"address": {"city": "Paris", "zip": "75001"}}` stored, sending `{"address": {"city": "Lyon"}}` leaves `{"address": {"city": "Lyon"}}`.
+
 An update never creates a document. The target is checked before schema validation and ACLs:
 
 * `PUT /api/<entity>/<id>` on a missing document returns `404 {"error":"entity not found"}`.
@@ -428,6 +430,8 @@ A document write (`POST`, `PUT` or `DELETE` under `/api/<entity>`, or `POST /api
 | `503` | `{"error":"storage write failed"}`, with `Retry-After: 30` | Checkpoints are stopped and one of their bounds is reached (see Stopped checkpoints), or a disk error on the log lasts (see Degraded cases). Deletions are refused as well | Nothing of the request, except as said below |
 
 **A `503` or a `507` does not always mean that nothing changed.** With crash recovery on, or `store.durability: fsync`, a write is applied first, then written to the log, and answered once the log has it. If writing the log fails and still fails after 2 seconds of retries, the answer is `503` `storage write failed` or `507` `disk full` (see Degraded cases); if the server shuts down during those retries, it is `503` `server shutting down`. The write has then been applied: reads already return it, and it may or may not still be there after a restart (the server keeps trying to write it while it runs). The answer is the same as for a write refused before being applied, so read the data back before concluding that it failed or sending it again: a `POST` without an `id` sent twice can create two documents.
+
+An import replaces the documents of each collection it contains. If it fails, or if the server stops before it ends, the previous documents of a collection may be lost: make a backup first.
 
 An import is not all or nothing: each entity of the dump is emptied, then written in batches of 1,000 documents, each batch on its own. An import refused with one of these answers can leave entities replaced, partly replaced or emptied, and the answer gives the first error met. When the disk is full, a write fails, or the storage is closed for the shutdown, the import stops: the entities written before stay replaced, the entity in progress can be left emptied or partly written, and the next ones are left as they were. Any other refusal skips its batch, and the import goes on with the other batches and entities. Each erase and each batch is a write of its own, so one that failed with `503`, or with `507` `disk full`, may already have been applied. Run the import again once the cause is gone.
 
@@ -791,7 +795,7 @@ The API cache keeps its own limit, `api.cache.maxMB` (128 MB by default), and re
 
 **During a disk error on the log, keep the server running.** Do not stop it, restart it, or let an orchestrator or a supervisor replace it while the problem `recovery_write_failing` is raised. This error does not change the answers of `/health` and `/ready`, since reads are served. Repair the storage instead (free space, quota, volume): the log write is retried by itself, and writes resume without a restart. With `store.durability: write`, the last confirmed writes that were not synced yet are held in memory until that retry succeeds, so stopping the server at that point has the effect of a power cut. With the default durability, or `fsync`, a stop loses no confirmed write.
 
-A write or a deletion answered `507`, `503` or, over TCP, `ERR` while it was being written to the log has been applied: reads already see it, and it may or may not still be there after a restart (see Write errors). Read the data back before sending it again. With `store.crashRecovery.enabled` on, the opposite, a write answered as done that is lost, happens only in two cases, both with `store.durability: write`: a power cut, and a stop of the server during a disk error on the log.
+A write or a deletion answered `507` or `503`, or a TCP `SET` answered `ERR`, while it was being written to the log has been applied: reads already see it, and it may or may not still be there after a restart (see Write errors). Read the data back before sending it again. With `store.crashRecovery.enabled` on, a write answered as done can be lost in two cases, both with `store.durability: write`: a power cut, and a stop of the server during a disk error on the log.
 
 ### Stopped checkpoints
 
