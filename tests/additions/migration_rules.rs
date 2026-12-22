@@ -63,7 +63,7 @@ fn migrate(entity: &str, body: &str) -> (u16, String) {
     let h = boot::new_http_handler(boot::new_router());
     let mut req = Request::new();
     req.header.set_method("POST");
-    req.set_request_uri(&format!("/api/{entity}/migrate"));
+    req.set_request_uri(format!("/api/{entity}/migrate"));
     req.header.set_content_type("application/json");
     req.set_body(body.as_bytes());
     let mut ctx = RequestCtx::new();
@@ -558,4 +558,179 @@ fn a_path_that_meets_a_value_changes_nothing() {
 
     assert_eq!(reply.0, 500, "{}", reply.1);
     assert_eq!(stored("book", "b1"), before);
+}
+
+struct PreviousHooks(storage::Hooks);
+
+impl Drop for PreviousHooks {
+    fn drop(&mut self) {
+        storage::set_hooks(self.0.clone());
+        let _ = storage::close();
+    }
+}
+
+fn flags(ids: &[&str]) -> Vec<bool> {
+    ids.iter()
+        .map(|id| stored("item", id).is_some_and(|m| m.contains_key("flag")))
+        .collect()
+}
+
+#[test]
+fn a_refused_write_stops_the_migration_and_can_be_retried() {
+    let fs = crate::page_sync::FailingSyncFs::new();
+    let previous = storage::hooks();
+    let mut hooks = previous.clone();
+    hooks.fs = Some(Arc::new(fs.clone()));
+    storage::set_hooks(hooks);
+    let _setup = crate::hook::setup_with(|cfg| {
+        cfg.api.hooks.enabled = false;
+        cfg.api.schema.enabled = true;
+        cfg.store.durability = "fsync".to_string();
+    });
+    let _hooks = PreviousHooks(previous);
+    for id in ["i1", "i2", "i3"] {
+        write("item", &format!(r#"{{"id":"{id}"}}"#));
+    }
+
+    fs.fail_log_writes(true);
+    let (captured, _restore) = capture_log();
+    let reply = set("item", r#"{"flag":true}"#);
+
+    assert!(reply.0 == 503 || reply.0 == 507, "{reply:?}");
+    assert_eq!(flags(&["i2", "i3"]), [false, false]);
+    let text = captured.text();
+    let stopped: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("migration stopped"))
+        .collect();
+    assert_eq!(stopped.len(), 1, "{text}");
+    for part in ["entity=item", "id=i1", "migrated=0"] {
+        assert!(stopped[0].contains(part), "{text}");
+    }
+    assert!(text.contains("migration failed"), "{text}");
+    assert!(!text.contains("migration done"), "{text}");
+
+    fs.fail_log_writes(false);
+    storage::close().expect("close");
+    storage::load_db();
+    assert_ok(set("item", r#"{"flag":true}"#));
+    assert_eq!(flags(&["i1", "i2", "i3"]), [true, true, true]);
+}
+
+#[test]
+fn a_full_entity_stops_the_migration_where_it_is() {
+    let _s = crate::hook::setup_with(|cfg| {
+        cfg.api.hooks.enabled = false;
+        cfg.api.schema.enabled = false;
+    });
+    write("owner", r#"{"id":"o1"}"#);
+    let folder = storage::engine().expect("open").folder().join("MANIFEST");
+    storage::close().expect("close");
+    let text = std::fs::read_to_string(&folder).expect("manifest");
+    let key = "\"next_seq\": ";
+    let start = text.find(key).expect("next_seq") + key.len();
+    let end = start
+        + text[start..]
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(0);
+    let last = u32::MAX as u64 - (1 << 16) - 1;
+    std::fs::write(&folder, format!("{}{last}{}", &text[..start], &text[end..]))
+        .expect("write the manifest");
+    storage::load_db();
+    for id in ["i1", "i2", "i3"] {
+        write("item", &format!(r#"{{"id":"{id}"}}"#));
+    }
+    let (captured, _restore) = capture_log();
+
+    let reply = set("item", r#"{"made":{"@entity":"owner","name":"new"}}"#);
+
+    assert_eq!(
+        reply,
+        (
+            507,
+            r#"{"error":"entity cannot hold more documents"}"#.to_string()
+        )
+    );
+    let text = captured.text();
+    let stopped: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("migration stopped"))
+        .collect();
+    assert_eq!(stopped.len(), 1, "{text}");
+    for part in ["id=i2", "migrated=1"] {
+        assert!(stopped[0].contains(part), "{text}");
+    }
+    let made: Vec<bool> = ["i1", "i2", "i3"]
+        .iter()
+        .map(|id| stored("item", id).is_some_and(|m| m.contains_key("made")))
+        .collect();
+    assert_eq!(made, [true, false, false]);
+    assert_eq!(count("owner"), 2);
+}
+
+#[test]
+fn the_manual_schema_of_the_migrated_document_is_not_applied() {
+    let _s = setup();
+    write("item", r#"{"id":"i1","name":"a"}"#);
+    api::update_entity_schema(b"item", &map(r#"{"name":"string"}"#));
+
+    assert_ok(set("item", r#"{"name":5}"#));
+
+    assert_eq!(
+        stored("item", "i1").and_then(|m| m.get("name").cloned()),
+        Some(Value::Number(5.0))
+    );
+}
+
+fn setup_users() -> crate::hook::Setup {
+    crate::hook::setup_with(|cfg| {
+        cfg.api.hooks.enabled = false;
+        cfg.api.schema.enabled = false;
+        cfg.security.authentication.enabled = true;
+        cfg.security.authentication.mode = "user".to_string();
+    })
+}
+
+#[test]
+fn a_stored_copy_is_neither_checked_nor_written_by_a_put() {
+    let _s = setup_users();
+    write("person", r#"{"id":"p1","name":"New"}"#);
+    seed(
+        "team",
+        "t1",
+        r#"{"id":"t1","_elysiandb_core_username":"carol","members":[{"@entity":"person","id":"p1","name":"Old"}]}"#,
+    );
+    let mut perms = elysiandb::acl::new_permissions();
+    perms[elysiandb::acl::Permission::OwningUpdate as usize] = true;
+    let acl = elysiandb::acl::Acl {
+        username: b"carol".to_vec(),
+        entity: b"team".to_vec(),
+        permissions: perms,
+    };
+    api::write_entity(
+        elysiandb::acl::ACL_ENTITY.as_bytes(),
+        &mut acl.to_data_map(),
+    );
+    let put = |body: &str| {
+        let mut req = Request::new();
+        req.header.set_method("PUT");
+        req.set_request_uri("/api/team/t1");
+        req.set_body(body.as_bytes());
+        let mut ctx = RequestCtx::new();
+        ctx.init(&req, None);
+        ctx.set_user_value(elysiandb::security::USERNAME_KEY, b"carol".to_vec());
+        ctx.set_param("entity", "team");
+        ctx.set_param("id", "t1");
+        elysiandb::transport::http::api::update_by_id_controller(&mut ctx);
+        ctx.response.status_code()
+    };
+
+    assert_eq!(put(r#"{"title":"T"}"#), 200);
+    assert_stored("person", "p1", r#"{"id":"p1","name":"New"}"#);
+
+    assert_eq!(
+        put(r#"{"members":[{"@entity":"person","id":"p1","name":"Old"}]}"#),
+        403
+    );
+    assert_stored("person", "p1", r#"{"id":"p1","name":"New"}"#);
 }
