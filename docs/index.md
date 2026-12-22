@@ -407,6 +407,12 @@ A field sent with the value already stored is not written again, and neither are
 
 When one element of a list changes, the whole list is written again, including the nested documents it holds, with the values you send. The same can happen when the same full document is sent twice, for example by an automatic retry. A `POST` with an existing `id` always writes them. To avoid this, send only the fields you change, and plain links (`@entity` and `id`) inside lists.
 
+For example, `PUT /api/team/t1` with this body sets the members of a team and writes none of the linked documents:
+
+```json
+{ "members": [{ "@entity": "person", "id": "p1" }, { "@entity": "person", "id": "p2" }] }
+```
+
 An update never creates a document. The target is checked before schema validation and ACLs:
 
 * `PUT /api/<entity>/<id>` on a missing document returns `404 {"error":"entity not found"}`.
