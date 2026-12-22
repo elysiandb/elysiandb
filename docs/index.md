@@ -2676,6 +2676,8 @@ curl http://localhost:8089/kv/foo
 curl -X PUT "http://localhost:8089/kv/foo?ttl=10" -d 'bar'
 ```
 
+A `PUT` without `ttl` (or with `ttl=0`) on a key that has not expired yet replaces the value and keeps the expiration date; once the key has expired, it is stored as a new key without expiration.
+
 ---
 
 ## TCP Protocol (Redis‑style)
@@ -2696,6 +2698,8 @@ RESET               → OK (deletes every KV key, REST API documents are kept)
 SAVE                → OK (flush to disk)
 EXIT                → Goodbye! (closes the connection)
 ```
+
+`SET` without `TTL=` (or with `TTL=0`) on a key that has not expired yet keeps its expiration date; once the key has expired, it is stored as a new key without expiration.
 
 A command line is at most `server.tcp.maxLineKB` long, 128 KB by default, newline included. A longer line closes the connection, and is logged at `warn` as `connection error` with `err="line longer than 131072 bytes"`, the number being the limit in bytes.
 
