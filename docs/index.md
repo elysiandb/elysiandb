@@ -401,6 +401,8 @@ The same applies to nested objects: a create, update or transactional write whos
 
 `PUT /api/<entity>/<id>` and `PUT /api/<entity>` merge the body into the stored document: fields absent from the body keep their stored value. To unset a field, send it with `null`; the field is then stored as `null`, which filters treat like a missing field.
 
+Only top-level fields are merged: a nested object in the body replaces the stored one. With `{"address": {"city": "Paris", "zip": "75001"}}` stored, sending `{"address": {"city": "Lyon"}}` leaves `{"address": {"city": "Lyon"}}`.
+
 An update never creates a document. The target is checked before schema validation and ACLs:
 
 * `PUT /api/<entity>/<id>` on a missing document returns `404 {"error":"entity not found"}`.
@@ -414,7 +416,7 @@ An update never creates a document. The target is checked before schema validati
 [[], [{ "Field": "a", "Message": "expected type string but got number" }]]
 ```
 
-A list stopped by one of the write errors below is not written either.
+The write errors below apply to a list as a whole: none of its items is written or, in the case described under the table, all of them are applied.
 
 ### Write errors
 
@@ -422,10 +424,14 @@ A document write (`POST`, `PUT` or `DELETE` under `/api/<entity>`, or `POST /api
 
 | Status | Body | When | What is written |
 | ------ | ---- | ---- | --------------- |
-| `503` | `{"error":"server shutting down"}`, with `Retry-After: 1` | The write arrives while the server shuts down | Nothing of the request |
+| `503` | `{"error":"server shutting down"}`, with `Retry-After: 1` | The server shuts down | Nothing of the request, except as said below |
 | `500` | `{"error":"cannot encode the document"}` | A document of the request cannot be encoded | Nothing of the request |
 | `507` | `{"error":"entity cannot hold more documents"}`, without `Retry-After` | A document is created in an entity that has no sequence numbers left | Nothing of the request. Updates of the existing documents of that entity still work |
-| `503` | `{"error":"storage write failed"}`, with `Retry-After: 30` | Checkpoints are stopped and one of their bounds is reached (see Stopped checkpoints), or a disk error on the log lasts (see Degraded cases). Deletions are refused as well | Nothing of the request |
+| `503` | `{"error":"storage write failed"}`, with `Retry-After: 30` | Checkpoints are stopped and one of their bounds is reached (see Stopped checkpoints), or a disk error on the log lasts (see Degraded cases). Deletions are refused as well | Nothing of the request, except as said below |
+
+**A `503` or a `507` does not always mean that nothing changed.** With crash recovery on, or `store.durability: fsync`, a write is applied first, then written to the log, and answered once the log has it. If writing the log fails and still fails after 2 seconds of retries, the answer is `503` `storage write failed` or `507` `disk full` (see Degraded cases); if the server shuts down during those retries, it is `503` `server shutting down`. The write has then been applied: reads already return it, and it may or may not still be there after a restart (the server keeps trying to write it while it runs). The answer is the same as for a write refused before being applied, so read the data back before concluding that it failed or sending it again: a `POST` without an `id` sent twice can create two documents.
+
+An import replaces the documents of each collection it contains. If it fails, or if the server stops before it ends, the previous documents of a collection may be lost: make a backup first.
 
 An import is not all or nothing: each entity of the dump is emptied, then written in batches of 1,000 documents, each batch on its own. An import refused with one of these answers can leave entities replaced, partly replaced or emptied, and the answer gives the first error met. When the disk is full, a write fails, or the storage is closed for the shutdown, the import stops: the entities written before stay replaced, the entity in progress can be left emptied or partly written, and the next ones are left as they were. Any other refusal skips its batch, and the import goes on with the other batches and entities. Each erase and each batch is a write of its own, so one that failed with `503`, or with `507` `disk full`, may already have been applied. Run the import again once the cause is gone.
 
@@ -630,7 +636,7 @@ All of them but the last two fix defects of 0.2.4:
 * The `elysiandb` commands open the data folder without background work and close it cleanly, so the next start no longer reports an unclean shutdown. They cannot run on the folder of a running server.
 * The REST API filters through references (for example `filter[author.name]`) and the sort indexes use the referenced documents' current values.
 * Under overload, heavy requests beyond `api.query.maxQueued`, or waiting longer than `api.query.queueTimeoutMs`, are answered `503` `{"error":"server busy"}` with `Retry-After: 1` instead of waiting; set both to `-1` to wait as 0.2.4 did. The work of a request whose client left is stopped (`api.query.cancelOnDisconnect`). With an explicit `store.memory.limitMB`, a request that the memory budget cannot hold gets the same answer.
-* A write is answered only once the log has accepted it: on a full disk, it is refused with `507` instead of being acknowledged with a change that a crash would lose (see Degraded cases).
+* A write is answered only once the log has accepted it: on a full disk, it is answered `507` instead of being acknowledged with a change that a crash would lose (see Degraded cases).
 * `store.crashRecovery.enabled` defaults to `true` when absent from the configuration.
 * After an interrupted restore, every command that opens the storage, the server included, refuses to run until `elysiandb restore` completes.
 
@@ -789,7 +795,7 @@ The API cache keeps its own limit, `api.cache.maxMB` (128 MB by default), and re
 
 **During a disk error on the log, keep the server running.** Do not stop it, restart it, or let an orchestrator or a supervisor replace it while the problem `recovery_write_failing` is raised. This error does not change the answers of `/health` and `/ready`, since reads are served. Repair the storage instead (free space, quota, volume): the log write is retried by itself, and writes resume without a restart. With `store.durability: write`, the last confirmed writes that were not synced yet are held in memory until that retry succeeds, so stopping the server at that point has the effect of a power cut. With the default durability, or `fsync`, a stop loses no confirmed write.
 
-A write answered `507` or `503` while it was being written can still appear later, when the disk answers again or after the next start. With `store.crashRecovery.enabled` on, the opposite, a write answered as done that is lost, happens only in two cases, both with `store.durability: write`: a power cut, and a stop of the server during a disk error on the log.
+A write or a deletion answered `507` or `503`, or a TCP `SET` answered `ERR`, while it was being written to the log has been applied: reads already see it, and it may or may not still be there after a restart (see Write errors). Read the data back before sending it again. With `store.crashRecovery.enabled` on, a write answered as done can be lost in two cases, both with `store.durability: write`: a power cut, and a stop of the server during a disk error on the log.
 
 ### Stopped checkpoints
 
@@ -2602,6 +2608,8 @@ POST /api/tx/{txId}/commit
 ```
 
 Checks all queued operations, then executes them in order. If any write validation fails or an update targets a non-existing document, the commit aborts, returns `400` with `{"error":"validation error"}` or `{"error":"update failed"}`, and no operation is applied.
+
+A commit can also be answered with one of the errors listed under Write errors. Its operations are written together: none is applied or, in the case described there, all of them are. Read the data back before running the transaction again.
 
 #### Rollback
 
