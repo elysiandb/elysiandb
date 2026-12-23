@@ -75,6 +75,14 @@ pub(crate) fn write_allowed(
     }
 }
 
+pub fn long_refused(ctx: &mut RequestCtx) {
+    observe::set_rejected(ctx, "too many long responses");
+    ctx.response.header.set("Content-Type", "application/json");
+    ctx.response.header.set("Retry-After", "1");
+    ctx.set_status_code(STATUS_SERVICE_UNAVAILABLE);
+    ctx.set_body_string(r#"{"error":"server busy"}"#);
+}
+
 pub fn send_guard_error(ctx: &mut RequestCtx, err: GuardError) {
     ctx.response.header.set("Content-Type", "application/json");
 

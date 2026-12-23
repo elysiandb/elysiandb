@@ -116,6 +116,7 @@ mod sessions;
 mod sleeping_composite;
 mod smooth_writes;
 mod split_recovery;
+mod stalled_clients;
 mod stopped_checkpoints;
 mod storage;
 mod stored_copies;

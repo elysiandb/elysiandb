@@ -6,6 +6,8 @@ use std::time::Duration;
 use super::poller::Interest;
 
 pub(crate) const TCP_KEEPIDLE_OPTION: libc::c_int = libc::TCP_KEEPIDLE;
+pub(crate) const TCP_NOTSENT_LOWAT_OPTION: Option<libc::c_int> = Some(libc::TCP_NOTSENT_LOWAT);
+pub(crate) const TCP_USER_TIMEOUT_OPTION: Option<libc::c_int> = Some(libc::TCP_USER_TIMEOUT);
 
 pub(crate) fn somaxconn() -> libc::c_int {
     let Ok(text) = std::fs::read_to_string("/proc/sys/net/core/somaxconn") else {

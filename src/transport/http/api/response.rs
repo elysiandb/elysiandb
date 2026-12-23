@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,10 +13,10 @@ use crate::crypto::rand;
 use crate::durable::FsError;
 use crate::globals;
 use crate::gocompat::errors::BoxError;
-use crate::httpd::{RequestCtx, STATUS_OK, STATUS_SERVICE_UNAVAILABLE};
+use crate::httpd::{Listed, Long, RequestCtx, STATUS_OK, STATUS_SERVICE_UNAVAILABLE};
 use crate::security;
 
-use super::guard::{request_guard, send_guard_error};
+use super::guard::{long_refused, request_guard, send_guard_error};
 
 const STREAM_THRESHOLD: usize = 1 << 20;
 
@@ -145,6 +145,15 @@ pub fn write_documents(
     let cacheable =
         cache_enabled() && hash.is_some() && store.as_ref().is_some_and(|s| s.accepts(size));
     if !cacheable && size > STREAM_THRESHOLD {
+        if !ctx.long_exchange(Long::List) {
+            let listed = Listed::Parts(parts);
+            if !ctx.park_list(listed.len()) {
+                long_refused(ctx);
+                return Ok(());
+            }
+            ctx.response.set_listed_body(listed);
+            return Ok(());
+        }
         ctx.set_body_stream_writer(move |w| {
             let _ = w.write_all(b"[");
             for (i, p) in parts.iter().enumerate() {
@@ -297,6 +306,19 @@ impl Spool {
 
         if let Err(e) = f.seek(SeekFrom::Start(0)) {
             return Err(Box::new(FsError::new("seek", name, e)));
+        }
+
+        if !ctx.long_exchange(Long::List) {
+            if !ctx.park_list(self.size) {
+                long_refused(ctx);
+                return Ok(());
+            }
+            let mut whole = Vec::with_capacity(self.size);
+            if let Err(e) = f.read_to_end(&mut whole) {
+                return Err(Box::new(FsError::new("read", name, e)));
+            }
+            ctx.response.set_listed_body(Listed::Whole(whole));
+            return Ok(());
         }
 
         ctx.set_body_stream(Box::new(f), i64::try_from(self.size).unwrap_or(i64::MAX));

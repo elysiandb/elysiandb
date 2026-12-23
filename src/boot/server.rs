@@ -241,6 +241,7 @@ pub fn new_http_server() -> Server {
     });
     sc.queue_timeout = queue_timeout(cfg.server.http.queue_timeout_ms);
     sc.refused = Some(metrics::request_refused);
+    sc.cut_labels = Some(observe::cut_labels);
     sc.name = "ElysianDB".to_string();
     sc.concurrency = CONCURRENCY;
     sc.read_buffer_size = scaled_or(cfg.server.http.max_header_kb, 1 << 10, BUFFER_SIZE);

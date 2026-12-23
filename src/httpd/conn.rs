@@ -2,10 +2,14 @@ use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use super::listener::{throttle_sends, wait_writable};
 use crate::sync::Mutex;
+
+pub(crate) const SEND_BLOCK: usize = 64 << 10;
+pub(crate) const CHECK_AT: usize = 16 << 10;
 
 pub(crate) struct ConnInner {
     pub(crate) stream: TcpStream,
@@ -13,6 +17,8 @@ pub(crate) struct ConnInner {
     write_deadline: Mutex<Option<Instant>>,
     closed: AtomicBool,
     nonblocking: AtomicBool,
+    given: AtomicUsize,
+    whole: AtomicBool,
     remote: SocketAddr,
     local: SocketAddr,
 }
@@ -25,6 +31,8 @@ impl ConnInner {
             write_deadline: Mutex::new(None),
             closed: AtomicBool::new(false),
             nonblocking: AtomicBool::new(false),
+            given: AtomicUsize::new(0),
+            whole: AtomicBool::new(false),
             remote,
             local,
         }
@@ -120,17 +128,72 @@ impl ConnInner {
         Ok(())
     }
 
+    fn room(&self, wait: Option<Duration>) -> io::Result<Option<usize>> {
+        if self.whole.load(Ordering::SeqCst) {
+            return Ok(Some(usize::MAX));
+        }
+        let given = self.given.load(Ordering::SeqCst);
+        if given < SEND_BLOCK {
+            return Ok(Some(SEND_BLOCK - given));
+        }
+        if !wait_writable(self.fd(), wait)? {
+            return Ok(None);
+        }
+        self.given.store(0, Ordering::SeqCst);
+        Ok(Some(SEND_BLOCK))
+    }
+
+    pub(crate) fn send_whole(&self, whole: bool) {
+        if self.whole.load(Ordering::SeqCst) != whole && throttle_sends(self.fd(), !whole).is_ok() {
+            self.whole.store(whole, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn caught_up(&self) -> bool {
+        self.send_whole(false);
+        if self.given.load(Ordering::SeqCst) < CHECK_AT {
+            return true;
+        }
+        let ready = wait_writable(self.fd(), Some(Duration::ZERO)).unwrap_or(true);
+        if ready {
+            self.given.store(0, Ordering::SeqCst);
+        }
+        ready
+    }
+
     pub(crate) fn send_available(&self, p: &[u8]) -> io::Result<usize> {
         if !self.nonblocking.load(Ordering::SeqCst) {
             self.stream.set_nonblocking(true)?;
             self.nonblocking.store(true, Ordering::SeqCst);
         }
+        let Some(room) = self.room(Some(Duration::ZERO))? else {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        };
+        let p = &p[..p.len().min(room)];
         loop {
             match (&self.stream).write(p) {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                r => return r,
+                r => {
+                    if let Ok(n) = r {
+                        self.given.fetch_add(n, Ordering::SeqCst);
+                    }
+                    return r;
+                }
             }
         }
+    }
+
+    pub(crate) fn send_now(&self, mut p: &[u8]) -> io::Result<usize> {
+        let len = p.len();
+        while !p.is_empty() {
+            match self.send_available(p) {
+                Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+                Ok(n) => p = &p[n..],
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(len - p.len())
     }
 
     pub(crate) fn read_with_deadline(&self, p: &mut [u8]) -> io::Result<usize> {
@@ -157,6 +220,10 @@ impl ConnInner {
     pub(crate) fn write_with_deadline(&self, p: &[u8]) -> io::Result<usize> {
         self.blocking()?;
         let deadline = *self.write_deadline.lock();
+        let Some(room) = self.room(ConnInner::remaining(deadline)?)? else {
+            return Err(timeout_error());
+        };
+        let p = &p[..p.len().min(room)];
         let left = ConnInner::remaining(deadline)?;
         self.stream.set_write_timeout(left)?;
         loop {
@@ -170,7 +237,12 @@ impl ConnInner {
                 {
                     return Err(timeout_error());
                 }
-                r => return r,
+                r => {
+                    if let Ok(n) = r {
+                        self.given.fetch_add(n, Ordering::SeqCst);
+                    }
+                    return r;
+                }
             }
         }
     }
@@ -365,6 +437,16 @@ pub(crate) struct Unsent {
 }
 
 impl Unsent {
+    pub(crate) fn send_now(&mut self, conn: &ConnInner) -> io::Result<()> {
+        let n = conn.send_now(&self.bytes)?;
+        self.bytes.drain(..n);
+        if self.bytes.is_empty() {
+            let n = conn.send_now(self.fixed)?;
+            self.fixed = self.fixed.get(n..).unwrap_or_default();
+        }
+        Ok(())
+    }
+
     fn after(sent: usize, bytes: &[u8], fixed: &'static [u8]) -> Unsent {
         Unsent {
             bytes: bytes.get(sent..).unwrap_or_default().to_vec(),
@@ -541,12 +623,30 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
 
+    #[test]
+    fn test_a_connection_takes_one_block_each_time_it_is_ready() {
+        let ln = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let _peer = TcpStream::connect(ln.local_addr().expect("local addr")).expect("connect");
+        let (stream, remote) = ln.accept().expect("accept");
+        let local = stream.local_addr().expect("local addr");
+        let conn = ConnInner::new(stream, remote, local);
+        let sent = conn.send_available(&vec![b'x'; 1 << 20]).expect("send");
+        assert!(sent <= SEND_BLOCK, "{sent}");
+    }
+
     fn full() -> (ConnInner, TcpStream, usize) {
+        full_with(false)
+    }
+
+    fn full_with(throttled: bool) -> (ConnInner, TcpStream, usize) {
         let ln = TcpListener::bind("127.0.0.1:0").expect("bind");
         let peer = TcpStream::connect(ln.local_addr().expect("local addr")).expect("connect");
         let (stream, remote) = ln.accept().expect("accept");
         let local = stream.local_addr().expect("local addr");
         let conn = ConnInner::new(stream, remote, local);
+        if throttled {
+            let _ = throttle_sends(conn.fd(), true);
+        }
         let mut filler = 0;
         loop {
             let before = filler;
@@ -558,6 +658,24 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    #[test]
+    fn test_an_answer_sent_whole_lifts_the_limits_until_it_is_over() {
+        let (conn, _peer, _) = full_with(true);
+        let conn = Arc::new(conn);
+        let writable = || wait_writable(conn.fd(), Some(Duration::ZERO)).expect("poll");
+        assert!(!writable());
+
+        conn.send_whole(true);
+        assert!(writable());
+        let sent = conn.send_now(&vec![b'x'; 4 << 20]).expect("send");
+        assert!(sent > 0);
+
+        assert!(!conn.caught_up());
+        assert!(!writable());
+        let sent = conn.send_available(&vec![b'x'; 1 << 20]);
+        assert!(sent.map_or(true, |n| n <= SEND_BLOCK));
     }
 
     #[test]

@@ -6,6 +6,11 @@ use std::time::Duration;
 use super::poller::Interest;
 
 pub(crate) const TCP_KEEPIDLE_OPTION: libc::c_int = libc::TCP_KEEPALIVE;
+#[cfg(target_os = "macos")]
+pub(crate) const TCP_NOTSENT_LOWAT_OPTION: Option<libc::c_int> = Some(0x201);
+#[cfg(not(target_os = "macos"))]
+pub(crate) const TCP_NOTSENT_LOWAT_OPTION: Option<libc::c_int> = None;
+pub(crate) const TCP_USER_TIMEOUT_OPTION: Option<libc::c_int> = None;
 
 pub(crate) fn somaxconn() -> libc::c_int {
     let mut value: libc::c_int = 0;
