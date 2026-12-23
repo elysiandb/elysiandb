@@ -153,7 +153,7 @@ pub(crate) fn documents(export: &[u8]) -> BTreeMap<String, String> {
         .collect()
 }
 
-const EXPORTED: usize = 512;
+const EXPORTED: usize = 1024;
 const EXPORTED_BYTES: usize = 64 << 10;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 
