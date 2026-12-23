@@ -148,7 +148,7 @@ Every key added after 0.2.4 is optional. Their defaults keep the 0.2.4 answers, 
 | **api.hooks.enabled**                | Enables JavaScript hooks (see Hooks below)                                        |
 | **api.hooks.timeoutMs**              | A hook script is stopped after this time. Default `2000`                              |
 | **api.hooks.requestBudgetMs**        | Total hook time allowed for one request; past it, the remaining hooks of the request are skipped and a warning is logged. `0` (default) means no budget |
-| **security.authentication.enabled**  | Enables authentication layer for all endpoints except `/health` and `/ready`          |
+| **security.authentication.enabled**  | Enables authentication layer for all endpoints except `/health` and `/ready`. Present but empty, it stops ElysianDB at startup |
 | **security.authentication.mode**     | Authentication mode: `basic`, `token` or `user`. Any other value, or no value, stops ElysianDB at startup |
 | **security.authentication.token**    | Instance token used in `token` mode                                                   |
 | **engine.name**                      | Storage engine: `internal`, the only one and the default. Any other value stops ElysianDB at startup |
@@ -442,6 +442,7 @@ An update never creates a document. The target is checked before schema validati
 
 * `PUT /api/<entity>/<id>` on a missing document returns `404 {"error":"entity not found"}`.
 * `PUT /api/<entity>` returns `404` with the ids that do not exist, and applies none of the updates: `{"error":"entity not found","ids":["nope"]}`.
+* `PUT /api/<entity>` needs a non-empty text `id` in every element (`""`, `null` and an `id` that is not a text count as a missing `id`). Otherwise it returns `400` with the position of the first element without one, counted from 0, and applies none of the updates: `{"error":"missing id","index":1}`. The `404` above, the schema of the other items and the access rights are checked first: without the right to update every document of the entity, a list with such an item gets `403`.
 
 ### Creating a List of Documents
 
@@ -655,7 +656,7 @@ When a list, a query, a count or a read by id needs a stored document that canno
 
 An ACL that cannot be read refuses the request with `500`. Write the rights again with `PUT /api/acl/<user_name>/<entity>`: it replaces the whole set, and a right left out of the body is denied. `PUT /api/acl/<user_name>/<entity>/default` restores the rights of the role, which may be more than the ACL granted.
 
-A document stored as `null` is treated as absent. Only a count that does not read the documents, such as the number of documents of an entity, still includes it, until you replace it with a complete `POST /api/<entity>` with the same id.
+A document stored as `null` is treated as absent, with two exceptions. A list or a query can still return it as `null`, or leave it out of its page, which is then shorter than `limit`. A count that does not read the documents, such as the number of documents of an entity, still includes it. Replace it with a complete `POST /api/<entity>` with the same id.
 
 A backup fails when a stored document cannot be read or is no longer a JSON object, and writes no archive. It names every such document in the log with its entity and its id, never its content, after reading everything. `GET /api/backup` closes the connection before any data of the archive is sent: `curl` reports an error and can leave a partial file, delete it. It can also answer `500` `{"error":"unable to create the backup"}` before anything is sent.
 
@@ -1377,6 +1378,7 @@ Each write **extends** the inferred schema; it never replaces it:
 * Writes that are not checked against an inferred schema update the type of the fields they write: partial updates (`PUT`), migrations, sub-entities written through nested `@entity` objects, and imports. The schema always describes the last value written to each field.
 * `null` is accepted for any field and does not set its type. A field first seen with `null` takes the type of the first non-null value written later.
 * `DELETE /api/<entity>` also removes the inferred schema of the entity. A manual schema is kept.
+* If this request fails, or if the server stops while it runs, send the same `DELETE` again before you create the entity again: it also removes the access rights that were left.
 * When the stored schema of an entity cannot be read, every request that creates or updates a document of that entity answers `500` and writes nothing. `PUT /api/<entity>/schema` writes a new schema and lets writes through again. `DELETE /api/<entity>` still works when the content of the schema is damaged: it removes the type and that schema, even a manual one. On any other read error, it answers `500` and removes nothing.
 * A schema that would be stored deeper than 10000 levels is refused with `400`, by `PUT /api/<entity>/schema` and by the creation of a type. A document too deep for its inferred schema is accepted and leaves the schema unchanged.
 
@@ -1782,7 +1784,7 @@ ELYSIANDB_ADMIN_PASSWORD='a-long-password' elysiandb --config elysian.yaml
 
 ### Missing or damaged admin account
 
-If accounts exist but `admin` is missing, for example after damage or a restore, ElysianDB does not create it again by itself. With `basic` or `user` authentication, it refuses to start: restore a backup, or start once with `ELYSIANDB_ADMIN_PASSWORD` set to at least 8 characters. The other accounts keep their passwords and permissions. When accounts exist, `admin` is missing, `ELYSIANDB_ADMIN_PASSWORD` is set and ElysianDB cannot write the `admin` account, for example because the disk fails, it does not start. Once `admin` is created again, remove `ELYSIANDB_ADMIN_PASSWORD`.
+If accounts exist but `admin` is missing, for example after damage or a restore, ElysianDB does not create it again by itself. With `basic` or `user` authentication, it refuses to start: restore a backup, or start once with `ELYSIANDB_ADMIN_PASSWORD` set to at least 8 characters. The other accounts keep their passwords and permissions. When accounts exist, `admin` is missing, `ELYSIANDB_ADMIN_PASSWORD` is set and ElysianDB cannot write the `admin` account, for example because the disk fails, it does not start. Check the disk, the free space and the permissions of the data folder, then start again. Once `admin` is created again, remove `ELYSIANDB_ADMIN_PASSWORD`.
 
 If the `admin` account is damaged, or if the accounts cannot be read, ElysianDB does not create it again by itself, even with `ELYSIANDB_ADMIN_PASSWORD`. With `basic` or `user` authentication, it logs an `ERROR` and refuses to start, and `create-user`, `delete-user` and `export-legacy` refuse to run. One exception: with `basic` authentication and `store.memory.limitMB` set, if `admin` can be read and only other accounts cannot, ElysianDB logs an `ERROR` and starts. Requests that need one of these accounts fail with an error. These commands and `change-password` still refuse to run as long as the accounts cannot be read. In the other modes, it logs the error and starts. Stop ElysianDB and copy the data folder first. If the account is damaged, run `elysiandb change-password` for `admin`: the account is written again with the new password, its role is `admin` and its sessions are closed. `change-password` needs `basic` or `user` authentication: in the other modes, switch to one of them first. With Docker, stop and remove the container, run `docker run --rm -it -v elysian-data:/data -v "$(pwd)/elysian.yaml:/app/elysian.yaml:ro" taymour/elysiandb:latest change-password`, then start the server again. If the accounts cannot be read, `change-password` refuses to run too: check the disk and the permissions of the data folder and try again. If it still fails, restore a backup with `elysiandb restore <file>`. With `basic` or `user` authentication, a restore of an archive whose `admin` account has no password or no role completes and logs the same `ERROR`: set a new password for `admin` as above.
 

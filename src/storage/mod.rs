@@ -11,11 +11,12 @@ pub use storage::{
     close_within, count_json_documents, count_keys, delete_by_key, delete_by_wildcard_key,
     delete_json_by_key, dirty_flush_bytes, document_version, drop_expired_key, durability, engine,
     get_by_key, get_by_wildcard_key, get_by_wildcard_key_with_limit, get_json_by_key,
-    get_json_by_key_no_copy, get_key_expiration, hooks, key_has_expired, list_json_keys, list_keys,
-    load_db, load_json_db, note_refused_write, open, options, page_cache_bytes, parse_document_key,
-    put_json_value, put_key_value, put_key_value_with_expiration, put_key_value_with_ttl,
-    refused_writes, refuses_deletes, release_indexes, reset_store, set_hooks, value_cache_bytes,
-    wake_indexes, write_json_db, write_refusal, write_store_db, write_to_db,
+    get_json_by_key_no_copy, get_key_expiration, hooks, is_closed, key_has_expired, list_json_keys,
+    list_keys, load_db, load_json_db, note_refused_write, open, options, page_cache_bytes,
+    parse_document_key, put_json_value, put_key_value, put_key_value_with_expiration,
+    put_key_value_with_ttl, refused_writes, refuses_deletes, release_indexes, reset_store,
+    set_hooks, value_cache_bytes, wake_indexes, write_json_db, write_refusal, write_store_db,
+    write_to_db,
 };
 pub(crate) use storage::{KeyWrite, put_key_value_deferred, wait_key_value};
 pub use wildcard::match_glob;

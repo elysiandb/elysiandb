@@ -1,3 +1,6 @@
+use crate::api;
+use crate::ariane;
+use crate::gocompat::errors::BoxError;
 use crate::gocompat::url;
 use crate::httpd::{RequestCtx, STATUS_NO_CONTENT};
 use crate::storage;
@@ -17,4 +20,14 @@ pub fn delete_key_controller(ctx: &mut RequestCtx) {
     }
 
     ctx.set_status_code(STATUS_NO_CONTENT);
+    note_interrupted_delete();
+}
+
+pub(super) fn note_interrupted_delete() -> bool {
+    let closed = storage::is_closed();
+    if closed {
+        api::note_write_failure(&(Box::new(ariane::ERR_CLOSED) as BoxError));
+    }
+
+    closed
 }

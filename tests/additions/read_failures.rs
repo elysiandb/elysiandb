@@ -11,7 +11,7 @@ use elysiandb::boot;
 use elysiandb::cache;
 use elysiandb::configuration::Config;
 use elysiandb::durable::{DirEntry, File, Fs, FsError, OpenFlags, OsFs};
-use elysiandb::gocompat::json::Value;
+use elysiandb::gocompat::json::{self, Value};
 use elysiandb::gocompat::time::Duration as GoDuration;
 use elysiandb::hook::{self, Hook};
 use elysiandb::httpd::{Handler, Request, RequestCtx};
@@ -699,7 +699,7 @@ fn a_filter_after_hooks_reads_its_rows() {
 }
 
 #[test]
-fn a_stored_null_is_absent_from_reads() {
+fn a_stored_null_keeps_its_place_in_a_plain_list() {
     let (_setup, _faulty) = faulty_store(false);
     notes();
     store_null("note", "n2");
@@ -710,10 +710,99 @@ fn a_stored_null_is_absent_from_reads() {
         let answer = call(method, path, body);
         assert_eq!(answer.status, 200, "{path}: {}", answer.body);
         assert!(answer.body.contains("gamma"), "{path}: {}", answer.body);
-        assert!(!answer.body.contains("null"), "{path}: {}", answer.body);
+        assert!(answer.body.contains(",null,"), "{path}: {}", answer.body);
     }
     let count = call("GET", "/api/note?countOnly=true", "");
     assert_eq!(count.body, r#"{"count":3}"#);
+}
+
+fn page_of_notes(method: &str, limit: usize, offset: usize) -> Answer {
+    if method == "GET" {
+        return call(
+            method,
+            &format!("/api/note?limit={limit}&offset={offset}"),
+            "",
+        );
+    }
+    let body = format!(r#"{{"entity":"note","limit":{limit},"offset":{offset}}}"#);
+
+    call(method, "/api/query", &body)
+}
+
+fn ids_of_page(method: &str, limit: usize, offset: usize) -> Vec<String> {
+    let answer = page_of_notes(method, limit, offset);
+    assert_eq!(answer.status, 200, "{method}: {}", answer.body);
+    let mut body = Value::Null;
+    json::unmarshal(answer.body.as_bytes(), &mut body)
+        .unwrap_or_else(|_| panic!("{method}: {}", answer.body));
+    let Value::Array(items) = &body else {
+        panic!("{method}: {}", answer.body);
+    };
+
+    items
+        .iter()
+        .map(|item| match item {
+            Value::Null => "null".to_string(),
+            Value::Object(m) => match m.get("id") {
+                Some(Value::String(id)) => id.clone(),
+                _ => panic!("{method}: {}", answer.body),
+            },
+            _ => panic!("{method}: {}", answer.body),
+        })
+        .collect()
+}
+
+#[test]
+fn a_page_with_a_stored_null_keeps_its_size() {
+    let (_setup, faulty) = faulty_store(false);
+    notes();
+    store_null("note", "n2");
+    reopen();
+
+    let count = call("GET", "/api/note?countOnly=true", "");
+    assert_eq!(count.body, r#"{"count":3}"#);
+    for method in ["GET", "POST"] {
+        for limit in [1, 2] {
+            let mut seen = Vec::new();
+            for offset in (0..=3).step_by(limit) {
+                let ids = ids_of_page(method, limit, offset);
+                assert_eq!(
+                    ids.len(),
+                    limit.min(3 - offset),
+                    "{method} {limit} {offset}"
+                );
+                seen.extend(ids);
+            }
+            assert_eq!(seen, ["n1", "null", "n3"], "{method} {limit}");
+        }
+    }
+
+    note("n3", "gamma", 2.0, "UNREADABLE-MARK");
+    reopen();
+    faulty.switch.fail(true);
+    for method in ["GET", "POST"] {
+        refused(&page_of_notes(method, 2, 1), method);
+    }
+    assert!(faulty.switch.hits() > 0, "nothing was read");
+}
+
+#[test]
+fn a_page_of_a_hundred_with_a_stored_null_is_full() {
+    let (_setup, _faulty) = faulty_store(false);
+    let ids: Vec<String> = (0..120).map(|n| format!("n{n:03}")).collect();
+    for id in &ids {
+        note(id, "alpha", 1.0, "");
+    }
+    store_null("note", "n050");
+    reopen();
+
+    let mut expected = ids[..100].to_vec();
+    expected[50] = "null".to_string();
+    for method in ["GET", "POST"] {
+        let page = ids_of_page(method, 100, 0);
+        assert_eq!(page.len(), 100, "{method}");
+        assert_eq!(page, expected, "{method}");
+    }
 }
 
 fn wait_until(limit: Duration, what: &str, mut done: impl FnMut() -> bool) {

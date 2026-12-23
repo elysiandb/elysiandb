@@ -1,5 +1,9 @@
 mod deep;
+mod growth;
+mod listing;
 mod rules;
+mod simulation;
+mod walk;
 
 use std::sync::Arc;
 

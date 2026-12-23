@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::gocompat::json::{Map, Value};
 use crate::gocompat::utf8;
-use crate::schema::{self, ValidationError};
+use crate::schema::{self, GrowingSchema, ValidationError};
 
 use super::relationship::{extract_sub_entities, merge_with_existing, relink_copies};
 use super::storage::{schema_enabled, schema_strict};
@@ -13,7 +14,7 @@ pub type EntityLoader<'a> = Box<dyn Fn(&[u8], &[u8]) -> Option<Map> + 'a>;
 pub struct WriteSimulation<'a> {
     load_schema: SchemaLoader<'a>,
     load_entity: EntityLoader<'a>,
-    schemas: HashMap<Vec<u8>, Option<Map>>,
+    schemas: HashMap<Vec<u8>, GrowingSchema>,
     entities: HashMap<Vec<u8>, Option<Map>>,
 }
 
@@ -124,16 +125,11 @@ impl<'a> WriteSimulation<'a> {
         }
 
         let current = self.schema(entity);
-        if schema_strict()
-            && current.is_some()
-            && schema::is_manual_schema(entity, current.as_ref())
-        {
+        if schema_strict() && current.is_manual() {
             return;
         }
 
-        if let Some(merged) = schema::merge_analyzed_schema(entity, current.as_ref(), &doc) {
-            self.schemas.insert(entity.to_vec(), Some(merged));
-        }
+        current.grow(&doc);
     }
 
     fn validate(
@@ -147,24 +143,18 @@ impl<'a> WriteSimulation<'a> {
         }
 
         let current = self.schema(entity);
-        if current.is_none()
-            || (!check_inferred_schema && !schema::is_manual_schema(entity, current.as_ref()))
-        {
+        if !current.exists() || (!check_inferred_schema && !current.is_manual()) {
             return Vec::new();
         }
 
-        schema::validate_entity(entity, data, current.as_ref())
+        current.validate(data)
     }
 
-    fn schema(&mut self, entity: &[u8]) -> Option<Map> {
-        if let Some(current) = self.schemas.get(entity) {
-            return current.clone();
-        }
-
-        let current = (self.load_schema)(entity);
-        self.schemas.insert(entity.to_vec(), current.clone());
-
-        current
+    fn schema(&mut self, entity: &[u8]) -> &mut GrowingSchema {
+        let load = &self.load_schema;
+        self.schemas
+            .entry(entity.to_vec())
+            .or_insert_with(|| GrowingSchema::open(entity, load(entity).map(Arc::new)))
     }
 }
 

@@ -570,6 +570,87 @@ fn test_an_unreadable_hook_is_deleted_and_created_again_with_the_same_id() {
 }
 
 #[test]
+fn test_a_replaced_unreadable_document_is_found_by_its_new_value_only() {
+    let _setup = without_hooks();
+    let damage = Damage::default();
+    let _store = store_with(|hooks| {
+        hooks.fs = Some(Arc::new(DamagedFs {
+            damage: damage.clone(),
+        }));
+        hooks.value_cache_bytes = Some(Arc::new(|_: &Config| 1));
+    });
+    for (key, color, body) in [
+        ("other-red", "red", "readable"),
+        ("unreadable-doc", "red", MARKER),
+        ("other-blue", "blue", "readable"),
+    ] {
+        let mut d = Map::from([
+            ("id".to_string(), Value::String(key.to_string())),
+            ("color".to_string(), Value::String(color.to_string())),
+            ("body".to_string(), Value::String(body.to_string())),
+        ]);
+        assert!(api::write_entity(b"items", &mut d).is_empty());
+    }
+    reopen();
+
+    let found = |running: &Running, color: &str| {
+        let request = format!(
+            "GET /api/items?filter[color][eq]={color} HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n"
+        );
+        let raw = read_all(running, request.as_bytes());
+        assert!(
+            raw.starts_with(b"HTTP/1.1 200 "),
+            "{}",
+            String::from_utf8_lossy(&raw)
+        );
+        find(&raw, br#""unreadable-doc""#).is_some()
+    };
+
+    let running = Running::serve(boot::new_http_server());
+    let engine = storage::engine().expect("the engine");
+    for kind in [ariane::INDEX_FILTER, ariane::INDEX_SORT] {
+        assert!(
+            engine.ensure_index(b"items", &ariane::IndexSpec::new(kind, "color")),
+            "the index is not built"
+        );
+    }
+    drop(engine);
+    assert!(found(&running, "red"));
+    assert!(!found(&running, "blue"));
+
+    damage.armed.store(true, Ordering::SeqCst);
+    assert_cut(&read_all(&running, HTTP_11));
+    running.wait_closed();
+    assert!(
+        damage.refused.load(Ordering::SeqCst) >= 1,
+        "the document was not refused, the test proves nothing"
+    );
+
+    let (status, body) = post(
+        &running,
+        "/api/items",
+        br#"{"id":"unreadable-doc","color":"blue","body":"replaced"}"#,
+    );
+    assert!(status.contains(" 200 "), "{status} {body}");
+    damage.armed.store(false, Ordering::SeqCst);
+    assert!(!found(&running, "red"), "found by its old value");
+    assert!(found(&running, "blue"), "not found by its new value");
+
+    checkpoint();
+    drop(running);
+    reopen();
+    let running = Running::serve(boot::new_http_server());
+    assert!(
+        !found(&running, "red"),
+        "found by its old value after a restart"
+    );
+    assert!(
+        found(&running, "blue"),
+        "not found by its new value after a restart"
+    );
+}
+
+#[test]
 fn test_a_document_that_is_not_an_object_cuts_the_export() {
     let _setup = without_hooks();
     let _store = small_cache_store();

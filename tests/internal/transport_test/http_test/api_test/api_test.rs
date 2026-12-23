@@ -276,14 +276,17 @@ fn update_by_id_keeps_strict_manual_schema() {
 fn update_list() {
     let _s = setup();
 
-    create("e", r#"[{"a":1},{"a":2}]"#);
+    write("e", r#"{"id":"e1","a":1}"#);
+    write("e", r#"{"id":"e2","a":2}"#);
 
-    let mut ctx = new_ctx("PUT", "/api/e", r#"[{"a":9}]"#);
-    ctx.set_param("entity", "e");
-    api_controller::update_list_controller(&mut ctx);
+    let ctx = update_list_ctx("e", r#"[{"id":"e1","a":9}]"#);
+    if status(&ctx) != STATUS_OK {
+        panic!("update list failed: {}", body(&ctx));
+    }
 
-    if status(&ctx) != 200 {
-        panic!("update list failed");
+    let stored = api::read_entity_by_id(b"e", b"e1").unwrap_or_default();
+    if stored.get("a") != Some(&Value::Number(9.0)) {
+        panic!("the document did not change: {stored:?}");
     }
 }
 

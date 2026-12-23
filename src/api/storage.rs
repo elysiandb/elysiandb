@@ -17,7 +17,7 @@ use crate::json_struct;
 use crate::kv;
 use crate::log::{self, Logger};
 use crate::query::Filters;
-use crate::schema::{self, ValidationError};
+use crate::schema::{self, GrowingSchema, ValidationError};
 use crate::storage::{self, deep_copy_document};
 use crate::sync::panic_message;
 use crate::uuid;
@@ -549,8 +549,10 @@ fn put_validated(
     fields: &ByteFields,
 ) -> Result<(), BoxError> {
     fields.apply(data);
-    let errors = write_entity_tx(tx, entity, data, true, fields);
+    let mut schemas = Schemas::new();
+    let errors = write_entity_tx(tx, &mut schemas, entity, data, true, fields);
     if errors.is_empty() {
+        save_schemas(tx, &mut schemas);
         Ok(())
     } else {
         Err(Box::new(InvalidDocument(errors)))
@@ -742,6 +744,52 @@ fn replace_contents(dst: &mut Map, src: Map) {
     *dst = src;
 }
 
+type Schemas = BTreeMap<Vec<u8>, GrowingSchema>;
+
+fn open_schema<'s>(
+    tx: &mut Tx<'_>,
+    schemas: &'s mut Schemas,
+    entity: &[u8],
+) -> &'s mut GrowingSchema {
+    schemas
+        .entry(entity.to_vec())
+        .or_insert_with(|| GrowingSchema::open(entity, tx.read_shared(schema_entity(), entity)))
+}
+
+fn save_schemas(tx: &mut Tx<'_>, schemas: &mut Schemas) {
+    for (entity, current) in std::mem::take(schemas) {
+        save_schema(tx, &entity, &current);
+    }
+}
+
+fn save_schema(tx: &mut Tx<'_>, entity: &[u8], current: &GrowingSchema) {
+    let Some(mut grown) = current.grown_map() else {
+        return;
+    };
+    let schema_fields = ByteFields::id(entity);
+    if let Some(stored) = current.stored() {
+        if grown == *stored {
+            return;
+        }
+
+        if let Ok(encoded) = encode_document(&grown, &schema_fields)
+            && let Some(bytes) = tx.read_bytes(schema_entity(), entity)
+            && encoded.as_slice() == &*bytes
+        {
+            return;
+        }
+    }
+
+    write_entity_tx(
+        tx,
+        &mut Schemas::new(),
+        schema_entity(),
+        &mut grown,
+        true,
+        &schema_fields,
+    );
+}
+
 pub fn write_entity(entity: &[u8], data: &mut Map) -> Vec<ValidationError> {
     write_entity_bytes(entity, data, &ByteFields::new())
 }
@@ -766,11 +814,13 @@ pub fn write_entity_bytes_as(
     fields.apply(data);
     let source: &Map = data;
     let err = update(|tx| {
+        let mut schemas = Schemas::new();
         let mut attempt = deep_copy_document(source);
-        errs = write_entity_tx_as(tx, entity, &mut attempt, true, fields, owner);
+        errs = write_entity_tx_as(tx, &mut schemas, entity, &mut attempt, true, fields, owner);
         if !errs.is_empty() {
             return Err(Box::new(ValidationFailed));
         }
+        save_schemas(tx, &mut schemas);
 
         result = Some(attempt);
 
@@ -793,16 +843,15 @@ pub fn write_entity_bytes_as(
 
 fn validate_write(
     tx: &mut Tx<'_>,
+    schemas: &mut Schemas,
     entity: &[u8],
     data: &Map,
     check_inferred_schema: bool,
 ) -> Vec<ValidationError> {
     if schema_enabled() && entity != schema_entity() {
-        let current = tx.read_shared(schema_entity(), entity);
-        if let Some(current) = &current
-            && (check_inferred_schema || schema::is_manual_schema(entity, Some(current)))
-        {
-            return schema::validate_entity_shared(entity, data, current);
+        let current = open_schema(tx, schemas, entity);
+        if current.exists() && (check_inferred_schema || current.is_manual()) {
+            return current.validate(data);
         }
     }
 
@@ -811,44 +860,66 @@ fn validate_write(
 
 fn write_entity_tx(
     tx: &mut Tx<'_>,
+    schemas: &mut Schemas,
     entity: &[u8],
     data: &mut Map,
     check_inferred_schema: bool,
     fields: &ByteFields,
 ) -> Vec<ValidationError> {
-    write_entity_tx_as(tx, entity, data, check_inferred_schema, fields, None)
+    write_entity_tx_as(
+        tx,
+        schemas,
+        entity,
+        data,
+        check_inferred_schema,
+        fields,
+        None,
+    )
 }
 
 fn write_entity_tx_as(
     tx: &mut Tx<'_>,
+    schemas: &mut Schemas,
     entity: &[u8],
     data: &mut Map,
     check_inferred_schema: bool,
     fields: &ByteFields,
     owner: Option<&[u8]>,
 ) -> Vec<ValidationError> {
-    let errors = validate_write(tx, entity, data, check_inferred_schema);
+    if entity == schema_entity() {
+        save_schemas(tx, schemas);
+    }
+
+    let errors = validate_write(tx, schemas, entity, data, check_inferred_schema);
     if !errors.is_empty() {
         return errors;
     }
 
     ensure_document_id(data);
-    write_sub_entities(tx, entity, data, owner);
+    write_sub_entities(tx, schemas, entity, data, owner);
+    if entity == schema_entity() {
+        save_schemas(tx, schemas);
+    }
 
     persist_entity(tx, entity, data, fields);
-    update_schema_if_needed(tx, entity, data);
+    update_schema_in(tx, schemas, entity, data);
 
     Vec::new()
 }
 
 fn write_imported_document(
     tx: &mut Tx<'_>,
+    schemas: &mut Schemas,
     entity: &[u8],
     data: &mut Map,
     listed: &ListedIds,
     kept: &mut KeptCopies,
 ) -> Vec<ValidationError> {
-    let errors = validate_write(tx, entity, data, false);
+    if entity == schema_entity() {
+        save_schemas(tx, schemas);
+    }
+
+    let errors = validate_write(tx, schemas, entity, data, false);
     if !errors.is_empty() {
         return errors;
     }
@@ -858,16 +929,20 @@ fn write_imported_document(
         if !listed.covers(&sub) {
             let name = string_field(&sub, "@entity").to_vec();
             kept.record(&name, &sub);
-            let errors = write_sub_entity(tx, sub, None, listed);
+            let errors = write_sub_entity(tx, schemas, sub, None, listed);
             if !errors.is_empty() {
                 return nested_errors(&name, "", errors);
             }
         }
     }
 
+    if entity == schema_entity() {
+        save_schemas(tx, schemas);
+    }
+
     kept.record(entity, data);
     persist_entity(tx, entity, data, &ByteFields::new());
-    update_schema_if_needed(tx, entity, data);
+    update_schema_in(tx, schemas, entity, data);
 
     Vec::new()
 }
@@ -879,9 +954,15 @@ fn ensure_document_id(data: &mut Map) {
     }
 }
 
-fn write_sub_entities(tx: &mut Tx<'_>, entity: &[u8], data: &mut Map, owner: Option<&[u8]>) {
+fn write_sub_entities(
+    tx: &mut Tx<'_>,
+    schemas: &mut Schemas,
+    entity: &[u8],
+    data: &mut Map,
+    owner: Option<&[u8]>,
+) {
     for sub in extract_sub_entities(entity, data) {
-        write_sub_entity(tx, sub, owner, &ListedIds::default());
+        write_sub_entity(tx, schemas, sub, owner, &ListedIds::default());
     }
 }
 
@@ -934,24 +1015,43 @@ pub(super) fn load_sub_entity(
 }
 
 pub(super) fn check_sub_entity(tx: &mut Tx<'_>, sub: &SubEntity) -> Vec<ValidationError> {
-    validate_write(tx, sub.entity.as_bytes(), &sub.doc, false)
+    check_sub_entity_in(tx, &mut Schemas::new(), sub)
+}
+
+fn check_sub_entity_in(
+    tx: &mut Tx<'_>,
+    schemas: &mut Schemas,
+    sub: &SubEntity,
+) -> Vec<ValidationError> {
+    validate_write(tx, schemas, sub.entity.as_bytes(), &sub.doc, false)
 }
 
 pub(super) fn store_sub_entity(tx: &mut Tx<'_>, sub: &SubEntity) {
-    persist_entity(tx, sub.entity.as_bytes(), &sub.doc, &sub.fields);
-    update_schema_if_needed(tx, sub.entity.as_bytes(), &sub.doc);
+    let mut schemas = Schemas::new();
+    store_sub_entity_in(tx, &mut schemas, sub);
+    save_schemas(tx, &mut schemas);
 }
 
-pub(super) fn write_sub_entity(
+fn store_sub_entity_in(tx: &mut Tx<'_>, schemas: &mut Schemas, sub: &SubEntity) {
+    persist_entity(tx, sub.entity.as_bytes(), &sub.doc, &sub.fields);
+    update_schema_in(tx, schemas, sub.entity.as_bytes(), &sub.doc);
+}
+
+fn write_sub_entity(
     tx: &mut Tx<'_>,
+    schemas: &mut Schemas,
     sub: Map,
     owner: Option<&[u8]>,
     listed: &ListedIds,
 ) -> Vec<ValidationError> {
+    if matches!(sub.get("@entity"), Some(Value::String(s)) if s.as_bytes() == schema_entity()) {
+        save_schemas(tx, schemas);
+    }
+
     let sub = load_sub_entity(tx, sub, owner, listed);
-    let errors = check_sub_entity(tx, &sub);
+    let errors = check_sub_entity_in(tx, schemas, &sub);
     if errors.is_empty() {
-        store_sub_entity(tx, &sub);
+        store_sub_entity_in(tx, schemas, &sub);
     }
 
     errors
@@ -1027,7 +1127,14 @@ fn save_manual_schema(
             tx.ensure_type(entity);
         }
         let mut attempt = deep_copy_document(&storable);
-        write_entity_tx(tx, schema_entity(), &mut attempt, true, &fields);
+        write_entity_tx(
+            tx,
+            &mut Schemas::new(),
+            schema_entity(),
+            &mut attempt,
+            true,
+            &fields,
+        );
         written = Some(attempt);
 
         Ok(())
@@ -1113,36 +1220,22 @@ pub(super) fn persist_entity(tx: &mut Tx<'_>, entity: &[u8], data: &Map, fields:
 }
 
 pub(super) fn update_schema_if_needed(tx: &mut Tx<'_>, entity: &[u8], data: &Map) {
+    let mut schemas = Schemas::new();
+    update_schema_in(tx, &mut schemas, entity, data);
+    save_schemas(tx, &mut schemas);
+}
+
+fn update_schema_in(tx: &mut Tx<'_>, schemas: &mut Schemas, entity: &[u8], data: &Map) {
     if !schema_enabled() || entity == schema_entity() {
         return;
     }
 
-    let current = tx.read_shared(schema_entity(), entity);
-    if schema_strict()
-        && let Some(current) = &current
-        && schema::is_manual_schema(entity, Some(current))
-    {
+    let current = open_schema(tx, schemas, entity);
+    if schema_strict() && current.is_manual() {
         return;
     }
 
-    let schema_fields = ByteFields::id(entity);
-    let Some(mut merged) = schema::merge_analyzed_schema(entity, current.as_deref(), data) else {
-        return;
-    };
-    if let Some(current) = &current {
-        if merged == **current {
-            return;
-        }
-
-        if let Ok(encoded) = encode_document(&merged, &schema_fields)
-            && let Some(stored) = tx.read_bytes(schema_entity(), entity)
-            && encoded.as_slice() == &*stored
-        {
-            return;
-        }
-    }
-
-    write_entity_tx(tx, schema_entity(), &mut merged, true, &schema_fields);
+    current.grow(data);
 }
 
 pub fn write_list_of_entities(entity: &[u8], list: &mut [Map]) -> Vec<Vec<ValidationError>> {
@@ -1175,9 +1268,11 @@ pub fn write_list_of_entities_bytes_as(
         errors = Vec::with_capacity(source.len());
         results = vec![None; source.len()];
         let mut invalid = false;
+        let mut schemas = Schemas::new();
         for (i, data) in source.iter().enumerate() {
             let mut attempt = deep_copy_document(data);
-            let errs = write_entity_tx_as(tx, entity, &mut attempt, true, fields, owner);
+            let errs =
+                write_entity_tx_as(tx, &mut schemas, entity, &mut attempt, true, fields, owner);
             if errs.is_empty() {
                 results[i] = Some(attempt);
             } else {
@@ -1189,6 +1284,7 @@ pub fn write_list_of_entities_bytes_as(
         if invalid {
             return Err(Box::new(ValidationFailed));
         }
+        save_schemas(tx, &mut schemas);
 
         Ok(())
     });
@@ -1311,17 +1407,39 @@ fn update_entity_by_id_tx(
     updated: &Map,
     owner: Option<&[u8]>,
 ) -> Option<Map> {
+    let mut schemas = Schemas::new();
+    let result = update_with_schemas(tx, &mut schemas, entity, id, updated, owner);
+    save_schemas(tx, &mut schemas);
+
+    result
+}
+
+fn update_with_schemas(
+    tx: &mut Tx<'_>,
+    schemas: &mut Schemas,
+    entity: &[u8],
+    id: &[u8],
+    updated: &Map,
+    owner: Option<&[u8]>,
+) -> Option<Map> {
+    if entity == schema_entity() {
+        save_schemas(tx, schemas);
+    }
+
     let mut existing = tx.read(entity, id)?;
 
     let mut sent = deep_copy_document(updated);
     sent.retain(|key, value| existing.get(key) != Some(value));
-    write_sub_entities(tx, entity, &mut sent, owner);
+    write_sub_entities(tx, schemas, entity, &mut sent, owner);
+    if entity == schema_entity() {
+        save_schemas(tx, schemas);
+    }
     existing.extend(sent);
     relink_readable_copies(tx, &mut existing);
     existing.insert("id".to_string(), Value::String(text_of(id)));
 
     persist_entity(tx, entity, &existing, &ByteFields::id(id));
-    update_schema_if_needed(tx, entity, &existing);
+    update_schema_in(tx, schemas, entity, &existing);
 
     Some(existing)
 }
@@ -1338,16 +1456,18 @@ pub fn update_list_of_entities_as(
     let mut results: Option<Vec<Map>> = None;
     let err = update(|tx| {
         let mut out = Vec::with_capacity(updates.len());
+        let mut schemas = Schemas::new();
         for upd in updates {
             let id = string_field(upd, "id");
             if id.is_empty() {
                 continue;
             }
 
-            if let Some(res) = update_entity_by_id_tx(tx, entity, id, upd, owner) {
+            if let Some(res) = update_with_schemas(tx, &mut schemas, entity, id, upd, owner) {
                 out.push(res);
             }
         }
+        save_schemas(tx, &mut schemas);
         results = Some(out);
 
         Ok(())
@@ -1559,10 +1679,11 @@ pub fn try_import_listed<T: ImportItem>(
                     read_schema_for_import(tx, entity);
                     tx.reset_entity(entity);
                 }
+                let mut schemas = Schemas::new();
                 for (index, item) in items.iter().enumerate().take(end).skip(start) {
                     let Some(item) = item.document() else {
                         let empty = Map::new();
-                        let errs = validate_write(tx, entity, &empty, false);
+                        let errs = validate_write(tx, &mut schemas, entity, &empty, false);
                         if !errs.is_empty() {
                             invalid.push(new_import_rejection(entity, index, &empty, errs));
                             continue;
@@ -1571,8 +1692,14 @@ pub fn try_import_listed<T: ImportItem>(
                     };
                     let mut attempt = deep_copy_document(item);
                     let mark = batch_kept.mark();
-                    let errs =
-                        write_imported_document(tx, entity, &mut attempt, listed, &mut batch_kept);
+                    let errs = write_imported_document(
+                        tx,
+                        &mut schemas,
+                        entity,
+                        &mut attempt,
+                        listed,
+                        &mut batch_kept,
+                    );
                     if !errs.is_empty() {
                         batch_kept.rewind(mark);
                         invalid.push(new_import_rejection(entity, index, item, errs));
@@ -1583,6 +1710,7 @@ pub fn try_import_listed<T: ImportItem>(
                 if !emptied && attempts.is_empty() {
                     return Err(Box::new(ValidationFailed));
                 }
+                save_schemas(tx, &mut schemas);
                 Ok(())
             });
 
@@ -1673,28 +1801,44 @@ pub const ERR_BATCH_UPDATE: BatchError = BatchError::Update;
 
 pub fn commit_batch(ops: &[BatchOperation]) -> Result<(), BoxError> {
     update(|tx| {
+        let mut schemas = Schemas::new();
         for op in ops {
             match op.kind.as_str() {
                 "write" => {
                     let mut data = deep_copy_document(&op.data);
                     op.fields.apply(&mut data);
                     let owner = op.fields.get(USERNAME_FIELD);
-                    if !write_entity_tx_as(tx, &op.entity, &mut data, true, &op.fields, owner)
-                        .is_empty()
-                    {
+                    let errs = write_entity_tx_as(
+                        tx,
+                        &mut schemas,
+                        &op.entity,
+                        &mut data,
+                        true,
+                        &op.fields,
+                        owner,
+                    );
+                    if !errs.is_empty() {
                         return Err(Box::new(BatchError::Validation));
                     }
                 }
                 "update" => {
                     let owner = op.fields.get(USERNAME_FIELD);
-                    if update_entity_by_id_tx(tx, &op.entity, &op.id, &op.data, owner).is_none() {
+                    let updated =
+                        update_with_schemas(tx, &mut schemas, &op.entity, &op.id, &op.data, owner);
+                    if updated.is_none() {
                         return Err(Box::new(BatchError::Update));
                     }
                 }
-                "delete" => tx.delete(&op.entity, &op.id),
+                "delete" => {
+                    if op.entity == schema_entity() {
+                        save_schemas(tx, &mut schemas);
+                    }
+                    tx.delete(&op.entity, &op.id);
+                }
                 _ => {}
             }
         }
+        save_schemas(tx, &mut schemas);
 
         Ok(())
     })

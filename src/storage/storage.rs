@@ -186,6 +186,10 @@ pub fn refuses_deletes() -> bool {
     CURRENT.load_full().is_some_and(|e| e.refuses_deletes())
 }
 
+pub fn is_closed() -> bool {
+    CURRENT.load_full().is_none_or(|e| e.is_closed())
+}
+
 pub fn note_refused_write() {
     if let Some(e) = CURRENT.load_full() {
         e.note_refused_write();

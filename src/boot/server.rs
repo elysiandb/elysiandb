@@ -85,7 +85,9 @@ pub fn refuse_writes_without_disk(next: Handler) -> Handler {
             return;
         }
 
-        let before = storage::refused_writes();
+        let engine = storage::engine();
+        let refused = || engine.as_ref().map_or(0, |e| e.refused_writes());
+        let before = refused();
         api::take_write_failure();
         next(ctx);
 
@@ -94,8 +96,11 @@ pub fn refuse_writes_without_disk(next: Handler) -> Handler {
             return;
         }
 
-        if storage::refused_writes() != before {
-            let err = storage::write_refusal().unwrap_or(ERR_WRITE_FAILED);
+        if refused() != before {
+            let err = engine
+                .as_ref()
+                .and_then(|e| e.write_refusal())
+                .unwrap_or(ERR_WRITE_FAILED);
             send_refused_write(ctx, err);
         } else if let Some(failure) = failure {
             send_write_failure(ctx, failure);
