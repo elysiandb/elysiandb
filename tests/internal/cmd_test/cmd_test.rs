@@ -279,12 +279,15 @@ fn delete_user_unknown() {
 
     let (buf, _restore) = capture_cmd_output();
 
+    let _ = cmd::take_failed();
+
     cmd::delete_user();
 
     let clean = strip_ansi(&buf.bytes());
-    if !contains(&clean, "deleted successfully") {
+    let failed = cmd::take_failed();
+    if !failed || !contains(&clean, "user \"ghost\" not found") {
         panic!(
-            "expected deletion message even for unknown user, got: {}",
+            "expected the unknown user to fail the command, failed = {failed}: {}",
             text(&clean)
         );
     }

@@ -59,6 +59,11 @@ pub fn log_failed_login(username: &[u8], source: LoginSource, reason: &str) {
     }
 }
 
+pub fn record_refused_login(username: &[u8], source: LoginSource) {
+    record_failure(source, username);
+    log_failed_login(username, source, LOGIN_FAILURE_BAD_CREDENTIALS);
+}
+
 pub fn authenticate_user_from(
     username: &[u8],
     password: &[u8],

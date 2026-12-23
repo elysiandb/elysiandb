@@ -2,6 +2,15 @@ pub fn clean_path(path: &[u8]) -> &[u8] {
     path.strip_suffix(b".").unwrap_or(path)
 }
 
+pub(crate) fn trim_slashes(path: &[u8]) -> &[u8] {
+    let start = path.iter().position(|&c| c != b'/').unwrap_or(path.len());
+    let end = path
+        .iter()
+        .rposition(|&c| c != b'/')
+        .map_or(start, |last| last + 1);
+    &path[start..end]
+}
+
 pub fn get_optional_paths(path: &str) -> Vec<String> {
     let mut paths: Vec<String> = Vec::new();
     let mut path = path.to_string();

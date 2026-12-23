@@ -27,7 +27,8 @@
         "label": "언어"
     },
     "login": {
-        "submit": "로그인"
+        "submit": "로그인",
+        "logoutNotSaved": "로그아웃되었지만 서버가 이를 저장하지 못했습니다. 디스크가 복구되면 서버를 다시 시작하기 전에 다시 로그인하거나 비밀번호를 변경하세요."
     },
     "nav": {
         "toggle": "탐색 메뉴 표시",
@@ -92,7 +93,10 @@
         "roleChanged": "사용자 역할을 변경했습니다",
         "roleChangeFailed": "사용자 역할을 변경하지 못했습니다",
         "deleted": "사용자를 삭제했습니다",
-        "deleteFailed": "사용자를 삭제하지 못했습니다"
+        "deleteFailed": "사용자를 삭제하지 못했습니다",
+        "unmanageableAccount": "이 계정은 인터페이스에서 관리할 수 없어 아무것도 변경되지 않았습니다. ElysianDB를 중지한 다음 “elysiandb change-password” 또는 “elysiandb delete-user”를 실행하세요.",
+        "spacedAccount": "이 계정은 인터페이스에서 관리할 수 없어 아무것도 변경되지 않았습니다. ElysianDB를 중지한 다음 “elysiandb change-password” 또는 “elysiandb delete-user”를 실행하고 이름을 곧은 큰따옴표(\") 사이에 입력하세요.",
+        "ambiguousAccount": "이 계정은 인터페이스에서 관리할 수 없습니다. 인코딩한 이름과 똑같은 이름의 다른 계정이 있어 아무것도 변경되지 않았습니다. ElysianDB를 중지한 다음 “elysiandb change-password” 또는 “elysiandb delete-user”를 실행하거나, 이름의 모든 문자를 인코딩해 API를 호출하세요. 예: PUT /api/security/user/{account}/password"
     },
     "acl": {
         "searchEntity": "엔터티 검색…",
@@ -103,6 +107,8 @@
         "updateFailed": "“{username}”의 ACL을 업데이트하지 못했습니다",
         "restored": "“{username}”의 기본 ACL을 복원했습니다",
         "restoreFailed": "“{username}”의 기본 ACL을 복원하지 못했습니다",
+        "refusedTypes": "“{username}”의 접근 권한이 다음 유형에는 변경되지 않았습니다: {types}. 인터페이스는 이 이름들을 관리할 수 없습니다. API는 유형 이름을 디코딩하지 않습니다. <type>을 그대로 써서 PUT /api/acl/{account}/<type>을, 복원하려면 PUT /api/acl/{account}/<type>/default를 보내세요. 이름이 . 또는 ..이거나 공백, /, # 또는 ?를 포함하면 보낼 수 없습니다.",
+        "loadFailed": "“{username}”의 ACL을 불러오지 못했습니다",
         "overview": "권한 개요",
         "permissions": {
             "read": "엔터티의 모든 레코드를 읽을 수 있습니다.",

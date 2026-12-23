@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
+pub(crate) use path::trim_slashes;
 pub use path::{clean_path, get_optional_paths};
 pub use radix::Tree;
 
@@ -14,7 +15,7 @@ use crate::httpd::{
     Handler, MATCHED_ROUTE_PATH_PARAM, METHOD_CONNECT, METHOD_DELETE, METHOD_GET, METHOD_HEAD,
     METHOD_OPTIONS, METHOD_PATCH, METHOD_POST, METHOD_PUT, METHOD_TRACE, RequestCtx,
     STATUS_METHOD_NOT_ALLOWED, STATUS_MOVED_PERMANENTLY, STATUS_NOT_FOUND,
-    STATUS_PERMANENT_REDIRECT, status_message,
+    STATUS_PERMANENT_REDIRECT, append_quoted_path, status_message,
 };
 
 pub const METHOD_WILD: &str = "*";
@@ -42,6 +43,29 @@ impl Drop for RecoveryGuard {
     fn drop(&mut self) {
         RECOVERY_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
     }
+}
+
+fn redirect_between_outer_slashes(
+    ctx: &mut RequestCtx,
+    location: &[u8],
+    path: &[u8],
+    code: u16,
+) -> bool {
+    let mut target = ctx.uri().clone();
+    let query = target.query_string().to_vec();
+    target.set_path(location);
+    target.set_query_string(&query);
+    target.set_hash(b"");
+    let mut written = Vec::new();
+    append_quoted_path(&mut written, target.path());
+    if written.ends_with(b"/.") || trim_slashes(&written) != trim_slashes(path) {
+        return false;
+    }
+    ctx.response
+        .header
+        .set_non_special(b"Location", &target.full_uri());
+    ctx.set_status_code(code);
+    true
 }
 
 fn validate_path(path: &str) {
@@ -304,13 +328,7 @@ impl Router {
                 uri.extend_from_slice(path);
                 uri.push(b'/');
             }
-            let query = ctx.uri().query_string().to_vec();
-            if !query.is_empty() {
-                uri.push(b'?');
-                uri.extend_from_slice(&query);
-            }
-            ctx.redirect(&uri, code);
-            return true;
+            return redirect_between_outer_slashes(ctx, &uri, path, code);
         }
 
         if self.redirect_fixed_path {
@@ -322,13 +340,7 @@ impl Router {
                 &mut uri,
             );
             if found {
-                let query = ctx.uri().query_string().to_vec();
-                if !query.is_empty() {
-                    uri.push(b'?');
-                    uri.extend_from_slice(&query);
-                }
-                ctx.redirect(&uri, code);
-                return true;
+                return redirect_between_outer_slashes(ctx, &uri, path, code);
             }
         }
         false
@@ -353,6 +365,11 @@ impl Router {
         let path = ctx.uri().path_original().to_vec();
         let method = ctx.request.header.method().to_vec();
         let method_index = self.method_index_of(&method);
+
+        if method == METHOD_DELETE.as_bytes() && ctx.request_uri().contains(&b'#') {
+            self.answer_not_found(ctx);
+            return;
+        }
 
         if let Some(idx) = method_index
             && let Some(tree) = &self.trees[idx]
@@ -407,6 +424,10 @@ impl Router {
             }
         }
 
+        self.answer_not_found(ctx);
+    }
+
+    fn answer_not_found(&self, ctx: &mut RequestCtx) {
         match &self.not_found {
             Some(h) => h(ctx),
             None => ctx.error(status_message(STATUS_NOT_FOUND), STATUS_NOT_FOUND),

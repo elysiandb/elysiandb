@@ -1,7 +1,7 @@
-use crate::globals::{self, GOLD, RESET};
-use crate::security;
+use crate::globals::{self, GOLD, RED, RESET};
+use crate::security::{self, SecurityError};
 
-use super::cmd::{printf, println, scanln_word};
+use super::cmd::{mark_failed, printf, println, scanln_word};
 
 pub fn delete_user() {
     let Some(cfg) = globals::config() else {
@@ -11,6 +11,7 @@ pub fn delete_user() {
         printf(format!(
             "{GOLD}Authentication is disabled in the configuration.{RESET}\n"
         ));
+        mark_failed();
         return;
     }
 
@@ -19,6 +20,7 @@ pub fn delete_user() {
         printf(format!(
             "{GOLD}Delete user command only supports basic and user authentication modes.{RESET}\n"
         ));
+        mark_failed();
         return;
     }
 
@@ -26,20 +28,34 @@ pub fn delete_user() {
         Ok(name) => name,
         Err(message) => {
             println(message);
+            mark_failed();
             return;
         }
     };
 
-    if let Err(err) = security::delete_basic_user(&username) {
+    let held = match security::delete_selected_user(&username, None) {
+        Ok(held) => held,
+        Err(err) => {
+            match err {
+                SecurityError::DefaultAdminProtected | SecurityError::LastAdmin => {
+                    was_not_deleted(&username, &err);
+                }
+                _ => failed_to_delete(&username, &err),
+            }
+            mark_failed();
+            return;
+        }
+    };
+
+    if !held {
         let mut out = GOLD.as_bytes().to_vec();
-        out.extend_from_slice(b"User '");
+        out.extend_from_slice(b"user \"");
         out.extend_from_slice(&username);
-        out.extend_from_slice(b"' was not deleted: ");
-        out.extend_from_slice(&err.message());
-        out.push(b'.');
+        out.extend_from_slice(b"\" not found");
         out.extend_from_slice(RESET.as_bytes());
         out.push(b'\n');
         printf(out);
+        mark_failed();
         return;
     }
 
@@ -47,6 +63,29 @@ pub fn delete_user() {
     out.extend_from_slice(b"User '");
     out.extend_from_slice(&username);
     out.extend_from_slice(b"' deleted successfully.");
+    out.extend_from_slice(RESET.as_bytes());
+    out.push(b'\n');
+    printf(out);
+}
+
+fn was_not_deleted(username: &[u8], err: &SecurityError) {
+    let mut out = GOLD.as_bytes().to_vec();
+    out.extend_from_slice(b"User '");
+    out.extend_from_slice(username);
+    out.extend_from_slice(b"' was not deleted: ");
+    out.extend_from_slice(&err.message());
+    out.push(b'.');
+    out.extend_from_slice(RESET.as_bytes());
+    out.push(b'\n');
+    printf(out);
+}
+
+fn failed_to_delete(username: &[u8], err: &SecurityError) {
+    let mut out = RED.as_bytes().to_vec();
+    out.extend_from_slice(b"Failed to delete user '");
+    out.extend_from_slice(username);
+    out.extend_from_slice(b"': ");
+    out.extend_from_slice(&err.message());
     out.extend_from_slice(RESET.as_bytes());
     out.push(b'\n');
     printf(out);

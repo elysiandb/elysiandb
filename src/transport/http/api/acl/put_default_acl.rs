@@ -1,8 +1,9 @@
 use crate::acl;
 use crate::engine;
-use crate::httpd::{RequestCtx, STATUS_BAD_REQUEST, STATUS_FORBIDDEN, STATUS_OK};
+use crate::httpd::{RequestCtx, STATUS_BAD_REQUEST, STATUS_CONFLICT, STATUS_FORBIDDEN, STATUS_OK};
 use crate::kv;
 use crate::security;
+use crate::transport::http::api::security::{error_body, unclaimed_name};
 use crate::transport::http::observe;
 
 use super::put_acl::CORE_ENTITY_ERROR;
@@ -25,10 +26,18 @@ pub fn set_default_acl_for_username_and_entity_controller(ctx: &mut RequestCtx) 
         return;
     }
 
-    if acl::reset_acl_entity_to_default(&entity, &username).is_err() {
-        ctx.set_status_code(STATUS_BAD_REQUEST);
-        ctx.set_body_string(r#"{"error":"unable to reset acl"}"#);
-        return;
+    match acl::reset_selected_acl(&entity, &username, unclaimed_name(ctx).as_deref()) {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => {
+            ctx.set_status_code(STATUS_BAD_REQUEST);
+            ctx.set_body_string(r#"{"error":"unable to reset acl"}"#);
+            return;
+        }
+        Err(refusal) => {
+            ctx.set_status_code(STATUS_CONFLICT);
+            ctx.set_body(error_body(&refusal.message()));
+            return;
+        }
     }
 
     observe::audit(

@@ -19,12 +19,15 @@ use crate::storage;
 
 use super::cmd::{command_args, exit, printf};
 
-pub fn close_storage() {
+pub fn close_storage() -> bool {
     if let Err(err) = storage::close() {
         printf(format!(
             "{RED}Cannot close the data folder cleanly: {err}{RESET}\n"
         ));
+        return false;
     }
+
+    true
 }
 
 pub fn export_legacy() {

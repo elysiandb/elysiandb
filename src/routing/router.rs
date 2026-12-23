@@ -76,18 +76,18 @@ pub fn register_routes(r: &mut Router) {
     if security::authentication_is_enabled() && security::user_authentication_is_enabled() {
         r.handle("POST", "/api/security/user", version(adminui::admin_auth(h(http_security::create_user_controller))));
         r.handle("GET", "/api/security/user", version(adminui::admin_auth(h(http_security::get_users_controller))));
-        r.handle("GET", "/api/security/user/{user_name}", version(adminui::admin_auth(h(http_security::get_user_by_username_controller))));
-        r.handle("DELETE", "/api/security/user/{user_name}", version(adminui::admin_auth(h(http_security::delete_user_by_username_controller))));
-        r.handle("PUT", "/api/security/user/{user_name}/password", version(adminui::admin_auth(h(http_security::change_user_password_controller))));
-        r.handle("PUT", "/api/security/user/{user_name}/role", version(adminui::admin_auth(h(http_security::change_user_role_controller))));
+        r.handle("GET", "/api/security/user/{user_name}", version(adminui::admin_auth(http_security::selected_account(h(http_security::get_user_by_username_controller)))));
+        r.handle("DELETE", "/api/security/user/{user_name}", version(adminui::admin_auth(http_security::selected_account(h(http_security::delete_user_by_username_controller)))));
+        r.handle("PUT", "/api/security/user/{user_name}/password", version(adminui::admin_auth(http_security::selected_account(h(http_security::change_user_password_controller)))));
+        r.handle("PUT", "/api/security/user/{user_name}/role", version(adminui::admin_auth(http_security::selected_account(h(http_security::change_user_role_controller)))));
         r.handle("POST", "/api/security/login", version(h(adminui::login_controller)));
         r.handle("POST", "/api/security/logout", version(adminui::admin_auth(h(adminui::logout_controller))));
         r.handle("GET", "/api/security/me", version(adminui::admin_auth(h(adminui::me_controller))));
 
-        r.handle("GET", "/api/acl/{user_name}/{entity}", version(adminui::admin_auth(h(http_acl::get_acl_for_username_and_entity_controller))));
-        r.handle("GET", "/api/acl/{user_name}", version(adminui::admin_auth(h(http_acl::get_all_acl_for_username))));
-        r.handle("PUT", "/api/acl/{user_name}/{entity}", version(adminui::admin_auth(h(http_acl::update_acl_for_username_and_entity_controller))));
-        r.handle("PUT", "/api/acl/{user_name}/{entity}/default", version(adminui::admin_auth(h(http_acl::set_default_acl_for_username_and_entity_controller))));
+        r.handle("GET", "/api/acl/{user_name}/{entity}", version(adminui::admin_auth(http_security::selected_account(h(http_acl::get_acl_for_username_and_entity_controller)))));
+        r.handle("GET", "/api/acl/{user_name}", version(adminui::admin_auth(http_security::selected_account(h(http_acl::get_all_acl_for_username)))));
+        r.handle("PUT", "/api/acl/{user_name}/{entity}", version(adminui::admin_auth(http_security::selected_account(h(http_acl::update_acl_for_username_and_entity_controller)))));
+        r.handle("PUT", "/api/acl/{user_name}/{entity}/default", version(adminui::admin_auth(http_security::selected_account(h(http_acl::set_default_acl_for_username_and_entity_controller)))));
     }
 
     if cfg.api.hooks.enabled {

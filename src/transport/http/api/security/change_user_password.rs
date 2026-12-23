@@ -1,11 +1,15 @@
 use crate::gocompat::json;
-use crate::httpd::{RequestCtx, STATUS_BAD_REQUEST, STATUS_FORBIDDEN, STATUS_NOT_FOUND, STATUS_OK};
+use crate::httpd::{
+    RequestCtx, STATUS_BAD_REQUEST, STATUS_CONFLICT, STATUS_FORBIDDEN, STATUS_NOT_FOUND, STATUS_OK,
+    STATUS_UNAUTHORIZED,
+};
 use crate::json_struct;
 use crate::kv;
-use crate::security;
+use crate::security::{self, SecurityError};
 use crate::transport::http::observe;
 
 use super::response::write_error;
+use super::selected_account::unclaimed_name;
 
 json_struct! {
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -44,15 +48,24 @@ pub fn change_user_password_controller(ctx: &mut RequestCtx) {
 
     let kept_session_id = match security::current_session(ctx) {
         Ok(Some(current)) if current.username.as_bytes() == username.as_slice() => current.id,
-        _ => String::new(),
+        Ok(Some(_)) => String::new(),
+        _ => {
+            ctx.set_status_code(STATUS_UNAUTHORIZED);
+            return;
+        }
     };
 
-    if let Err(err) = security::change_user_password_keeping_session(
+    if let Err(err) = security::change_selected_user_password(
         &username,
         password.as_bytes(),
         kept_session_id.as_bytes(),
+        unclaimed_name(ctx).as_deref(),
     ) {
-        write_error(ctx, STATUS_NOT_FOUND, &err);
+        match err {
+            SecurityError::SessionEnded => ctx.set_status_code(STATUS_UNAUTHORIZED),
+            SecurityError::AmbiguousName(_) => write_error(ctx, STATUS_CONFLICT, &err),
+            _ => write_error(ctx, STATUS_NOT_FOUND, &err),
+        }
         return;
     }
 

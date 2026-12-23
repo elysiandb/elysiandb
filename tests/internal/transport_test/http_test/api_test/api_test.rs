@@ -1192,6 +1192,13 @@ fn query_payload_hash_deterministic() {
 }
 
 fn setup_ownership() -> Store {
+    let store = setup_user_mode();
+    add_note_owners();
+
+    store
+}
+
+fn setup_user_mode() -> Store {
     let store = setup();
 
     update_config(|cfg| {
@@ -1199,7 +1206,12 @@ fn setup_ownership() -> Store {
         cfg.security.authentication.mode = "user".to_string();
     });
 
+    store
+}
+
+fn add_note_owners() {
     for username in ["alice", "bob"] {
+        ensure_user(username, Role::user());
         let mut perms = acl::new_permissions();
         perms[Permission::Create as usize] = true;
         perms[Permission::OwningRead as usize] = true;
@@ -1211,8 +1223,6 @@ fn setup_ownership() -> Store {
         };
         api::write_entity(acl::ACL_ENTITY.as_bytes(), &mut a.to_data_map());
     }
-
-    store
 }
 
 fn create_notes_as(username: &str, body: &str) -> RequestCtx {
@@ -1618,11 +1628,13 @@ fn create_core_entity_is_forbidden() {
 
 #[test]
 fn create_new_entity_type_uses_role_defaults() {
-    let _s = setup_ownership();
+    let _s = setup_user_mode();
 
     if let Err(err) = security::init_admin_user_if_not_exists() {
         panic!("admin user creation failed: {err}");
     }
+
+    add_note_owners();
 
     if let Err(err) = security::create_basic_user(&BasicUser {
         username: b"carol".to_vec(),

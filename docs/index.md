@@ -375,7 +375,28 @@ For some requests, there is a `X-Elysian-Cache` header with values : `HIT` or `M
 
 A document that cannot be read has no known owner: only `delete` allows deleting it, `owning_delete` does not.
 
-`DELETE` requests are never redirected: the address must be exact. For example, `DELETE /api/<entity>/`, with a trailing slash, answers `404` and deletes nothing. If your base URL ends with `/`, remove it: `//api/<entity>/<id>` also answers `404`.
+A redirect only adds or removes `/` at the start or the end of an address, and `DELETE` is never redirected. An address that differs in letter case, in `.` or `..` segments, in repeated `/` in the middle, or in the way characters are encoded is not corrected: it answers `404` or `405`, unless it matches another address of the API. Send the exact address given in this documentation.
+
+| Sent                        | Answer | Send instead                                                                          |
+| --------------------------- | ------ | ------------------------------------------------------------------------------------- |
+| `GET /HEALTH`               | `404`  | `/health`                                                                             |
+| `GET /./health`             | `404`  | `/health`                                                                             |
+| `POST /api/author/../book`  | `404`  | `/api/book`                                                                           |
+| `GET /api//book/1`          | `404`  | `/api/book/1`                                                                         |
+| `POST /api//book`           | `405`  | `/api/book`                                                                           |
+| `PUT //kv/a(1)`             | `404`  | `/kv/a(1)`, without the extra `/`                                                     |
+| `GET /api/author/a%40b.c/`  | `404`  | `/api/author/a@b.c`: send `$`, `&`, `+`, `,`, `:`, `;`, `=` and `@` without `%`       |
+| `GET /api/book/caf%c3%a9/`  | `404`  | `/api/book/caf%C3%A9`: uppercase hexadecimal digits, without the extra `/`            |
+
+Check a value that comes from a user before you put it in an address. Most clients resolve `.` and `..` before they send the request, and ElysianDB reads the entity and the `id` of an address without decoding them. Accept only ASCII letters, digits, `-`, `_` and `.`, and refuse an empty value, `.` and `..`. For an `id`, also refuse `count` and `schema`. These characters need no encoding. `@` and `:` also work when they are sent as they are, not as `%40` and `%3A`. Take the entity from a fixed list in your application, never from a user, and do not give an entity the name of a route, such as `query` or `tx`. This check does not replace access control: your application must still check that the user may use this document.
+
+To read a document with any other `id`, send `POST /api/query` with `"filters": {"id": {"eq": "<id>"}}` next to `"entity"`. `eq` is not an exact comparison: it ignores case, compares dates as dates, and reads `*` as any text, so `*` alone returns every document. Write `\` before each `*` and each `\` of the value, then keep only the document whose `id` is exactly the one you want. Build the body with a JSON library, not by joining strings: it writes each `\` as `\\` for you.
+
+The same check is safe for a KV key, which must not be `mget` either. `GET` and `DELETE` decode the key and treat a key with `*` or `?` as a pattern, while `PUT` stores it as it is written.
+
+A `DELETE` request whose address contains `#` answers `404` and deletes nothing.
+
+A `DELETE` request must use the exact address. For example, `DELETE /api/<entity>/`, with a trailing slash, answers `404` and deletes nothing. If your base URL ends with `/`, remove it: `//api/<entity>/<id>` also answers `404`.
 
 When a document is created without an `id`, including a nested sub-entity, the server generates a UUID v7 (RFC 9562, 36 lowercase characters). It starts with its creation time, so generated ids sort roughly by creation date, but that order is not guaranteed, and in an entity that holds older UUID v4 ids, sorting by id interleaves old and new ids.
 
@@ -648,13 +669,13 @@ The log shows such a name with its bytes escaped, for example `"a\xffb"`. `DELET
 curl -b cookies -X DELETE --request-target "/api/$(printf 'a\377b')" "http://localhost:8089"
 ```
 
-Delete the document with `DELETE /api/<entity>/<id>`, or replace it with a complete `POST /api/<entity>` with the same id. The document then belongs to the user who sent the request. Delete all the documents that cannot be read of an entity one after the other, preferably in a single transaction: each deletion can make the indexes of the entity rebuild. For the internal entities: create the user again, reset the ACL with `PUT /api/acl/<user_name>/<entity>/default`, delete the hook, or send the schema again with `PUT /api/<entity>/schema`, which makes it manual. If a data page is damaged and the write is answered `500`, restore a backup.
+Delete the document with `DELETE /api/<entity>/<id>`, or replace it with a complete `POST /api/<entity>` with the same id. The document then belongs to the user who sent the request. Delete all the documents that cannot be read of an entity one after the other, preferably in a single transaction: each deletion can make the indexes of the entity rebuild. For the internal entities: delete the user and create it again (for `admin`, see [Missing or damaged admin account](#missing-or-damaged-admin-account)): its permissions go back to the defaults of its role, so set them before you give out its password; reset the ACL with `PUT /api/acl/<user_name>/<entity>/default`; delete the hook; or send the schema again with `PUT /api/<entity>/schema`, which makes it manual. If a data page is damaged and the write is answered `500`, restore a backup.
 
 A single unreadable document prevents any new index on its entity. Queries still work, but they read every document, until you delete or replace the unreadable one.
 
 `elysiandb backup --skip-unreadable`, on a stopped instance only, leaves these documents out. The archive is named `elysiandb-backup-<date>-incomplete.tar.gz`, has format version 2 and lists the number of documents missing per entity in `skipped`. The exit code is `3`. Older versions and `POST /api/restore` refuse it. `elysiandb restore` says what is missing, shows the first ids and asks to type `incomplete`; `--force` is refused. Restore an incomplete archive into a new data folder, and keep the old folder and the archive: what is left of the missing documents is only in the old folder. Incomplete archives are never removed automatically, and `store.backup.keep` does not count them.
 
-A skipped account has no access. If you create it again and its permissions were skipped too, it gets the default permissions of its role (an admin gets every permission), and it owns the documents stored under its name. Set its permissions before you give out its password.
+A skipped account has no access. If you create it again, it gets the default permissions of its role (an admin gets every permission), even if its previous permissions were restored, and it owns the documents stored under its name. Set its permissions before you give out its password. After `elysiandb create-user`, start the server first: the default permissions are created at that start.
 
 `--skip-unreadable` reads each document once, tries again twice after a disk error, and no longer does so after 20 errors. `skipped` lists up to 1,000 ids per entity, within 64 KB per entity and 8 MB in all; `ids_truncated` says that a list is cut, while `documents` stays exact. Ids that are not valid UTF-8 are in `ids_percent_encoded`. The output folder needs room for the uncompressed documents plus the archive. An interrupted command can leave a `.elysiandb-backup-parts-*` folder there, which holds your data: delete it.
 
@@ -1660,7 +1681,7 @@ Filters, `search` and pagination combine: the documents that match every filter 
 
 * `search=zebra` matches documents where any string value contains `zebra`, whatever the case (`Zebra crossing` matches).
 * If the value contains `*`, it is a glob matched against whole string values: `search=Zeb*` matches values that start with `Zeb`, `search=*ing` values that end with `ing`.
-* Only the content of the document is searched. `id` keys (including the `id` of a reference), `@entity` markers and core fields such as the owner field `_elysiandb_core_username` are skipped, at any depth. Use `filter[id][eq]=...` to look up a document by id.
+* Only the content of the document is searched. `id` keys (including the `id` of a reference), `@entity` markers and core fields such as the owner field `_elysiandb_core_username` are skipped, at any depth. Use `filter[id][eq]=...` to look up a document by id. `eq` is not an exact comparison: see [CRUD Operations](#crud-operations) for how to read a document by its exact `id`.
 * Documents expanded with `includes` are searched too, with the same rules: `search=scott&includes=directors` matches a film whose included director is named `Ridley Scott`, while `search=scott` alone does not match a reference such as `{"@entity":"director","id":"ridley-scott"}`.
 
 ### Filtering Operators
@@ -1895,6 +1916,8 @@ Sessions are stored in `sessions.json` in the store folder, which only holds a h
 
 When the disk is completely full, `POST /api/security/login` answers `500`: free some space on the server first.
 
+If logging out answers `507` or `503`, the session is closed, but it could be accepted again after a restart, until it expires (24 hours at most). Once the disk is repaired, log in again before restarting the server, or change the password.
+
 ### Reverse proxy
 
 When ElysianDB runs behind a reverse proxy, every request comes from the proxy address. List the proxies in `server.http.trustedProxies` (addresses or CIDR ranges):
@@ -1982,6 +2005,10 @@ Requests must include a valid session cookie obtained via the Admin UI login flo
 ---
 
 ## Endpoints
+
+The account name in an address, here and under `/api/acl/<user_name>`, is percent-decoded once: write `%` as `%25`. A name that cannot be decoded into a valid username is used as written. If decoding changes the name and an account is named exactly as written in the address, the request answers `409 Conflict` and changes nothing. When two accounts clash this way, for example `bob#1` and `bob%231`, stop ElysianDB and use `elysiandb change-password` or `elysiandb delete-user`: both take the name as you type it.
+
+The commands `delete-user` and `change-password` read only the first word of the name you type: typing `bob smith` acts on the user `bob`. A user name that contains a space cannot be reached, by a command or by the API.
 
 ### List Users
 
@@ -2123,7 +2150,9 @@ Deletes a user.
 **Errors**
 
 * `403 Forbidden` if access is not allowed, or for the default `admin` user (`{"error":"the default admin user cannot be deleted"}`)
+* `404 Not Found` if the user does not exist
 * `409 Conflict` for the last admin user (`{"error":"at least one admin user must remain"}`)
+* `503 Service Unavailable` if the account cannot be read from disk (`{"error":"the account could not be read: nothing was deleted, check the disk and try again, or restore a backup"}`). An account whose content is read but is damaged or incomplete can be deleted, with its sessions and access rights. Before you delete an unreadable account, check whether a backup still holds it.
 
 ---
 
@@ -2263,7 +2292,7 @@ The Admin UI is served directly by the ElysianDB HTTP server and requires no ext
 
 The first start creates an `admin` account with the password `admin`, or with the value of `ELYSIANDB_ADMIN_PASSWORD` when it is set. The default password only works from the machine that runs ElysianDB, for example at `http://localhost:8089/admin`: log in there, or through an SSH tunnel, and change it from the Users page before opening the Admin UI from another machine (see Default admin password).
 
-The admin UI only manages entity names and document ids that a browser sends unchanged in an address. It refuses an empty name, `.`, `..` and their encoded forms such as `%2e`, and any name with a space, a control character, `/`, `\`, `#`, `?`, `"`, `<`, `>`, `^`, a backtick, `{`, `}` or a character outside plain ASCII; some browsers, Chrome among them, also refuse `|`. The REST API does not decode entity names and document ids: a document whose id holds `/`, `#`, `?`, or a character that the client percent-encodes, such as a space or an accented letter, cannot be read, updated or deleted at `/api/<entity>/<id>`. It can still be read with a filter on `id`, and `PUT /api/<entity>` with a list, which takes ids from the body, can still update it. No route deletes it on its own.
+The admin UI only manages entity names and document ids that a browser sends unchanged in an address. It refuses an empty name, `.`, `..` and their encoded forms such as `%2e`, and any name with a space, a control character, `/`, `\`, `#`, `?`, `"`, `<`, `>`, `^`, a backtick, `{`, `}` or a character outside plain ASCII; some browsers, Chrome among them, also refuse `|`. The REST API does not decode entity names and document ids: a document whose id holds `/`, `#`, `?`, or a character that the client percent-encodes, such as a space or an accented letter, cannot be read, updated or deleted at `/api/<entity>/<id>`. It can still be read with a filter on `id`, and `PUT /api/<entity>` with a list, which takes ids from the body, can still update it. No route deletes it on its own. Account names are encoded by the admin UI, except that it refuses a name that the server would not decode: one that needs encoding and contains a space, a control character or `/`, or is longer than 128 bytes. When the Admin UI saves or restores the access rights of an account, it skips an entity type whose name it refuses, goes on with the others, and names the skipped types.
 
 ---
 
@@ -3089,7 +3118,7 @@ Deletes an existing user.
 elysiandb delete-user
 ```
 
-The command prompts for the username to remove. The default `admin` user and the last admin user cannot be deleted.
+The command prompts for the username to remove. The default `admin` user and the last admin user cannot be deleted. If the user does not exist, the command says so. A user and their access rights are always removed together. After a disk write error, check whether the user still exists: the deletion can still be saved once the disk accepts writes again.
 
 ---
 
@@ -3182,7 +3211,7 @@ security:
     mode: basic # or user
 ```
 
-These commands are not available when using the `token` authentication mode.
+These commands are not available when using the `token` authentication mode. They exit with code `1` when they fail.
 
 ---
 

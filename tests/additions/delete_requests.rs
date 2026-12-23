@@ -16,12 +16,12 @@ const PASSWORD: &str = "keeper-password";
 const TYPES: [&str; 3] = ["book", "book.", "a"];
 const KEYS: [&str; 2] = ["a1", "a2"];
 
-struct Library {
+pub(crate) struct Library {
     server: Server,
-    addr: SocketAddr,
+    pub(crate) addr: SocketAddr,
     thread: Option<JoinHandle<std::io::Result<()>>>,
     client: Client,
-    cookie: String,
+    pub(crate) cookie: String,
     _setup: crate::hook::Setup,
 }
 
@@ -36,8 +36,18 @@ impl Drop for Library {
 }
 
 impl Library {
-    fn send(&self, method: &str, target: &str, body: &str) -> Response {
-        let mut headers = vec![("Cookie", self.cookie.as_str())];
+    pub(crate) fn send(&self, method: &str, target: &str, body: &str) -> Response {
+        self.send_with(&self.cookie, method, target, body)
+    }
+
+    pub(crate) fn send_with(
+        &self,
+        cookie: &str,
+        method: &str,
+        target: &str,
+        body: &str,
+    ) -> Response {
+        let mut headers = vec![("Cookie", cookie)];
         if method != "GET" {
             headers.push(("Content-Type", "application/json"));
         }
@@ -46,14 +56,14 @@ impl Library {
             .unwrap_or_else(|e| panic!("{method} {target} failed: {e}"))
     }
 
-    fn must(&self, status: u16, method: &str, target: &str, body: &str) -> Response {
+    pub(crate) fn must(&self, status: u16, method: &str, target: &str, body: &str) -> Response {
         let got = self.send(method, target, body);
         assert_eq!(got.status, status, "{method} {target}: {}", got.text());
         got
     }
 }
 
-fn start() -> Library {
+pub(crate) fn start() -> Library {
     let setup = crate::hook::setup_with(|cfg| {
         cfg.stats.enabled = true;
         cfg.security.authentication.enabled = true;
@@ -144,7 +154,7 @@ fn content(s: &Library) -> Vec<String> {
     out
 }
 
-fn path_of(location: &str) -> Option<&str> {
+pub(crate) fn path_of(location: &str) -> Option<&str> {
     let rest = location.strip_prefix("http://")?;
     rest.find('/').map(|start| &rest[start..])
 }
@@ -225,7 +235,6 @@ fn get_put_and_post_keep_their_redirections() {
     let addresses = [
         ("/api/book/", "/api/book"),
         ("/api/book/?a=1", "/api/book?a=1"),
-        ("/API/book", "/api/book"),
         ("//api/book", "/api/book"),
         ("/api/book/1/", "/api/book/1"),
     ];

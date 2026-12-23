@@ -229,24 +229,34 @@ fn not_found_by_method(method: &str) {
     };
     let mut routes: Vec<(&str, u16, String)> = vec![
         ("", 200, String::new()),
-        ("/../path", expected, format!("http://{host}/path")),
+        ("/../path", 404, String::new()),
         ("/nope", 404, String::new()),
     ];
     if method != "CONNECT" {
         for (route, loc) in [
             ("/path/", "/path"),
             ("/dir", "/dir/"),
-            ("/PATH", "/path"),
-            ("/DIR/", "/dir/"),
-            ("/PATH/", "/path"),
-            ("/DIR", "/dir/"),
-            ("/paTh/?name=foo", "/path?name=foo"),
-            ("/paTh?name=foo", "/path?name=foo"),
-            ("/sergio/status/", "/sergio/StaTus"),
-            ("/users/atreugo/eNtriEs", "/USERS/atreugo/enTRies/"),
-            ("/STatiC/test.go", "/static/test.go"),
+            ("/path/?name=foo", "/path?name=foo"),
         ] {
-            routes.push((route, expected, format!("http://{host}{loc}")));
+            let location = if expected == 404 {
+                String::new()
+            } else {
+                format!("http://{host}{loc}")
+            };
+            routes.push((route, expected, location));
+        }
+        for route in [
+            "/PATH",
+            "/DIR/",
+            "/PATH/",
+            "/DIR",
+            "/paTh/?name=foo",
+            "/paTh?name=foo",
+            "/sergio/status/",
+            "/users/atreugo/eNtriEs",
+            "/STatiC/test.go",
+        ] {
+            routes.push((route, 404, String::new()));
         }
     }
     for (route, code, location) in routes {
@@ -258,7 +268,7 @@ fn not_found_by_method(method: &str) {
         let status = ctx.response.status_code();
         let loc = String::from_utf8_lossy(ctx.response.header.peek("Location")).into_owned();
         assert!(
-            status == code && (status == 404 || loc == location),
+            status == code && loc == location,
             "route '{route}' method {method}/{req_method}: got {status} {loc}, want {code} {location}"
         );
     }

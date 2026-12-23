@@ -1,7 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File, Permissions};
 use std::io::{self, Read};
 use std::os::unix::fs::PermissionsExt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -121,6 +122,8 @@ static SESSIONS_CACHE: RwLock<Option<Arc<SessionsCacheEntry>>> = RwLock::new(Non
 
 static SESSIONS_MU: Mutex<()> = Mutex::new(());
 
+static REVOKED_SESSIONS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
 fn sessions_path() -> String {
     format!("{}/{}", config().store.folder, SESSIONS_FILENAME)
 }
@@ -173,7 +176,7 @@ fn load_sessions() -> Result<Arc<SessionsCacheEntry>, SecurityError> {
         return Ok(entry);
     }
 
-    let sf = match read_sessions_file(&path) {
+    let mut sf = match read_sessions_file(&path) {
         Err(SecurityError::Json(err)) => {
             SECURITY_LOG.warn(
                 "the sessions file is not valid, every session ends",
@@ -185,7 +188,21 @@ fn load_sessions() -> Result<Arc<SessionsCacheEntry>, SecurityError> {
         read => read?,
     };
 
-    Ok(cache_sessions(path, &sf, false))
+    let unsaved = drop_revoked_sessions(&mut sf);
+
+    Ok(cache_sessions(path, &sf, unsaved))
+}
+
+fn drop_revoked_sessions(sf: &mut SessionsFile) -> bool {
+    let revoked = REVOKED_SESSIONS.lock();
+    let Some(list) = sf.sessions.as_mut() else {
+        return false;
+    };
+
+    let before = list.len();
+    list.retain(|s| !revoked.contains(&s.token_hash));
+
+    list.len() != before
 }
 
 pub fn read_sessions_file(path: &str) -> Result<SessionsFile, SecurityError> {
@@ -294,6 +311,34 @@ pub fn create_session(
 
     let _guard = SESSIONS_MU.lock();
 
+    add_session(username, role, &user.password, ttl)
+}
+
+pub fn create_verified_session(
+    verified: &BasicHashedUser,
+    ttl: Duration,
+) -> Result<Option<Session>, SecurityError> {
+    let _guard = SESSIONS_MU.lock();
+
+    let read = catch_unwind(AssertUnwindSafe(|| stored_user(&verified.username)));
+    let Ok(Some(current)) = read else {
+        return Ok(None);
+    };
+    if current.password != verified.password
+        || (verified.role.is_admin() && !current.role.is_admin())
+    {
+        return Ok(None);
+    }
+
+    add_session(&verified.username, current.role, &verified.password, ttl).map(Some)
+}
+
+fn add_session(
+    username: &[u8],
+    role: Role,
+    password_hash: &str,
+    ttl: Duration,
+) -> Result<Session, SecurityError> {
     let mut sf = copy_sessions(&load_sessions()?.file);
 
     let now = unix_now();
@@ -312,7 +357,7 @@ pub fn create_session(
         id,
         username: ByteString::from(username),
         role,
-        credentials: credentials_fingerprint(user.password.as_bytes()),
+        credentials: credentials_fingerprint(password_hash.as_bytes()),
         expires_at: now + i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX),
     };
 
@@ -349,16 +394,16 @@ pub fn get_session(id: &[u8]) -> Result<Option<Session>, SecurityError> {
     let Some(user) = stored_user(found.username.as_bytes()) else {
         return Ok(None);
     };
-    if subtle::constant_time_compare(
-        found.credentials.as_bytes(),
-        credentials_fingerprint(user.password.as_bytes()).as_bytes(),
-    ) != 1
+    if found.role != user.role
+        || subtle::constant_time_compare(
+            found.credentials.as_bytes(),
+            credentials_fingerprint(user.password.as_bytes()).as_bytes(),
+        ) != 1
     {
         return Ok(None);
     }
 
     found.id = text(id);
-    found.role = user.role;
 
     Ok(Some(found))
 }
@@ -380,7 +425,12 @@ pub fn delete_all_sessions() -> Result<(), SecurityError> {
 pub fn delete_session(id: &[u8]) -> Result<(), SecurityError> {
     let _guard = SESSIONS_MU.lock();
 
-    report_unsaved_revocation(close_session(id))
+    let removed = close_session(id);
+    if removed.is_err() {
+        REVOKED_SESSIONS.lock().insert(hash_session_id(id));
+    }
+
+    report_unsaved_revocation(removed)
 }
 
 fn close_session(id: &[u8]) -> Result<(), SecurityError> {

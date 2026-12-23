@@ -584,7 +584,7 @@ fn test_a_log_out_is_saved() {
     block_writes(&store);
     let (captured, _restore) = capture_log();
 
-    assert_eq!(logout(&closed), 204);
+    assert_eq!(logout(&closed), 503);
     assert_eq!(me(&closed), 401);
     assert!(is_open(&other));
     assert!(store.holds(&closed), "the file could not be written");
@@ -686,7 +686,7 @@ fn test_deleting_a_user_removes_its_permissions() {
     let closed = open_session(USERNAME);
     block_writes(&store);
     let (captured, _restore) = capture_log();
-    assert_eq!(logout(&closed), 204);
+    assert_eq!(logout(&closed), 503);
     assert_not_saved(&captured, 1);
 
     let path = format!("/api/security/user/{OTHER}");

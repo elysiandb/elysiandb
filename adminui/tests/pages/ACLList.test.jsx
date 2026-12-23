@@ -87,6 +87,78 @@ describe("ACLList", () => {
         expect(await screen.findByText("Failed to update ACLs for \"alice\"")).toBeInTheDocument();
     });
 
+    it("updates only the displayed types and keeps the other changes on screen", async () => {
+        const user = userEvent.setup();
+        const fetchMock = mockApi({ ...ROUTES, "PUT /api/acl/alice/comments": {} });
+        renderWithProviders(<ACLList />);
+        await waitForTable();
+        const search = screen.getByPlaceholderText("Search entity…");
+
+        await user.click(createCheckboxOfFirstEntity());
+        await user.type(search, "comments");
+
+        expect(screen.getByRole("button", { name: "Update ACLs" })).toBeDisabled();
+
+        await user.click(within(screen.getByRole("cell")).getByRole("checkbox"));
+        await user.click(screen.getByRole("button", { name: "Update ACLs" }));
+
+        expect(await screen.findByText("ACLs updated for \"alice\" (entities: 1)")).toBeInTheDocument();
+        expect(requestsTo(fetchMock, "PUT", "/api/acl/alice/comments")).toHaveLength(1);
+        expect(requestsTo(fetchMock, "PUT", "/api/acl/alice/articles")).toHaveLength(0);
+
+        await waitForTable();
+        await user.clear(search);
+
+        expect(createCheckboxOfFirstEntity()).toBeChecked();
+        await user.click(screen.getByRole("button", { name: "Update ACLs" }));
+        expect(requestsTo(fetchMock, "PUT", "/api/acl/alice/articles")).toHaveLength(1);
+    });
+
+    it.each(["constructor", "toString"])("shows and updates the permissions of a type named %s", async (entity) => {
+        const user = userEvent.setup();
+        const fetchMock = mockApi({
+            ...ROUTES,
+            "GET /api/entity/types/name": { entities: [entity] },
+            "GET /api/acl/alice": [{ entity, permissions: { read: true, create: false } }],
+            [`PUT /api/acl/alice/${entity}`]: {},
+        });
+        renderWithProviders(<ACLList />);
+        await waitForTable();
+
+        const [read, create] = within(screen.getByRole("cell")).getAllByRole("checkbox");
+        expect(read).toBeChecked();
+        expect(create).not.toBeChecked();
+        expect(screen.getByRole("button", { name: "Update ACLs" })).toBeDisabled();
+
+        await user.click(create);
+        expect(create).toBeChecked();
+        await user.click(screen.getByRole("button", { name: "Update ACLs" }));
+
+        expect(await screen.findByText("ACLs updated for \"alice\" (entities: 1)")).toBeInTheDocument();
+        const [[, options]] = requestsTo(fetchMock, "PUT", `/api/acl/alice/${entity}`);
+        expect(JSON.parse(options.body)).toEqual({ permissions: { read: true, create: true } });
+    });
+
+    it("offers no update and no restore for an account hidden by the search", async () => {
+        const user = userEvent.setup();
+        mockApi(ROUTES);
+        renderWithProviders(<ACLList />);
+        await waitForTable();
+        const search = screen.getByPlaceholderText("Search user…");
+
+        await user.click(createCheckboxOfFirstEntity());
+        await user.type(search, "nobody");
+
+        expect(screen.queryByRole("button", { name: "Update ACLs" })).not.toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: en.acl.restore })).not.toBeInTheDocument();
+
+        await user.clear(search);
+        await waitForTable();
+
+        expect(createCheckboxOfFirstEntity()).toBeChecked();
+        expect(screen.getByRole("button", { name: "Update ACLs" })).toBeEnabled();
+    });
+
     it("asks for restore confirmation in the current language", async () => {
         const user = userEvent.setup();
         const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);

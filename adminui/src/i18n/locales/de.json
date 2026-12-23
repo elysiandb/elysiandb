@@ -27,7 +27,8 @@
         "label": "Sprache"
     },
     "login": {
-        "submit": "Anmelden"
+        "submit": "Anmelden",
+        "logoutNotSaved": "Sie sind abgemeldet, aber der Server konnte dies nicht speichern. Sobald die Festplatte repariert ist, melden Sie sich vor dem Neustart des Servers erneut an oder ändern Sie Ihr Passwort."
     },
     "nav": {
         "toggle": "Navigation anzeigen",
@@ -92,7 +93,10 @@
         "roleChanged": "Rolle des Benutzers erfolgreich geändert",
         "roleChangeFailed": "Rolle des Benutzers konnte nicht geändert werden",
         "deleted": "Benutzer erfolgreich gelöscht",
-        "deleteFailed": "Benutzer konnte nicht gelöscht werden"
+        "deleteFailed": "Benutzer konnte nicht gelöscht werden",
+        "unmanageableAccount": "Dieses Konto kann nicht über die Oberfläche verwaltet werden: Es wurde nichts geändert. Beenden Sie ElysianDB und führen Sie dann „elysiandb change-password“ oder „elysiandb delete-user“ aus.",
+        "spacedAccount": "Dieses Konto kann nicht über die Oberfläche verwaltet werden: Es wurde nichts geändert. Beenden Sie ElysianDB, führen Sie dann „elysiandb change-password“ oder „elysiandb delete-user“ aus und setzen Sie den Namen in gerade Anführungszeichen (\").",
+        "ambiguousAccount": "Dieses Konto kann nicht über die Oberfläche verwaltet werden: Ein anderes Konto heißt wie sein kodierter Name, daher wurde nichts geändert. Beenden Sie ElysianDB und führen Sie dann „elysiandb change-password“ oder „elysiandb delete-user“ aus, oder rufen Sie die API mit jedem Zeichen des Namens kodiert auf, zum Beispiel PUT /api/security/user/{account}/password."
     },
     "acl": {
         "searchEntity": "Entität suchen…",
@@ -103,6 +107,8 @@
         "updateFailed": "ACLs für „{username}“ konnten nicht aktualisiert werden",
         "restored": "Standard-ACLs für „{username}“ wiederhergestellt",
         "restoreFailed": "Standard-ACLs für „{username}“ konnten nicht wiederhergestellt werden",
+        "refusedTypes": "Zugriffsrechte von „{username}“ für diese Typen nicht geändert: {types}. Die Oberfläche kann ihre Namen nicht verwalten. Die API dekodiert Typnamen nicht: Senden Sie PUT /api/acl/{account}/<type>, oder PUT /api/acl/{account}/<type>/default zum Wiederherstellen, mit <type> unverändert geschrieben. Ein Name, der . oder .. ist oder ein Leerzeichen, /, # oder ? enthält, kann nicht gesendet werden.",
+        "loadFailed": "ACLs für „{username}“ konnten nicht geladen werden",
         "overview": "Berechtigungsübersicht",
         "permissions": {
             "read": "Erlaubt das Lesen aller Datensätze der Entität.",

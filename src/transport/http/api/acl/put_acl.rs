@@ -3,10 +3,11 @@ use std::collections::BTreeMap;
 use crate::acl;
 use crate::engine;
 use crate::gocompat::json;
-use crate::httpd::{RequestCtx, STATUS_BAD_REQUEST, STATUS_FORBIDDEN, STATUS_OK};
+use crate::httpd::{RequestCtx, STATUS_BAD_REQUEST, STATUS_CONFLICT, STATUS_FORBIDDEN, STATUS_OK};
 use crate::json_struct;
 use crate::kv;
 use crate::security;
+use crate::transport::http::api::security::{error_body, unclaimed_name};
 use crate::transport::http::observe;
 
 pub(crate) const CORE_ENTITY_ERROR: &str = r#"{"error":"core entities have no ACL: users, ACLs and hooks are managed by admin users only"}"#;
@@ -50,10 +51,18 @@ pub fn update_acl_for_username_and_entity_controller(ctx: &mut RequestCtx) {
         }
     }
 
-    if acl::update_acl_entity_for_username(&entity, &username, perms).is_err() {
-        ctx.set_status_code(STATUS_BAD_REQUEST);
-        ctx.set_body_string(r#"{"error":"unable to update acl"}"#);
-        return;
+    match acl::update_selected_acl(&entity, &username, perms, unclaimed_name(ctx).as_deref()) {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => {
+            ctx.set_status_code(STATUS_BAD_REQUEST);
+            ctx.set_body_string(r#"{"error":"unable to update acl"}"#);
+            return;
+        }
+        Err(refusal) => {
+            ctx.set_status_code(STATUS_CONFLICT);
+            ctx.set_body(error_body(&refusal.message()));
+            return;
+        }
     }
 
     observe::audit(

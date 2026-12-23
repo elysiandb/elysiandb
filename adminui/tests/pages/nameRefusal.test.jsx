@@ -1,4 +1,4 @@
-import { act, renderHook, screen, within } from "@testing-library/react";
+import { act, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import EntityType from "../../src/components/entity/EntityType.jsx";
@@ -51,9 +51,13 @@ const sent = (fetchMock, method) => fetchMock.mock.calls
 const dropButton = () => screen.queryByRole("button", { name: "Drop Entity Type" });
 
 describe("the schema page", () => {
-    it("keeps the create window open for a name ending with a space", async () => {
+    it("creates the type without the space typed after its name", async () => {
         const user = userEvent.setup();
-        const fetchMock = mockApi({ "GET /api/entity/types": types("articles"), "GET /api/articles/schema": schema("articles") });
+        const fetchMock = mockApi({
+            "GET /api/entity/types": types("articles"),
+            "GET /api/articles/schema": schema("articles"),
+            "POST /api/book/create": schema("book"),
+        });
         const { container } = renderWithProviders(<EntityTypesList />);
         await screen.findByRole("button", { name: "Drop Entity Type" });
         await user.click(container.querySelector(".create-entity-type-button"));
@@ -62,9 +66,8 @@ describe("the schema page", () => {
         await user.type(within(dialog).getByPlaceholderText("Entity name"), "book ");
         await user.click(within(dialog).getByRole("button", { name: "Create" }));
 
-        expect(await screen.findByText(MESSAGE)).toBeInTheDocument();
-        expect(screen.getByRole("dialog")).toBeInTheDocument();
-        expect(sent(fetchMock, "POST")).toEqual([]);
+        await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+        expect(sent(fetchMock, "POST")).toEqual(["/api/book/create"]);
     });
 
     it("does not report a drop as done after a refusal", async () => {

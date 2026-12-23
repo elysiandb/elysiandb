@@ -1,5 +1,6 @@
 use crate::api;
 use crate::hook;
+use crate::httpd::has_http_prefix;
 
 use super::list::hooks_enabled;
 
@@ -63,8 +64,8 @@ fn request_line(raw: &[u8]) -> Option<(&[u8], &[u8])> {
 
 fn target_path(target: &[u8]) -> &[u8] {
     let mut uri = target;
-    if let Some(n) = uri.windows(2).position(|w| w == b"//")
-        && !uri[..n].contains(&b'/')
+    if has_http_prefix(uri)
+        && let Some(n) = uri.windows(2).position(|w| w == b"//")
     {
         let rest = &uri[n + 2..];
         uri = match rest.iter().position(|&c| matches!(c, b'/' | b'?' | b'#')) {
