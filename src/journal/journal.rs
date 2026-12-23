@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering}
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use super::check::{Document, Expected};
 use super::fs::{File, Fs};
 use super::record::{
     BATCH_MAGIC, Error, Location, Position, Record, SEGMENT_HEADER_SIZE, append_batch, batch_size,
@@ -977,7 +978,17 @@ impl Journal {
         Ok(f)
     }
 
-    pub fn read_value(&self, loc: Location) -> Result<Vec<u8>, BoxError> {
+    pub fn read_value(
+        &self,
+        loc: Location,
+        want: &Expected,
+    ) -> Result<Document<'static>, BoxError> {
+        let (wide, head) = want.widen(loc)?;
+
+        Ok(want.check(Cow::Owned(self.read_raw(wide)?), head, loc)?)
+    }
+
+    fn read_raw(&self, loc: Location) -> Result<Vec<u8>, BoxError> {
         let mut out = vec![0u8; loc.length as usize];
         if loc.length == 0 {
             return Ok(out);
@@ -1013,6 +1024,17 @@ impl Journal {
         &self,
         loc: Location,
         w: &'w mut ReadWindow,
+        want: &Expected,
+    ) -> Result<Document<'w>, BoxError> {
+        let (wide, head) = want.widen(loc)?;
+
+        Ok(want.check(self.read_window(wide, w)?, head, loc)?)
+    }
+
+    fn read_window<'w>(
+        &self,
+        loc: Location,
+        w: &'w mut ReadWindow,
     ) -> Result<Cow<'w, [u8]>, BoxError> {
         let end = (u64::from(loc.segment) << 32) | u64::from(loc.offset.wrapping_add(loc.length));
         if loc.length == 0
@@ -1020,7 +1042,7 @@ impl Journal {
             || end > self.flushed.load(Ordering::SeqCst)
             || self.degraded.load(Ordering::SeqCst)
         {
-            return self.read_value(loc).map(Cow::Owned);
+            return self.read_raw(loc).map(Cow::Owned);
         }
 
         if w.size == 0

@@ -506,10 +506,10 @@ impl Engine {
                 return Ok(d.clone());
             }
             let doc = match cur.slot_by_seq(seq) {
-                Some(s) => match self.warmed_doc(warmed.get(&seq), &s, cur.gen_) {
+                Some(s) => match self.warmed_doc(warmed.get(&seq), &s, &cur) {
                     Some(d) => d,
                     None => self
-                        .slot_bytes(&s)
+                        .slot_bytes(&ent.name, &cur, &s)
                         .and_then(|b| try_decode_doc(&b))
                         .map_err(|err| (s.id.clone(), err))?,
                 },

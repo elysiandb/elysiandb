@@ -130,6 +130,7 @@ pub enum Error {
         len: usize,
     },
     ShortRead(u32),
+    Damaged(u32),
     StillActive(u32),
     UnwrittenAtClose,
     UnknownKind {
@@ -164,6 +165,9 @@ impl fmt::Display for Error {
                 "journal: short write on segment {segment} ({n} of {len} bytes)"
             ),
             Error::ShortRead(segment) => write!(f, "journal: short read on segment {segment}"),
+            Error::Damaged(segment) => {
+                write!(f, "journal: damaged document on segment {segment}")
+            }
             Error::StillActive(segment) => {
                 write!(f, "journal: segment {segment} is still active")
             }

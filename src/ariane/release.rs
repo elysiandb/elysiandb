@@ -61,6 +61,7 @@ impl Engine {
 
     pub(crate) fn warm_values(&self) {
         for ent in self.all_entities() {
+            let root = ent.root.load_full();
             let mut batch: Vec<Slot> = Vec::new();
             let flush = |batch: &mut Vec<Slot>| {
                 crate::gocompat::sort::slice(batch, |a, b| {
@@ -73,12 +74,12 @@ impl Engine {
                     if self.closed.load(Ordering::SeqCst) {
                         return;
                     }
-                    let _ = self.slot_bytes(s);
+                    let _ = self.slot_bytes(&ent.name, &root, s);
                 }
                 batch.clear();
             };
 
-            ent.root.load().slots.ascend_at(0, |k, v| {
+            root.slots.ascend_at(0, |k, v| {
                 batch.push(decode_slot_value(key_seq(k), v));
                 if batch.len() >= WARM_BATCH {
                     flush(&mut batch);
