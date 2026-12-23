@@ -39,6 +39,7 @@ mod delete_requests;
 mod dir_sync;
 mod earlier_indexes;
 mod empty_names;
+mod empty_settings;
 mod entity_lock;
 mod expiring_keys;
 mod export_reads;

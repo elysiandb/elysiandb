@@ -148,7 +148,7 @@ Every key added after 0.2.4 is optional. Their defaults keep the 0.2.4 answers, 
 | **api.hooks.enabled**                | Enables JavaScript hooks (see Hooks below)                                        |
 | **api.hooks.timeoutMs**              | A hook script is stopped after this time. Default `2000`                              |
 | **api.hooks.requestBudgetMs**        | Total hook time allowed for one request; past it, the remaining hooks of the request are skipped and a warning is logged. `0` (default) means no budget |
-| **security.authentication.enabled**  | Enables authentication layer for all endpoints except `/health` and `/ready`          |
+| **security.authentication.enabled**  | Enables authentication layer for all endpoints except `/health` and `/ready`. Present but empty, it stops ElysianDB at startup |
 | **security.authentication.mode**     | Authentication mode: `basic`, `token` or `user`. Any other value, or no value, stops ElysianDB at startup |
 | **security.authentication.token**    | Instance token used in `token` mode                                                   |
 | **engine.name**                      | Storage engine: `internal`, the only one and the default. Any other value stops ElysianDB at startup |

@@ -437,9 +437,114 @@ pub fn load_config(path: &Path) -> Result<Config, LoadError> {
         warn_ignored_keys(path, &err);
     }
 
+    check_blank_security(path, &data, cfg.security.authentication.enabled)?;
+
     validate(&mut cfg)?;
 
     Ok(cfg)
+}
+
+const AUTHENTICATION_PATH: [&str; 3] = ["security", "authentication", "enabled"];
+
+#[derive(Default)]
+struct Seen {
+    depth: usize,
+    blank: bool,
+    next: Option<Box<Seen>>,
+}
+
+impl yaml::Target for Seen {
+    const EXPECTED: yaml::Expected = yaml::Expected::Any;
+
+    fn decode_scalar(&mut self, _scalar: &yaml::Scalar<'_>) -> yaml::Outcome {
+        self.blank = false;
+        yaml::Outcome::Accepted
+    }
+
+    fn decode_mapping(
+        &mut self,
+        d: &mut yaml::Decoder<'_>,
+        n: usize,
+        _null: bool,
+    ) -> Result<bool, yaml::Error> {
+        self.blank = false;
+        d.mapping_struct(n, self)
+    }
+
+    fn set_zero(&mut self) {
+        self.blank = true;
+        self.next = None;
+    }
+
+    fn to_value(&self) -> yaml::Value {
+        yaml::Value::Null
+    }
+}
+
+impl yaml::Fields for Seen {
+    const KEYS: &'static [&'static str] = &AUTHENTICATION_PATH;
+
+    fn decode_field(
+        &mut self,
+        d: &mut yaml::Decoder<'_>,
+        index: usize,
+        n: usize,
+    ) -> Result<bool, yaml::Error> {
+        if index != self.depth {
+            return Ok(true);
+        }
+        let depth = self.depth + 1;
+        let next = self.next.get_or_insert_with(|| {
+            Box::new(Seen {
+                depth,
+                ..Seen::default()
+            })
+        });
+        d.unmarshal(n, next.as_mut())
+    }
+}
+
+fn check_blank_security(path: &Path, data: &[u8], enabled: bool) -> Result<(), LoadError> {
+    let mut document = Seen::default();
+    yaml::unmarshal(data, &mut document).map_err(LoadError::Parse)?;
+    let Some(security) = document.next.as_deref() else {
+        return Ok(());
+    };
+    let authentication = security.next.as_deref();
+
+    let switch = authentication.and_then(|a| a.next.as_deref());
+    if switch.is_some_and(|s| s.blank) {
+        return invalid(
+            "security.authentication.enabled is empty: set it to true or false".to_string(),
+        );
+    }
+
+    if enabled {
+        return Ok(());
+    }
+
+    let message = if security.blank {
+        "security is empty: authentication is off, anyone who can reach this server can use it"
+    } else {
+        match authentication {
+            Some(a) if a.blank => {
+                "security.authentication is empty: authentication is off, anyone who can reach this server can use it"
+            }
+            Some(a) if a.next.is_none() => {
+                "security.authentication.enabled is missing: authentication is off, anyone who can reach this server can use it"
+            }
+            _ => return Ok(()),
+        }
+    };
+    log::warn(
+        message,
+        &[
+            ("component", Value::Str(b"boot")),
+            ("path", Value::Str(path.as_os_str().as_bytes())),
+        ],
+    );
+
+    Ok(())
 }
 
 fn warn_ignored_keys(path: &Path, err: &yaml::Error) {
