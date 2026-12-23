@@ -24,6 +24,7 @@ use crate::transport::http::api as http_api;
 use crate::transport::http::observe;
 
 use super::init::config;
+use super::restore_guard::refuse_during_restore;
 use super::tcp::{AddrError, go_addr, resolve_tcp_addr};
 
 pub(crate) const HTTP_LOG: Logger = log::for_component("http");
@@ -48,7 +49,7 @@ pub fn new_router() -> Router {
 
 pub fn new_http_handler(r: Router) -> Handler {
     observe::middleware(refuse_writes_without_disk(security::protect(
-        r.into_handler(),
+        refuse_during_restore(r.into_handler()),
     )))
 }
 

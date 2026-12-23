@@ -19,6 +19,7 @@ use elysiandb::httpd::{Handler, Server, ServerConfig, bind_tcp4};
 use elysiandb::schema::ValidationError;
 use elysiandb::security;
 use elysiandb::storage;
+use elysiandb::storage::restoring::{self, Phase};
 use elysiandb::transaction;
 
 use crate::tempdir::TempDir;
@@ -1993,6 +1994,405 @@ fn test_a_backup_a_commit_and_a_restore_at_once_do_not_block_each_other() {
     let late = transaction::commit_transaction(&waiting, b"owner").map_err(|e| e.to_string());
     assert_eq!(late, Err("transaction not found".to_string()));
     assert!(!has_item("waiting"));
+}
+
+const INCOMPLETE: &str = "the last restore did not finish, the data is not available";
+const WRITES: &str = "writes are still running, the data was not changed, run the restore again";
+
+const REFUSED: [(&str, &str); 19] = [
+    ("GET", "/api/items"),
+    ("GET", "/api/items/later"),
+    ("HEAD", "/api/items"),
+    ("GET", "/kv/k"),
+    ("GET", "/api/export"),
+    ("POST", "/api/query"),
+    ("POST", "/api/items"),
+    ("POST", "http://h/api/items"),
+    ("PUT", "/api/items/later"),
+    ("PUT", "/kv/k"),
+    ("DELETE", "/kv/k"),
+    ("DELETE", "/api/items/later"),
+    ("DELETE", "/api/items"),
+    ("POST", "/api/import"),
+    ("POST", "/api/tx/begin"),
+    ("POST", "/reset"),
+    ("POST", "/api/%72estore"),
+    ("POST", "/api/%71uery"),
+    ("DELETE", "/api/security/log1"),
+];
+
+struct Answer {
+    code: u16,
+    retry: String,
+    body: String,
+}
+
+fn served(
+    handler: &Handler,
+    method: &str,
+    uri: &str,
+    session: Option<&str>,
+    body: &[u8],
+) -> Answer {
+    let mut req = elysiandb::httpd::Request::new();
+    req.set_request_uri(uri);
+    req.header.set_method(method);
+    req.header.set_content_type(if uri == "/api/restore" {
+        "application/gzip"
+    } else {
+        "application/json"
+    });
+    if let Some(id) = session {
+        req.header.set_cookie(security::SESSION_COOKIE_NAME, id);
+    }
+    req.set_body(body);
+    let mut ctx = elysiandb::httpd::RequestCtx::new();
+    ctx.init(&req, "127.0.0.1:50000".parse().ok());
+    handler(&mut ctx);
+    Answer {
+        code: ctx.response.status_code(),
+        retry: String::from_utf8_lossy(ctx.response.header.peek("Retry-After")).into_owned(),
+        body: String::from_utf8_lossy(ctx.response.body()).into_owned(),
+    }
+}
+
+fn call(handler: &Handler, method: &str, uri: &str) -> Answer {
+    served(handler, method, uri, None, br#"{"id":"refused"}"#)
+}
+
+fn server_handler() -> Handler {
+    elysiandb::boot::new_http_handler(elysiandb::boot::new_router())
+}
+
+fn many_documents() {
+    for i in 0..DOCUMENTS {
+        let mut d = Map::from([
+            ("id".to_string(), Value::String(format!("d{i}"))),
+            ("body".to_string(), Value::String(noise(i))),
+        ]);
+        assert!(api::write_entity(b"items", &mut d).is_empty());
+    }
+}
+
+fn while_replacing(data: &[u8], folder: &Path, during: impl FnOnce()) {
+    thread::scope(|scope| {
+        let (reached_tx, reached_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let gated = GatedReader {
+            inner: Cursor::new(data.to_vec()),
+            marker: marker(folder),
+            reached: Some(reached_tx),
+            release: release_rx,
+        };
+        let restore = scope.spawn(move || backup::restore(gated).map_err(|e| e.to_string()));
+        reached_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the restore did not start");
+
+        let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(during));
+        let _ = release_tx.send(());
+        let restored = restore.join().expect("the restore panicked");
+        if let Err(panic) = checked {
+            std::panic::resume_unwind(panic);
+        }
+        restored.unwrap_or_else(|err| panic!("the restore failed: {err}"));
+    });
+}
+
+#[test]
+fn test_data_is_refused_after_a_restore_that_did_not_finish() {
+    let _s = crate::hook::setup_with(|cfg| cfg.api.hooks.enabled = false);
+    let fs = KeptMarkFs {
+        inner: Arc::new(elysiandb::durable::OsFs),
+        failing: Arc::new(AtomicBool::new(false)),
+    };
+    let before = storage::hooks();
+    let mut hooks = before.clone();
+    hooks.fs = Some(Arc::new(fs.clone()));
+    let _kept = KeptHooks(Some(before));
+    let _ = storage::close();
+    storage::set_hooks(hooks);
+    storage::load_db();
+    storage::load_json_db();
+    let (data, _, _) = archive_then_change();
+    let handler = server_handler();
+    assert_eq!(call(&handler, "GET", "/api/items/later").code, 200);
+
+    fs.failing.store(true, Ordering::SeqCst);
+    let failed = served(&handler, "POST", "/api/restore", None, &data);
+    fs.failing.store(false, Ordering::SeqCst);
+    assert_eq!(failed.code, 500, "{}", failed.body);
+    assert_eq!(restoring::phase(), Phase::Incomplete);
+
+    for (method, uri) in REFUSED {
+        let answer = call(&handler, method, uri);
+        assert_eq!(answer.code, 503, "{method} {uri}: {}", answer.body);
+        assert_eq!(answer.retry, "", "{method} {uri}");
+        assert!(
+            answer.body.contains(INCOMPLETE),
+            "{method} {uri}: {}",
+            answer.body
+        );
+    }
+    let answer = call(&handler, "GET", "/api/backup");
+    assert_eq!(answer.code, 503, "{}", answer.body);
+    assert!(answer.body.contains(UNFINISHED_BACKUP), "{}", answer.body);
+
+    assert_eq!(call(&handler, "GET", "/health").code, 200);
+    let refused = served(&handler, "POST", "/api/restore", None, b"not an archive");
+    assert_eq!(refused.code, 400, "{}", refused.body);
+    assert_eq!(restoring::phase(), Phase::Incomplete);
+
+    let _ = storage::close();
+    storage::load_db();
+    storage::load_json_db();
+    assert_eq!(restoring::phase(), Phase::Incomplete);
+    assert!(has_item("archived"), "a refusal erased the restored data");
+    assert!(!has_item("later"));
+    assert!(!has_item("refused"), "a refused write was applied");
+
+    let again = served(&handler, "POST", "/api/restore", None, &data);
+    assert_eq!(again.code, 200, "{}", again.body);
+    assert_eq!(restoring::phase(), Phase::Idle);
+    assert_eq!(call(&handler, "GET", "/api/items/archived").code, 200);
+    let written = call(&handler, "POST", "/api/items");
+    assert_eq!(written.code, 200, "{}", written.body);
+    assert_eq!(call(&handler, "GET", "/api/backup").code, 200);
+    let backups = TempDir::new();
+    let old = old_archive(backups.path());
+    backup::run_periodic(&backups.path().to_string_lossy(), 1);
+    let kept = names(backups.path());
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_ne!(kept[0], old, "the rotation did not resume");
+}
+
+#[test]
+fn test_data_is_refused_while_a_restore_replaces_it() {
+    let _s = crate::hook::setup_with(|cfg| cfg.api.hooks.enabled = false);
+    many_documents();
+    let (data, folder, _) = archive_then_change();
+    let handler = server_handler();
+
+    while_replacing(&data, &folder, || {
+        for (method, uri) in REFUSED.into_iter().chain([("GET", "/api/backup")]) {
+            let answer = call(&handler, method, uri);
+            assert_eq!(answer.code, 503, "{method} {uri}: {}", answer.body);
+            assert_eq!(answer.retry, "30", "{method} {uri}");
+            assert!(
+                answer.body.contains(RUNNING_BACKUP),
+                "{method} {uri}: {}",
+                answer.body
+            );
+        }
+        assert_eq!(call(&handler, "GET", "/health").code, 200);
+        let second = served(&handler, "POST", "/api/restore", None, &data);
+        assert_eq!(second.code, 409, "{}", second.body);
+    });
+
+    assert_eq!(call(&handler, "GET", "/api/items/archived").code, 200);
+    assert!(!has_item("refused"), "a refused write was applied");
+}
+
+struct WriteWait(Duration);
+
+impl WriteWait {
+    fn of(wait: Duration) -> WriteWait {
+        WriteWait(restoring::set_write_wait(wait))
+    }
+}
+
+impl Drop for WriteWait {
+    fn drop(&mut self) {
+        restoring::set_write_wait(self.0);
+    }
+}
+
+#[test]
+fn test_a_restore_gives_up_on_writes_that_do_not_finish() {
+    let _s = crate::hook::setup_with(|cfg| cfg.api.hooks.enabled = false);
+    let (data, folder, key) = archive_then_change();
+    let handler = server_handler();
+    let open = open_write("held");
+    let _wait = WriteWait::of(Duration::from_millis(200));
+    let write = restoring::enter_write().expect("no restore runs");
+
+    let refused = backup::restore(Cursor::new(data.clone()))
+        .map(|_| ())
+        .map_err(|e| e.to_string());
+    assert_eq!(refused, Err(WRITES.to_string()));
+    let over_http = served(&handler, "POST", "/api/restore", None, &data);
+    assert_eq!(over_http.code, 503, "{}", over_http.body);
+    assert_eq!(over_http.retry, "30");
+    assert!(over_http.body.contains(WRITES), "{}", over_http.body);
+    assert!(!marker(&folder).exists(), "the data was marked");
+    assert_eq!(restoring::phase(), Phase::Idle);
+    assert!(has_item("later"), "the data was changed");
+    assert_eq!(
+        std::fs::read(folder.join(security::KEY_FILENAME)).ok(),
+        Some(key)
+    );
+
+    drop(write);
+    let next = call(&handler, "POST", "/api/items");
+    assert_eq!(next.code, 200, "{}", next.body);
+    assert!(has_item("refused"), "the next write was not applied");
+    transaction::commit_transaction(&open, b"owner").unwrap_or_else(|err| panic!("{err}"));
+    assert!(has_item("held"));
+}
+
+#[test]
+fn test_a_restore_waits_for_the_writes_in_progress() {
+    let _s = crate::hook::setup_with(|cfg| cfg.api.hooks.enabled = false);
+    let (data, folder, _) = archive_then_change();
+    let write = restoring::enter_write().expect("no restore runs");
+
+    thread::scope(|scope| {
+        let restore =
+            scope.spawn(|| backup::restore(Cursor::new(data.clone())).map_err(|e| e.to_string()));
+        let started = Instant::now();
+        while restoring::phase() != Phase::Running {
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "the restore did not start"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        thread::sleep(Duration::from_millis(500));
+        let early = restore.is_finished() || marker(&folder).exists() || !has_item("later");
+        let refused = restoring::enter_write().map(|_| ()).err();
+        drop(write);
+        restore
+            .join()
+            .expect("the restore panicked")
+            .unwrap_or_else(|err| panic!("the restore failed: {err}"));
+
+        assert!(!early, "the data was replaced during a write");
+        assert_eq!(refused, Some(Phase::Running));
+    });
+
+    assert!(!has_item("later"));
+}
+
+#[test]
+fn test_a_read_that_spans_a_restore_is_refused() {
+    let _s = crate::hook::setup_with(|cfg| cfg.api.hooks.enabled = false);
+    let (data, _, _) = archive_then_change();
+    let inner: Handler = Arc::new(move |ctx: &mut elysiandb::httpd::RequestCtx| {
+        backup::restore(Cursor::new(data.clone())).unwrap_or_else(|err| panic!("{err}"));
+        ctx.set_status_code(200);
+        ctx.set_body_string("stale");
+    });
+    let handler = elysiandb::boot::refuse_during_restore(inner);
+
+    for (method, uri) in [("GET", "/api/items/later"), ("POST", "/api/query")] {
+        let answer = call(&handler, method, uri);
+        assert_eq!(answer.code, 503, "{method} {uri}: {}", answer.body);
+        assert_eq!(answer.retry, "30", "{method} {uri}");
+        assert!(answer.body.contains(RUNNING_BACKUP), "{}", answer.body);
+        assert!(!answer.body.contains("stale"), "{}", answer.body);
+    }
+    let answer = call(&handler, "GET", "/api/backup");
+    assert_eq!(answer.body, "stale");
+}
+
+#[test]
+fn test_an_export_started_before_a_restore_holds_the_data_from_before_it() {
+    let _s = crate::hook::setup_with(|cfg| cfg.api.hooks.enabled = false);
+    let (data, _, _) = archive_then_change();
+    let handler = server_handler();
+    let mut req = elysiandb::httpd::Request::new();
+    req.set_request_uri("/api/export");
+    req.header.set_method("GET");
+    let mut ctx = elysiandb::httpd::RequestCtx::new();
+    ctx.init(&req, None);
+    handler(&mut ctx);
+    assert_eq!(ctx.response.status_code(), 200);
+
+    backup::restore(Cursor::new(data)).unwrap_or_else(|err| panic!("{err}"));
+    let body = String::from_utf8_lossy(ctx.response.body()).into_owned();
+
+    assert!(
+        body.contains("archived") && body.contains("later"),
+        "{body}"
+    );
+}
+
+#[test]
+fn test_a_write_that_panics_does_not_hold_the_next_restore() {
+    let _s = crate::hook::setup_with(|cfg| cfg.api.hooks.enabled = false);
+    let (data, _, _) = archive_then_change();
+    let inner: Handler = Arc::new(|ctx: &mut elysiandb::httpd::RequestCtx| {
+        assert!(ctx.is_get(), "the write handler panics");
+    });
+    let handler = elysiandb::boot::refuse_during_restore(inner);
+    let _wait = WriteWait::of(Duration::from_millis(200));
+
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        call(&handler, "POST", "/api/items");
+    }));
+    assert!(panicked.is_err());
+
+    backup::restore(Cursor::new(data)).unwrap_or_else(|err| panic!("{err}"));
+}
+
+#[test]
+fn test_a_restore_does_not_wait_for_writes_while_the_server_stops() {
+    let _s = crate::hook::setup_with(|cfg| cfg.api.hooks.enabled = false);
+    let (_, folder, _) = archive_then_change();
+    let write = restoring::enter_write().expect("no restore runs");
+    let running = restoring::begin(folder);
+
+    let started = Instant::now();
+    assert!(!running.wait_for_writes(|| true));
+    assert!(started.elapsed() < Duration::from_secs(10));
+    drop(write);
+    assert!(!running.wait_for_writes(|| true));
+    assert!(running.wait_for_writes(|| false));
+}
+
+#[test]
+fn test_the_session_is_still_read_after_a_restore_that_did_not_finish() {
+    let _s = crate::hook::setup_with(|cfg| {
+        cfg.api.hooks.enabled = false;
+        cfg.security.authentication.enabled = true;
+        cfg.security.authentication.mode = "user".to_string();
+    });
+    let (data, folder, _) = archive_then_change();
+    let handler = server_handler();
+    let session = security::create_session(
+        security::DEFAULT_ADMIN_USERNAME.as_bytes(),
+        security::Role::admin(),
+        Duration::from_secs(3600),
+    )
+    .unwrap_or_else(|err| panic!("{err}"));
+    block_the_key(&folder);
+    backup::restore(Cursor::new(data)).expect_err("the restore did not fail");
+    assert_eq!(restoring::phase(), Phase::Incomplete);
+
+    let me = served(&handler, "GET", "/api/security/me", Some(&session.id), b"");
+    assert_eq!(me.code, 200, "{}", me.body);
+    let read = served(&handler, "GET", "/api/items", Some(&session.id), b"");
+    assert_eq!(read.code, 503, "{}", read.body);
+    unblock_the_key(&folder);
+}
+
+#[test]
+fn test_a_late_refusal_drops_an_earlier_retry_delay() {
+    let _s = crate::hook::setup_with(|cfg| cfg.api.hooks.enabled = false);
+    let (data, folder, _) = archive_then_change();
+    block_the_key(&folder);
+    let inner: Handler = Arc::new(move |ctx: &mut elysiandb::httpd::RequestCtx| {
+        ctx.response.header.set("Retry-After", "1");
+        backup::restore(Cursor::new(data.clone())).expect_err("the restore did not fail");
+    });
+    let handler = elysiandb::boot::refuse_during_restore(inner);
+
+    let answer = call(&handler, "GET", "/api/items/later");
+
+    assert_eq!(answer.code, 503, "{}", answer.body);
+    assert_eq!(answer.retry, "", "{}", answer.body);
+    assert!(answer.body.contains(INCOMPLETE), "{}", answer.body);
+    unblock_the_key(&folder);
 }
 
 fn with_half_zeroed_key(archive: &[u8]) -> Vec<u8> {

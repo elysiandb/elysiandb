@@ -652,7 +652,13 @@ If the data cannot be written once the restore has started (a full disk), the an
 
 Only one restore runs at a time. A `POST /api/restore` sent while another one is running is answered `409` with `a restore is already running` and changes nothing. While a restore replaces the data, `GET /api/backup` is answered `503` with `{"error":"a restore is running"}` and `Retry-After: 30`, and no periodic backup is made. A backup started before the restore goes on and holds the data from before it. A restore discards the open transactions: committing one afterwards answers `400` with `{"error":"transaction not found"}`.
 
-Stop the clients that write to ElysianDB during a restore: their writes would be lost or mixed with the restored data.
+Requests are served while the archive is checked. A restore then waits up to 30 seconds for the writes in progress, and refuses new ones meanwhile. Reads are refused too during this wait. If they do not finish in time, the data is not changed, the answer is `503` with `{"error":"writes are still running, the data was not changed, run the restore again"}` and `Retry-After: 30`, and requests are served again, unless an earlier restore did not finish: run the restore again.
+
+While a restore replaces the data, every request under `/api/` and `/kv/`, and `POST /reset`, is answered `503` with `{"error":"a restore is running"}` and `Retry-After: 30`, and no periodic backup is made. A read that began before the restore can get this answer too. `POST /api/restore` keeps its `409`. Login, logout and `GET /api/security/me` are not refused either. `/health` and `/ready` answer as usual. In `basic` and `user` modes the accounts are erased and replaced meanwhile, so the routes that need a login, `POST /api/restore` included, can answer `401`.
+
+After a restore that did not finish, the same requests are still refused, with `{"error":"the last restore did not finish, the data is not available"}` and no `Retry-After`, until a restore succeeds. `POST /api/restore`, login, logout and `GET /api/security/me` stay open. Without authentication and in `token` mode, run the restore again through the API. In `basic` and `user` modes, the accounts may have been erased: stop the server, run `elysiandb restore <file>`, then start it again. If the accounts of the archive are back, an administrator can log in and run the restore over HTTP. While the disk is full or failing, a write can be answered `507` `{"error":"disk full"}` or `503` `{"error":"storage write failed"}` instead, with `Retry-After: 30`. `GET /api/backup` keeps its own message, given above.
+
+Stop the clients that write to ElysianDB before a restore: the writes made while the archive is checked are lost when the data is replaced.
 
 ### Documents that cannot be read
 

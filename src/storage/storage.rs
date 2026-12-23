@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::error::Error as StdError;
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock, mpsc};
 use std::time::{Duration, Instant};
@@ -340,6 +340,8 @@ pub fn open(mode: OpenMode) -> Result<(), BoxError> {
         }
         CURRENT.store(None);
     }
+
+    super::restoring::follow_mark(Path::new(&current_config().store.folder));
 
     let e = ariane::open(options(&current_config(), mode))?;
 

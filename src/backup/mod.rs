@@ -10,8 +10,8 @@ pub use archive::{
     FORMAT, FORMAT_VERSION, INCOMPLETE_FORMAT_VERSION, IncompleteRestoreError, KEY_PATH,
     KV_ENCODING_BASE64, KV_PATH, KvEntry, MANIFEST_PATH, Manifest, NonTextKeysError,
     ReadStoppedError, RestoreRunningError, SUPPORTED_FORMAT_VERSION, UnfinishedRestoreError,
-    UnreadableDocumentsError, UnreadableMarkError, documents_per_entity, documents_total,
-    entity_path, file_name, incomplete_file_name, schema_path, shown_entity,
+    UnreadableDocumentsError, UnreadableMarkError, WritesRunningError, documents_per_entity,
+    documents_total, entity_path, file_name, incomplete_file_name, schema_path, shown_entity,
 };
 pub use create::{
     Options, Source, create, prepare, write_file, write_file_skipping_unreadable,

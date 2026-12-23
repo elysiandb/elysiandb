@@ -293,6 +293,17 @@ impl fmt::Display for RestoreRunningError {
 impl StdError for RestoreRunningError {}
 
 #[derive(Debug)]
+pub struct WritesRunningError;
+
+impl fmt::Display for WritesRunningError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("writes are still running, the data was not changed, run the restore again")
+    }
+}
+
+impl StdError for WritesRunningError {}
+
+#[derive(Debug)]
 pub struct UnreadableMarkError {
     pub err: BoxError,
 }

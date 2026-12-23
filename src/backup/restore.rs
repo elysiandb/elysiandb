@@ -11,6 +11,7 @@ use crate::api;
 use crate::archive::gzip;
 use crate::archive::tar::{self, TYPE_REG};
 use crate::ariane::{self, decode_map, limited_document_refs};
+use crate::boot;
 use crate::cache;
 use crate::configuration::Config;
 use crate::crypto::sha256::{self, Digest};
@@ -30,6 +31,7 @@ use crate::log;
 use crate::schema::SCHEMA_ENTITY;
 use crate::security::{self, Role};
 use crate::storage;
+use crate::storage::restoring;
 use crate::sync::{RwLock, RwLockReadGuard};
 use crate::transaction;
 
@@ -37,8 +39,8 @@ use super::archive::{
     AdminMissingError, ArchiveError, BackupRefusedError, EntityManifest, FORMAT, FORMAT_VERSION,
     INCOMPLETE_FORMAT_VERSION, IncompleteRestoreError, KEY_PATH, KV_ENCODING_BASE64, KV_PATH,
     KvEntry, MANIFEST_PATH, Manifest, RestoreRunningError, SUPPORTED_FORMAT_VERSION,
-    UnfinishedRestoreError, UnreadableMarkError, entity_path, hex, invalid_archive, json_text,
-    quote, schema_path, text, value_text,
+    UnfinishedRestoreError, UnreadableMarkError, WritesRunningError, entity_path, hex,
+    invalid_archive, json_text, quote, schema_path, text, value_text,
 };
 use super::create::{contains, create_temp, simple_document_id};
 
@@ -453,6 +455,11 @@ fn replace<R: Read + Seek + Send>(mut src: R, manifest: &Manifest) -> Result<Rep
 
     let key = read_key(&mut archive.tr)?;
 
+    let running = restoring::begin(store_folder());
+    if !running.wait_for_writes(boot::stopping) {
+        return Err(Box::new(WritesRunningError));
+    }
+
     {
         let _gate = GATE.write();
         mark_restoring()?;
@@ -600,7 +607,6 @@ fn restore_keys<R: Read>(
     Ok(())
 }
 
-const RESTORING_MARKER: &str = "RESTORING";
 const RESTORE_KEY_BATCH: usize = 1000;
 const RESTORE_KEY_BATCH_BYTES: usize = 8 << 20;
 const UPLOAD_PREFIX: &str = ".restore-upload-";
@@ -617,7 +623,7 @@ fn store_folder() -> PathBuf {
 }
 
 fn restoring_path() -> PathBuf {
-    filepath::join(&store_folder(), RESTORING_MARKER)
+    filepath::join(&store_folder(), restoring::MARKER)
 }
 
 fn mark_restoring() -> Result<(), BoxError> {
@@ -628,7 +634,7 @@ fn mark_restoring() -> Result<(), BoxError> {
     let marked = files
         .read_dir(&folder)?
         .iter()
-        .any(|e| e.name() == RESTORING_MARKER);
+        .any(|e| e.name() == restoring::MARKER);
     let stamp = format!("{}\n", Time::now().utc().format(RFC3339));
     if let Err(err) =
         durable::write_file_atomic(&*files, &restoring_path(), |w| w.write(stamp.as_bytes()))

@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::backup::{
     self, AdminMissingError, ArchiveError, IncompleteRestoreError, RestoreRunningError,
+    WritesRunningError,
 };
 use crate::durable::FsError;
 use crate::globals;
@@ -16,7 +17,7 @@ use crate::gocompat::strconv;
 use crate::httpd::{
     BufReader, ChunkedReader, Handler, HijackConn, MultipartReader, RequestConfig, RequestCtx,
     RequestHeader, STATUS_BAD_REQUEST, STATUS_CONFLICT, STATUS_INTERNAL_SERVER_ERROR, STATUS_OK,
-    is_chunked_error,
+    STATUS_SERVICE_UNAVAILABLE, is_chunked_error,
 };
 use crate::kv;
 use crate::log;
@@ -144,6 +145,12 @@ fn run_restore<R: Read + Seek + Send>(ctx: &mut RequestCtx, src: R) {
             let message = err.to_string();
             if chain_has::<RestoreRunningError>(err.as_ref()) {
                 refuse_overlapping(ctx);
+                return;
+            }
+            if chain_has::<WritesRunningError>(err.as_ref()) {
+                observe::audit(ctx, "restore rejected", kv!["reason" => message]);
+                ctx.response.header.set("Retry-After", "30");
+                send_restore_error(ctx, STATUS_SERVICE_UNAVAILABLE, message.as_bytes());
                 return;
             }
             if chain_has::<AdminMissingError>(err.as_ref()) {
