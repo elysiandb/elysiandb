@@ -108,12 +108,11 @@ fn document_bytes(docs: &[Doc]) -> Result<DocumentParts, BoxError> {
     let mut parts = Vec::with_capacity(docs.len());
     let mut size = 2;
     for d in docs {
-        let Some(b) = api::stored_bytes(d)? else {
-            continue;
-        };
-        if b.is_empty() && d.id().is_empty() {
+        let b = api::stored_bytes(d)?;
+        if b.as_ref().is_none_or(|b| b.is_empty()) && d.id().is_empty() {
             continue;
         }
+        let b = b.unwrap_or_else(|| Arc::from(b"null".as_slice()));
         size += b.len() + 1;
         parts.push(b);
     }
