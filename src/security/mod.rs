@@ -20,7 +20,9 @@ use crate::globals;
 use crate::gocompat::utf8;
 
 pub use actor::actor;
-pub use admin_account::{AdminAccount, change_password_offline, check_admin_account};
+pub use admin_account::{
+    AdminAccount, admin_account, change_password_offline, check_admin_account,
+};
 pub use authentication::{
     authenticate, authenticate_admin, authenticate_credentials, authentication_is_enabled,
     basic_authentication_is_enabled, credentials_are_required, mark_authenticated, register,

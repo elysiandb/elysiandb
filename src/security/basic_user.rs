@@ -21,7 +21,7 @@ use crate::log;
 use crate::storage;
 use crate::sync::RwLock;
 
-use super::admin_account::{AdminAccount, check_admin_account};
+use super::admin_account::{AdminAccount, admin_account, check_admin_account};
 use super::authentication::{basic_authentication_is_enabled, user_authentication_is_enabled};
 use super::login::authenticate_user_from;
 use super::login_source::login_source_from_request;
@@ -337,6 +337,10 @@ impl BasicHashedUser {
 }
 
 pub fn init_admin_user_if_not_exists() -> Result<(), SecurityError> {
+    if admin_account()? == AdminAccount::Readable {
+        return Ok(());
+    }
+
     let stored = check_admin_account()?;
     if stored == AdminAccount::Readable {
         return Ok(());

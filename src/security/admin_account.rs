@@ -21,6 +21,11 @@ pub enum AdminAccount {
 
 pub fn check_admin_account() -> Result<AdminAccount, SecurityError> {
     engine::read_document_pages(USER_ENTITY.as_bytes()).map_err(SecurityError::AdminUnreadable)?;
+
+    admin_account()
+}
+
+pub fn admin_account() -> Result<AdminAccount, SecurityError> {
     let stored =
         engine::read_stored_document(USER_ENTITY.as_bytes(), DEFAULT_ADMIN_USERNAME.as_bytes());
 

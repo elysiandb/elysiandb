@@ -1,5 +1,5 @@
 use crate::log::{self, ToValue};
-use crate::security::{self, SecurityError};
+use crate::security::{self, AdminAccount, SecurityError};
 
 const DAMAGED: &str = "the admin account is damaged";
 const UNREADABLE: &str = "cannot read the accounts";
@@ -9,13 +9,25 @@ pub fn refuse_damaged_admin(repairing: bool) {
     match security::check_admin_account() {
         Ok(_) => {}
         Err(SecurityError::AdminDamaged(_)) if repairing => {}
-        Err(err) => report(&err),
+        Err(err) => report(&err, true),
     }
+}
+
+pub(super) fn refuse_damaged_admin_at_server_start() {
+    if let Err(err) = security::check_admin_account() {
+        report(&err, !only_other_accounts_are_unreadable(&err));
+    }
+}
+
+fn only_other_accounts_are_unreadable(err: &SecurityError) -> bool {
+    matches!(err, SecurityError::AdminUnreadable(_))
+        && security::basic_authentication_is_enabled()
+        && matches!(security::admin_account(), Ok(AdminAccount::Readable))
 }
 
 pub fn refuse_unreadable_admin(err: &SecurityError) {
     if passwords_are_used() {
-        report(err);
+        report(err, true);
     }
 }
 
@@ -23,7 +35,7 @@ fn passwords_are_used() -> bool {
     security::basic_authentication_is_enabled() || security::user_authentication_is_enabled()
 }
 
-fn report(err: &SecurityError) {
+fn report(err: &SecurityError, stops: bool) {
     let used = passwords_are_used();
     let (message, cause, hint) = match err {
         SecurityError::AdminDamaged(cause) if used => (
@@ -53,7 +65,7 @@ fn report(err: &SecurityError) {
     }
     fields.push(("hint", hint.to_value()));
 
-    if used {
+    if used && stops {
         log::fatal(message, &fields);
     }
     log::error(message, &fields);

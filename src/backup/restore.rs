@@ -618,7 +618,9 @@ fn finish_restore(skipped: &[EntityManifest]) -> Result<Vec<(String, String)>, B
     }
 
     if passwords_are_used() {
-        match security::init_admin_user_if_not_exists() {
+        match security::check_admin_account()
+            .and_then(|_| security::init_admin_user_if_not_exists())
+        {
             Err(security::SecurityError::AdminDamaged(cause)) => log::error(
                 "the admin account is damaged",
                 kv![

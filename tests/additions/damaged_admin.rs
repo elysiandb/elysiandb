@@ -1,4 +1,4 @@
-use std::io::Cursor;
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -12,6 +12,7 @@ use elysiandb::backup;
 use elysiandb::boot;
 use elysiandb::configuration::Config;
 use elysiandb::globals;
+use elysiandb::gocompat::base64::STD_ENCODING;
 use elysiandb::gocompat::json::{Map, Value};
 use elysiandb::log;
 use elysiandb::security::{self, AdminAccount, BasicUser, Role, SecurityError};
@@ -22,7 +23,7 @@ use crate::missing_admin::Captured;
 use crate::page_sync::FailingSyncFs;
 use crate::process::{Server, binary, spawn};
 use crate::pty;
-use crate::repair_pages::{Level, copy_folder, damage, pages_of};
+use crate::repair_pages::{Level, copy_folder, damage, folder_state, pages_of};
 use crate::restore::{free_port, run_binary_with};
 use crate::tempdir::TempDir;
 
@@ -41,12 +42,16 @@ const DAMAGED_RECORDS: [&[u8]; 4] = [
 ];
 
 fn open(folder: &Path) {
+    open_in(folder, "user");
+}
+
+fn open_in(folder: &Path, mode: &str) {
     let _ = storage::close();
     let mut cfg = Config::default();
     cfg.store.folder = folder.to_string_lossy().into_owned();
     cfg.store.shards = 4;
     cfg.security.authentication.enabled = true;
-    cfg.security.authentication.mode = "user".to_string();
+    cfg.security.authentication.mode = mode.to_string();
     globals::set_config(Some(Arc::new(cfg)));
     storage::load_db();
     storage::load_json_db();
@@ -322,6 +327,294 @@ fn test_a_damaged_page_of_the_accounts_is_reported() {
     let (code, text) = run_binary_with(&path, &[], PASSWORD, "");
     assert_eq!(code, Some(1), "{text}");
     assert!(text.contains("cannot read the accounts"), "{text}");
+}
+
+fn folder_with_readers(dir: &Path, keep_admin: bool) -> PathBuf {
+    let folder = healthy_folder(dir);
+    open(&folder);
+    let hash = security::authenticate_user(b"admin", PASSWORD.as_bytes())
+        .expect("log in")
+        .password;
+    let e = storage::engine().expect("the storage engine is not open");
+    e.update(|tx| {
+        for i in 0..2000 {
+            let id = format!("reader-{i:05}");
+            let account =
+                format!(r#"{{"id":"{id}","username":"{id}","password":"{hash}","role":"admin"}}"#);
+            tx.put_bytes(ACCOUNTS, id.as_bytes(), account.into_bytes(), None)?;
+        }
+        if !keep_admin {
+            tx.delete(ACCOUNTS, b"admin");
+        }
+        Ok(())
+    })
+    .unwrap_or_else(|err| panic!("the write failed: {err}"));
+    drop(e);
+    close();
+
+    folder
+}
+
+fn damage_the_last_page_of_accounts(folder: &Path) {
+    let accounts = String::from_utf8_lossy(ACCOUNTS);
+    let leaves = pages_of(folder, &accounts, "documents", Level::Leaf);
+    assert!(leaves.len() > 1, "all the accounts are in one page");
+    damage(folder, leaves.first().expect("a leaf page"));
+}
+
+fn folder_with_a_damaged_page_of_readers(dir: &Path, keep_admin: bool) -> PathBuf {
+    let folder = folder_with_readers(dir, keep_admin);
+    damage_the_last_page_of_accounts(&folder);
+
+    folder
+}
+
+fn limit_memory(config: &Path) {
+    let limited = std::fs::read_to_string(config)
+        .expect("read the configuration")
+        .replace("  shards: 4\n", "  shards: 4\n  memory: { limitMB: 256 }\n");
+    std::fs::write(config, limited).expect("write the configuration");
+}
+
+fn basic_status(server: &Server, username: &str) -> Option<u16> {
+    let credentials = STD_ENCODING.encode_to_string(format!("{username}:{PASSWORD}").as_bytes());
+    let header = format!("Basic {credentials}");
+    server
+        .client
+        .request(
+            "GET",
+            "/config",
+            &[("Authorization", header.as_str())],
+            b"",
+            usize::MAX,
+        )
+        .ok()
+        .map(|answer| answer.status)
+}
+
+fn command_on_terminal(
+    config: &Path,
+    command: &str,
+    answers: &[(&str, &str)],
+) -> (Option<i32>, String) {
+    let mut term = pty::open();
+    let (input, output, errors) = (term.slave_copy(), term.slave_copy(), term.slave());
+    let mut child = Command::new(binary())
+        .arg("--config")
+        .arg(config)
+        .arg(command)
+        .env_remove("ELYSIANDB_ADMIN_PASSWORD")
+        .stdin(Stdio::from(input))
+        .stdout(Stdio::from(output))
+        .stderr(Stdio::from(errors))
+        .spawn()
+        .expect("start the command");
+
+    for (prompt, answer) in answers {
+        if !term.wait_for(prompt.as_bytes()) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        term.type_text(format!("{answer}\n").as_bytes());
+    }
+
+    term.drain();
+    let status = child.wait().expect("wait for the command");
+    (
+        status.code(),
+        String::from_utf8_lossy(&term.seen).into_owned(),
+    )
+}
+
+#[test]
+fn test_a_damaged_page_of_other_accounts_does_not_stop_a_basic_server() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let folder = folder_with_a_damaged_page_of_readers(dir.path(), true);
+    let (path, port) = config(dir.path(), &folder, "basic");
+    limit_memory(&path);
+
+    let server = spawn(&binary(), &path, port, &folder, None);
+    let log = server.log.string();
+    assert!(
+        log.contains("level=ERROR msg=\"cannot read the accounts\""),
+        "{log}"
+    );
+    assert!(
+        !log.contains("accounts are not used in this authentication mode"),
+        "{log}"
+    );
+    assert_eq!(basic_status(&server, "admin"), Some(200));
+    assert_eq!(basic_status(&server, "reader-00000"), Some(200));
+    assert_ne!(basic_status(&server, "reader-01999"), Some(200));
+    assert_eq!(basic_status(&server, "admin"), Some(200));
+    server.terminate();
+
+    let hooks = storage::hooks();
+    let mut on_demand = hooks.clone();
+    on_demand.value_cache_bytes = Some(Arc::new(|_: &Config| 1));
+    storage::set_hooks(on_demand);
+    open(&folder);
+    let account = api::read_stored_document(ACCOUNTS, b"reader-01999");
+    let accounts = storage::engine().map(|e| e.snapshot(ACCOUNTS).len());
+    let _ = storage::close();
+    storage::set_hooks(hooks);
+    assert!(matches!(account, api::StoredDocument::ReadFailed(_)));
+    assert_eq!(accounts, Some(2001));
+}
+
+#[test]
+fn test_a_missing_admin_is_not_created_beside_a_damaged_page() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let folder = folder_with_a_damaged_page_of_readers(dir.path(), false);
+    let (path, _) = config(dir.path(), &folder, "basic");
+    limit_memory(&path);
+    let before = folder_state(&folder);
+
+    for password in ["", PASSWORD] {
+        let (code, text) = run_binary_with(&path, &[], password, "");
+        assert_eq!(code, Some(1), "{password:?}: {text}");
+        assert!(text.contains("cannot read the accounts"), "{text}");
+        assert!(folder_state(&folder) == before, "{password:?}");
+    }
+}
+
+#[test]
+fn test_account_commands_refuse_a_damaged_page_in_basic_mode() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let folder = folder_with_a_damaged_page_of_readers(dir.path(), true);
+    let (path, port) = config(dir.path(), &folder, "basic");
+    limit_memory(&path);
+    let before = folder_state(&folder);
+    let new_password = String::from_utf8_lossy(NEW_PASSWORD).into_owned();
+    let created = |name: &'static str| {
+        [
+            ("Enter new username: ", name),
+            ("Choice: ", "2"),
+            ("Enter new password: ", new_password.as_str()),
+            ("Re-enter new password: ", new_password.as_str()),
+        ]
+    };
+    let (newcomer, hidden) = (created("newcomer"), created("reader-01999"));
+    let deleted = [("Enter username to delete: ", "reader-00000")];
+    let changed = [
+        ("Enter username: ", "admin"),
+        ("Enter new password: ", new_password.as_str()),
+        ("Re-enter new password: ", new_password.as_str()),
+    ];
+
+    for (command, answers) in [
+        ("create-user", &newcomer[..]),
+        ("create-user", &hidden[..]),
+        ("delete-user", &deleted[..]),
+        ("change-password", &changed[..]),
+    ] {
+        let (code, text) = command_on_terminal(&path, command, answers);
+        assert_eq!(code, Some(1), "{command}: {text}");
+        assert!(
+            text.contains("cannot read the accounts"),
+            "{command}: {text}"
+        );
+        assert!(folder_state(&folder) == before, "{command}");
+    }
+
+    let server = spawn(&binary(), &path, port, &folder, None);
+    assert_eq!(basic_status(&server, "admin"), Some(200));
+    server.terminate();
+}
+
+fn archive_with_readers_and_keys(dir: &Path) -> Vec<u8> {
+    let source = folder_with_readers(dir, true);
+    open(&source);
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    for i in 0..64 {
+        let value: Vec<u8> = (0..4096)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 32) as u8
+            })
+            .collect();
+        storage::put_key_value(format!("noise-{i:02}").as_bytes(), &value)
+            .unwrap_or_else(|err| panic!("the write failed: {err}"));
+    }
+    close();
+
+    let (path, _) = config(dir, &source, "token");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).expect("create the output folder");
+    let target = out.to_string_lossy().into_owned();
+    let (code, text) = run_binary_with(&path, &["backup", "--output", &target], "", "");
+    assert_eq!(code, Some(0), "{text}");
+    let archive = std::fs::read_dir(&out)
+        .expect("read the output folder")
+        .flatten()
+        .next()
+        .expect("no archive")
+        .path();
+
+    std::fs::read(archive).expect("read the archive")
+}
+
+struct DamagingArchive {
+    data: Cursor<Vec<u8>>,
+    folder: PathBuf,
+    damaged: bool,
+}
+
+impl Read for DamagingArchive {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let restored = storage::engine().is_some_and(|e| e.snapshot(ACCOUNTS).len() == 2001);
+        if restored && !self.damaged {
+            storage::checkpoint().unwrap_or_else(|err| panic!("the checkpoint failed: {err}"));
+            damage_the_last_page_of_accounts(&self.folder);
+            self.damaged = true;
+        }
+
+        let limit = buf.len().min(512);
+        self.data.read(&mut buf[..limit])
+    }
+}
+
+impl Seek for DamagingArchive {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        self.data.seek(to)
+    }
+}
+
+#[test]
+fn test_a_restore_reports_a_damaged_page_of_other_accounts() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let data = archive_with_readers_and_keys(dir.path());
+
+    for mode in ["basic", "user"] {
+        let folder = dir.path().join(format!("restored-{mode}"));
+        let hooks = storage::hooks();
+        let mut on_demand = hooks.clone();
+        on_demand.value_cache_bytes = Some(Arc::new(|_: &Config| 1));
+        on_demand.page_cache_bytes = Some(Arc::new(|_: &Config| 1));
+        storage::set_hooks(on_demand);
+        open_in(&folder, mode);
+        let mut archive = DamagingArchive {
+            data: Cursor::new(data.clone()),
+            folder,
+            damaged: false,
+        };
+        let restored = backup::restore(&mut archive);
+        let _ = storage::close();
+        storage::set_hooks(hooks);
+
+        assert!(archive.damaged, "{mode}: no page was damaged");
+        let err = match restored {
+            Ok(_) => panic!("{mode}: the restore did not stop"),
+            Err(err) => err.to_string(),
+        };
+        assert!(err.contains("cannot read the accounts"), "{mode}: {err}");
+    }
 }
 
 #[test]

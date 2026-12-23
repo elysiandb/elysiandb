@@ -151,7 +151,7 @@ pub(crate) fn copy_folder(from: &Path, to: &Path) {
     }
 }
 
-fn folder_state(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+pub(crate) fn folder_state(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut out = BTreeMap::new();
     let mut todo = vec![dir.to_path_buf()];
     while let Some(d) = todo.pop() {
