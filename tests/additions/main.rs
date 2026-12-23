@@ -96,6 +96,7 @@ mod tcp_routing;
 mod together;
 mod transactions;
 mod type_creation;
+mod type_removal;
 mod unknown_records;
 mod unlisted_entities;
 mod unreadable_accounts;
