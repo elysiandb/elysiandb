@@ -138,7 +138,7 @@ fn request(row: &Value) -> RequestCtx {
     let mut req = Request::new();
     req.set_request_uri(str_field(row, "path"));
     req.header.set_method(str_field(row, "method"));
-    req.header.set_host("h");
+    req.header.set_host("localhost");
     if let Some(headers) = row.get("request_headers").and_then(Value::as_array) {
         for h in headers {
             let h = h.as_str().expect("header");

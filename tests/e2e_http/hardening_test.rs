@@ -78,7 +78,7 @@ fn trusted_proxy_forwards_the_client_address() {
     let configure = |cfg: &mut Config| {
         cfg.server.http.trusted_proxies = vec!["10.0.0.0/8".to_string()].into();
     };
-    let s = start_api_server(Some(&configure));
+    let mut s = start_api_server(Some(&configure));
 
     let mut proxy = s.from("10.0.0.5");
     proxy.must_do(
@@ -89,8 +89,15 @@ fn trusted_proxy_forwards_the_client_address() {
         &["X-Forwarded-For", "127.0.0.1, 203.0.113.30"],
     );
     proxy.headers.set("X-Forwarded-For", "127.0.0.1");
-    proxy.login("admin", "admin");
     proxy.must_do(
+        401,
+        "POST",
+        "/api/security/login",
+        r#"{"username":"admin","password":"admin"}"#,
+        &[],
+    );
+    s.login("admin", "admin");
+    s.must_do(
         200,
         "PUT",
         "/api/security/user/admin/password",
@@ -323,14 +330,19 @@ fn cross_origin_writes_are_rejected() {
         "POST",
         "/api/book",
         r#"{"title":"x"}"#,
-        &["Sec-Fetch-Site", "same-origin", "Origin", "http://test"],
+        &[
+            "Sec-Fetch-Site",
+            "same-origin",
+            "Origin",
+            "http://localhost",
+        ],
     );
     s.must_do(
         200,
         "POST",
         "/api/book",
         r#"{"title":"x"}"#,
-        &["Origin", "http://test"],
+        &["Origin", "http://localhost"],
     );
     s.must_do(200, "POST", "/api/book", r#"{"title":"x"}"#, &[]);
     s.must_do(

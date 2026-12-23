@@ -8,8 +8,7 @@ use crate::sync::RwLock;
 
 use super::authentication::{basic_authentication_is_enabled, user_authentication_is_enabled};
 use super::basic_user::{
-    ADMIN_PASSWORD_ENV_VAR, BasicHashedUser, DEFAULT_ADMIN_PASSWORD, DEFAULT_ADMIN_USERNAME,
-    authenticate_user,
+    BasicHashedUser, DEFAULT_ADMIN_PASSWORD, DEFAULT_ADMIN_USERNAME, authenticate_user,
 };
 use super::login_guard::{record_failure, record_success, retry_after};
 use super::login_source::LoginSource;
@@ -124,9 +123,7 @@ pub fn warn_if_default_admin_password() {
     }
 
     if default_admin_password_is_in_use() {
-        let hint = format!(
-            "it is only accepted from this machine: change it from the Admin UI or with `elysiandb change-password`, or set {ADMIN_PASSWORD_ENV_VAR} before the first start"
-        );
+        let hint = "it is only accepted from this machine: change it from the Admin UI, or stop the server and run `elysiandb change-password`";
         SECURITY_LOG.warn(
             "default admin password still valid",
             kv!["user" => DEFAULT_ADMIN_USERNAME, "hint" => hint],

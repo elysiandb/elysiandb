@@ -48,7 +48,17 @@ fn check_login_source(row: &Value) {
     ctx.init(&req, Some(SocketAddr::new(peer, 4000)));
 
     let src = security::login_source_from_request(&ctx);
-    assert_eq!(src.local, bool_of(row, "local"), "{row:?}");
+    let listed = globals::config()
+        .expect("the configuration")
+        .server
+        .http
+        .trusted_proxies
+        .0
+        .iter()
+        .flatten()
+        .filter_map(|entry| security::parse_network(entry.as_bytes()))
+        .any(|network| network.contains(peer));
+    assert_eq!(src.local, bool_of(row, "local") && !listed, "{row:?}");
     assert_eq!(src.client_key(), str_field(row, "client_key"), "{row:?}");
     assert_eq!(src.to_string(), str_field(row, "ip"), "{row:?}");
 }

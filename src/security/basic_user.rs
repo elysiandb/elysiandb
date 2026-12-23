@@ -34,7 +34,7 @@ use crate::sync::RwLock;
 use super::admin_account::{AdminAccount, admin_account, check_admin_account};
 use super::authentication::{basic_authentication_is_enabled, user_authentication_is_enabled};
 use super::login::authenticate_user_from;
-use super::login_source::login_source_from_request;
+use super::login_source::login_source_for_password;
 use super::session::{
     credentials_fingerprint, delete_user_sessions, delete_user_sessions_except, get_session,
 };
@@ -1017,7 +1017,7 @@ fn default_check_basic_authentication(ctx: &RequestCtx) -> bool {
         return false;
     };
 
-    let (_, _, ok) = authenticate_user_from(username, password, login_source_from_request(ctx));
+    let (_, _, ok) = authenticate_user_from(username, password, login_source_for_password(ctx));
 
     ok
 }

@@ -8,6 +8,7 @@ mod login;
 mod login_guard;
 mod login_source;
 mod private_file;
+mod requested_host;
 mod session;
 mod session_cookie;
 mod token;
@@ -54,9 +55,10 @@ pub use login::{
 };
 pub use login_guard::{Clock, reset_login_attempts, set_login_clock};
 pub use login_source::{
-    IpNet, LoginSource, login_source_from_addr, login_source_from_ip, login_source_from_request,
-    parse_ip, parse_network,
+    IpNet, LoginSource, login_source_for_password, login_source_from_addr, login_source_from_ip,
+    login_source_from_request, parse_ip, parse_network,
 };
+pub use requested_host::{RequestedHost, read_host, requested_host};
 pub use session::{
     SESSION_TTL, Session, SessionsFile, active_session_count, create_session,
     create_verified_session, credentials_fingerprint, current_session,
