@@ -47,6 +47,7 @@ enum Cause {
     Short,
     MissingSegment,
     Disk,
+    Damaged,
 }
 
 impl Cause {
@@ -56,6 +57,7 @@ impl Cause {
             Cause::Short => "the log is cut before its end",
             Cause::MissingSegment => "a log segment is missing",
             Cause::Disk => "disk error",
+            Cause::Damaged => "the log holds a damaged document",
         }
     }
 }
@@ -269,6 +271,7 @@ impl Findings {
             ReadFailure::Short => Some(Cause::Short),
             ReadFailure::MissingSegment => Some(Cause::MissingSegment),
             ReadFailure::Disk => Some(Cause::Disk),
+            ReadFailure::Damaged => Some(Cause::Damaged),
             ReadFailure::Other => None,
         };
         let detail = err.to_string();

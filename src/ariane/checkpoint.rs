@@ -698,6 +698,7 @@ impl Engine {
             }
 
             let r = Root {
+                number: super::entity::next_root_number(),
                 gen_: ce.gen_,
                 next_seq: ce.next_seq,
                 slots: Tree::from_sorted(Some(self.loader.clone()), &seq_keys, Some(&seq_vals)),
@@ -789,6 +790,7 @@ impl Engine {
             }
 
             let r = Root {
+                number: super::entity::next_root_number(),
                 gen_: me.gen_,
                 next_seq: me.next_seq,
                 slots: self.open_tree(&me.slots),

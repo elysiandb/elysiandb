@@ -95,7 +95,14 @@ fn log_and_kv_file_messages_match_go() {
     let mut checked = 0;
 
     let err = j
-        .read_value(recs[0].loc)
+        .read_value(
+            recs[0].loc,
+            &journal::Expected {
+                entity: &recs[0].entity,
+                id: &recs[0].key,
+                lsn: recs[0].lsn,
+            },
+        )
         .expect_err("a short read must fail");
     assert_eq!(
         wrapped(rows, "ReadValue short read"),

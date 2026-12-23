@@ -1640,11 +1640,12 @@ impl Snapshot {
                 return false;
             }
 
-            if let Some(b) = self.e.cache.peek(lsn) {
+            if let Some(b) = self.e.cache.peek(lsn, self.r.owner(d.slot.seq)) {
                 return f(&d, Ok(&b));
             }
 
-            match self.e.journal().read_through(loc, &mut window) {
+            let want = d.slot.expected(&self.name);
+            match self.e.journal().read_through(loc, &mut window, &want) {
                 Ok(raw) => f(&d, Ok(&raw)),
                 Err(err) => f(&d, Err(err)),
             }
@@ -1719,12 +1720,14 @@ impl Doc {
     }
 
     pub fn bytes(&self) -> Result<Arc<[u8]>, BoxError> {
-        self.s.e.slot_bytes(&self.resolved())
+        self.s
+            .e
+            .slot_bytes(&self.s.name, &self.s.r, &self.resolved())
     }
 
     pub fn decode(&self) -> Result<crate::gocompat::json::Map, BoxError> {
         let sl = self.resolved();
-        let b = self.s.e.slot_bytes(&sl)?;
+        let b = self.s.e.slot_bytes(&self.s.name, &self.s.r, &sl)?;
 
         match super::entity::decode_map(&b) {
             Ok(Some(m)) => Ok(m),

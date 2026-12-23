@@ -374,7 +374,7 @@ fn failed_read(err: BoxError) -> StoredDocument {
     let damaged = err.downcast_ref::<NotAnObject>().is_some()
         || matches!(
             errors::find::<journal::Error>(err.as_ref()),
-            Some(journal::Error::ShortRead(_))
+            Some(journal::Error::ShortRead(_) | journal::Error::Damaged(_))
         )
         || errors::find::<FsError>(err.as_ref()).is_some_and(FsError::is_eof);
     if damaged {

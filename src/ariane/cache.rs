@@ -4,7 +4,13 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use crate::sync::RwLock;
 
-pub const CACHE_ENTRY_OVERHEAD: i64 = 112;
+pub const CACHE_ENTRY_OVERHEAD: i64 = 120;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Owner {
+    pub(crate) root: u64,
+    pub(crate) seq: u32,
+}
 
 pub(crate) struct ValueCache {
     limit: AtomicI64,
@@ -25,9 +31,17 @@ struct CacheShard {
 #[derive(Default)]
 struct CacheEntry {
     lsn: u64,
+    root: u64,
+    seq: u32,
     data: Arc<[u8]>,
     referenced: AtomicBool,
     used: bool,
+}
+
+impl CacheEntry {
+    fn belongs_to(&self, owner: Owner) -> bool {
+        self.root == owner.root && self.seq == owner.seq
+    }
 }
 
 fn entry_size(data: &[u8]) -> i64 {
@@ -77,16 +91,19 @@ impl ValueCache {
         &self.shards[(h % self.shards.len() as u64) as usize]
     }
 
-    pub(crate) fn get(&self, lsn: u64) -> Option<Arc<[u8]>> {
+    pub(crate) fn get(&self, lsn: u64, owner: Owner) -> Option<Arc<[u8]>> {
         let found = {
             let s = self.shard(lsn).read();
-            s.index.get(&lsn).map(|&i| {
-                let e = &s.entries[i];
-                if !e.referenced.load(Ordering::Relaxed) {
-                    e.referenced.store(true, Ordering::Relaxed);
-                }
-                e.data.clone()
-            })
+            s.index
+                .get(&lsn)
+                .map(|&i| &s.entries[i])
+                .filter(|e| e.belongs_to(owner))
+                .map(|e| {
+                    if !e.referenced.load(Ordering::Relaxed) {
+                        e.referenced.store(true, Ordering::Relaxed);
+                    }
+                    e.data.clone()
+                })
         };
 
         if found.is_some() {
@@ -98,12 +115,13 @@ impl ValueCache {
         found
     }
 
-    pub(crate) fn peek(&self, lsn: u64) -> Option<Arc<[u8]>> {
+    pub(crate) fn peek(&self, lsn: u64, owner: Owner) -> Option<Arc<[u8]>> {
         let s = self.shard(lsn).read();
-        s.index.get(&lsn).map(|&i| s.entries[i].data.clone())
+        let e = &s.entries[*s.index.get(&lsn)?];
+        e.belongs_to(owner).then(|| e.data.clone())
     }
 
-    pub(crate) fn put(&self, lsn: u64, data: Arc<[u8]>) {
+    pub(crate) fn put(&self, lsn: u64, owner: Owner, data: Arc<[u8]>) {
         let mut s = self.shard(lsn).write();
 
         if s.index.contains_key(&lsn) {
@@ -129,6 +147,8 @@ impl ValueCache {
 
         s.entries[i] = CacheEntry {
             lsn,
+            root: owner.root,
+            seq: owner.seq,
             data,
             referenced: AtomicBool::new(false),
             used: true,

@@ -42,22 +42,22 @@ impl Drop for Clear<'_> {
 }
 
 impl Engine {
-    pub(crate) fn warmed_doc(&self, warm: Option<&Warm>, s: &Slot, gen_: u64) -> Option<DocRef> {
-        let w = warm.filter(|w| w.valid(s, gen_))?;
-        let _ = self.cache.get(s.lsn);
+    pub(crate) fn warmed_doc(&self, warm: Option<&Warm>, s: &Slot, r: &Root) -> Option<DocRef> {
+        let w = warm.filter(|w| w.valid(s, r.gen_))?;
+        let _ = self.cache.get(s.lsn, r.owner(s.seq));
         Some(w.doc.clone())
     }
 
-    pub(crate) fn warm_old(&self, s: &Slot, gen_: u64) -> Option<Warm> {
-        let doc = match self.cache.peek(s.lsn) {
+    pub(crate) fn warm_old(&self, entity: &[u8], r: &Root, s: &Slot) -> Option<Warm> {
+        let doc = match self.cache.peek(s.lsn, r.owner(s.seq)) {
             Some(b) => decode_map(&b),
-            None => decode_map(&self.journal().read_value(s.loc).ok()?),
+            None => decode_map(&self.journal().read_value(s.loc, &s.expected(entity)).ok()?),
         };
         let doc = doc.ok()?.map(|m| Arc::new(Value::Object(m)));
 
         Some(Warm {
             lsn: s.lsn,
-            gen_,
+            gen_: r.gen_,
             doc,
         })
     }
@@ -94,7 +94,7 @@ impl Engine {
                 }
 
                 let old = match &slot {
-                    Some(s) => self.warm_old(s, r.gen_),
+                    Some(s) => self.warm_old(&ent.name, &r, s),
                     None => None,
                 };
                 let seq = match &slot {
@@ -181,7 +181,7 @@ impl Engine {
                 let Some(s) = r.slot_by_seq(seq) else {
                     continue;
                 };
-                if let Some(w) = self.warm_old(&s, r.gen_) {
+                if let Some(w) = self.warm_old(&ent.name, &r, &s) {
                     out.insert(seq, w);
                 }
             }

@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use crate::durable::find_errno;
-use crate::gocompat::errors::BoxError;
+use crate::gocompat::errors::{self, BoxError};
 use crate::gocompat::json::{self, Map, Value};
 use crate::journal::{self, Kind, Record, Ticket};
 use crate::log;
@@ -901,12 +901,16 @@ impl<'e> Tx<'e> {
         self.ops.is_empty()
     }
 
-    fn fail_read(&mut self, entity: &[u8], id: &[u8], cause: &dyn fmt::Display) {
+    fn fail_read(&mut self, entity: &[u8], id: &[u8], cause: &BoxError) {
         if self.e.is_closed() {
             self.fail(Box::new(Error::Closed));
             return;
         }
-        self.fail(Box::new(Unreadable::new(entity, id, cause)));
+        let document = match errors::find::<journal::Error>(cause.as_ref()) {
+            Some(journal::Error::Damaged(_)) => Unreadable::damaged(entity, id, cause),
+            _ => Unreadable::new(entity, id, cause),
+        };
+        self.fail(Box::new(document));
     }
 
     pub(crate) fn has_failed(&self) -> bool {

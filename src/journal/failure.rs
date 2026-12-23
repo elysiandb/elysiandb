@@ -10,6 +10,7 @@ pub enum ReadFailure {
     Short,
     MissingSegment,
     Disk,
+    Damaged,
     Other,
 }
 
@@ -20,6 +21,12 @@ pub fn read_failure(err: &(dyn StdError + 'static)) -> ReadFailure {
     });
     if short {
         return ReadFailure::Short;
+    }
+
+    if errors::any(err, &mut |e| {
+        matches!(e.downcast_ref::<Error>(), Some(Error::Damaged(_)))
+    }) {
+        return ReadFailure::Damaged;
     }
 
     if errors::any(err, &mut |e| {

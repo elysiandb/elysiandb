@@ -20,6 +20,14 @@ fn record(i: usize) -> Record {
     }
 }
 
+fn want(r: &Record) -> journal::Expected<'_> {
+    journal::Expected {
+        entity: &r.entity,
+        id: &r.key,
+        lsn: r.lsn,
+    }
+}
+
 fn open_journal(dir: &Path, opts: journal::Options) -> Arc<Journal> {
     match journal::open(dir, opts) {
         Ok(j) => j,
@@ -73,6 +81,7 @@ fn append_replay_across_segments() {
     j.start();
 
     let mut locs: Vec<Location> = Vec::new();
+    let mut lsns: Vec<u64> = Vec::new();
     for i in (0..500).step_by(5) {
         let mut batch = vec![
             record(i),
@@ -90,12 +99,17 @@ fn append_replay_across_segments() {
         }
         for r in &batch {
             locs.push(r.loc);
+            lsns.push(r.lsn);
         }
     }
 
     for (i, loc) in locs.iter().enumerate() {
-        match j.read_value(*loc) {
-            Ok(v) if v == record(i).value => {}
+        let written = Record {
+            lsn: lsns[i],
+            ..record(i)
+        };
+        match j.read_value(*loc, &want(&written)) {
+            Ok(v) if *v == written.value[..] => {}
             other => panic!("value {i}: {other:?}"),
         }
     }
@@ -392,8 +406,8 @@ fn write_faults_are_reported_and_retried() {
             panic!("{name}: the fault must be reported");
         }
 
-        match j.read_value(batch[0].loc) {
-            Ok(v) if v == record(1).value => {}
+        match j.read_value(batch[0].loc, &want(&batch[0])) {
+            Ok(v) if *v == record(1).value[..] => {}
             other => panic!("{name}: an unwritten value stays readable: {other:?}"),
         }
 
@@ -433,8 +447,8 @@ fn group_commit_under_concurrent_writers() {
                     if let Err(e) = ticket.wait() {
                         panic!("{e}");
                     }
-                    match j.read_value(batch[0].loc) {
-                        Ok(v) if v == batch[0].value => {}
+                    match j.read_value(batch[0].loc, &want(&batch[0])) {
+                        Ok(v) if *v == batch[0].value[..] => {}
                         other => panic!("read back {other:?}"),
                     }
                 }
@@ -477,8 +491,8 @@ fn background_mode_writes_on_flush() {
         panic!("background mode keeps the batch in memory until a flush");
     }
 
-    match j.read_value(batch[0].loc) {
-        Ok(v) if v == record(0).value => {}
+    match j.read_value(batch[0].loc, &want(&batch[0])) {
+        Ok(v) if *v == record(0).value[..] => {}
         other => panic!("a pending value is readable: {other:?}"),
     }
 

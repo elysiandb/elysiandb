@@ -1,3 +1,4 @@
+mod check;
 pub mod failure;
 pub mod fs;
 #[allow(clippy::module_inception)]
@@ -6,6 +7,7 @@ pub mod readonly;
 pub mod record;
 pub mod skipped;
 
+pub use check::{Document, Expected};
 pub use failure::{ReadFailure, read_failure};
 pub use fs::{File, Fs, OSFS};
 pub use journal::{

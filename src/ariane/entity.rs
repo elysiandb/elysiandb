@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 
@@ -14,6 +14,7 @@ use crate::sync::{Mutex, MutexGuard, RwLock};
 
 use super::backlog::{IndexBacklog, IndexOp, change_ops};
 use super::bitmap::update_bitmap;
+use super::cache::Owner;
 use super::changes::{ChangeLog, FieldStamps, PendingStamp, Watched};
 use super::composite::apply_composite_change;
 use super::engine::{ENGINE_LOG, Engine};
@@ -31,6 +32,16 @@ pub struct Slot {
     pub id: Vec<u8>,
     pub lsn: u64,
     pub loc: Location,
+}
+
+impl Slot {
+    pub(crate) fn expected<'a>(&'a self, entity: &'a [u8]) -> journal::Expected<'a> {
+        journal::Expected {
+            entity,
+            id: &self.id,
+            lsn: self.lsn,
+        }
+    }
 }
 
 #[doc(hidden)]
@@ -116,6 +127,7 @@ pub(crate) type Indexes = BTreeMap<Vec<u8>, Arc<Index>>;
 
 #[derive(Clone)]
 pub(crate) struct Root {
+    pub(crate) number: u64,
     pub(crate) gen_: u64,
     pub(crate) next_seq: u32,
     pub(crate) slots: Tree,
@@ -126,7 +138,19 @@ pub(crate) struct Root {
     pub(crate) lagging: bool,
 }
 
+pub(crate) fn next_root_number() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 impl Root {
+    pub(crate) fn owner(&self, seq: u32) -> Owner {
+        Owner {
+            root: self.number,
+            seq,
+        }
+    }
+
     pub(crate) fn slot_by_seq(&self, seq: u32) -> Option<Slot> {
         let b = self.slots.get(&seq_key(seq))?;
         Some(decode_slot_value(seq, &b))
@@ -234,6 +258,7 @@ impl Engine {
 
     pub(crate) fn empty_root(&self, gen_: u64, version: u64) -> Root {
         Root {
+            number: next_root_number(),
             gen_,
             next_seq: 0,
             slots: self.new_tree(),
@@ -440,7 +465,6 @@ impl<'a> Draft<'a> {
             _ => None,
         };
 
-        self.e.cache.put(rec.lsn, bytes);
         add_live(&mut self.live, rec.loc.segment, i64::from(rec.loc.length));
 
         match &old {
@@ -455,6 +479,8 @@ impl<'a> Draft<'a> {
                 self.r.ids = self.r.ids.put(&s.id, &seq_key(s.seq)).0;
             }
         }
+
+        self.e.cache.put(rec.lsn, self.r.owner(s.seq), bytes);
 
         let mut enc = Vec::with_capacity(s.id.len() + 16);
         encode_slot(&mut enc, &s);
@@ -522,9 +548,9 @@ impl<'a> Draft<'a> {
     }
 
     fn old_document(&self, old: &Slot, warm: Option<&Warm>) -> Result<DocRef, BoxError> {
-        match self.e.warmed_doc(warm, old, self.r.gen_) {
+        match self.e.warmed_doc(warm, old, &self.r) {
             Some(doc) => Ok(doc),
-            None => self.e.decode_old(old),
+            None => self.e.decode_old(&self.ent.name, &self.r, old),
         }
     }
 
@@ -753,21 +779,27 @@ pub fn decode_doc(b: &[u8]) -> DocRef {
 }
 
 impl Engine {
-    pub(crate) fn slot_bytes(&self, s: &Slot) -> Result<Arc<[u8]>, BoxError> {
-        if let Some(b) = self.cache.get(s.lsn) {
+    pub(crate) fn slot_bytes(
+        &self,
+        entity: &[u8],
+        r: &Root,
+        s: &Slot,
+    ) -> Result<Arc<[u8]>, BoxError> {
+        if let Some(b) = self.cache.get(s.lsn, r.owner(s.seq)) {
             return Ok(b);
         }
 
-        let b: Arc<[u8]> = Arc::from(self.journal().read_value(s.loc)?);
-        self.cache.put(s.lsn, b.clone());
+        let read = self.journal().read_value(s.loc, &s.expected(entity))?;
+        let b: Arc<[u8]> = Arc::from(&*read);
+        self.cache.put(s.lsn, r.owner(s.seq), b.clone());
 
         Ok(b)
     }
 
-    pub(crate) fn decode_old(&self, s: &Slot) -> Result<DocRef, BoxError> {
-        match self.cache.get(s.lsn) {
+    pub(crate) fn decode_old(&self, entity: &[u8], r: &Root, s: &Slot) -> Result<DocRef, BoxError> {
+        match self.cache.get(s.lsn, r.owner(s.seq)) {
             Some(b) => try_decode_doc(&b),
-            None => try_decode_doc(&self.journal().read_value(s.loc)?),
+            None => try_decode_doc(&self.journal().read_value(s.loc, &s.expected(entity))?),
         }
     }
 }
