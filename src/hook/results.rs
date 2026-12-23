@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock, Once, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -148,7 +149,8 @@ struct CacheItem {
     used: i64,
 }
 
-type FlightResult = Option<Result<Arc<QueryResult>, GuardError>>;
+type Filled = Result<Result<Arc<QueryResult>, GuardError>, String>;
+type FlightResult = Option<Filled>;
 
 struct Flight {
     done: Mutex<FlightResult>,
@@ -163,7 +165,7 @@ impl Flight {
         }
     }
 
-    fn finish(&self, r: Result<Arc<QueryResult>, GuardError>) {
+    fn finish(&self, r: Filled) {
         *self.done.lock() = Some(r);
         self.cv.notify_all();
     }
@@ -426,7 +428,15 @@ impl ResultCache {
             st.items.get(key).map(|it| it.res.clone())
         };
 
-        let mut out: Result<Arc<QueryResult>, GuardError> = match build(prev) {
+        let built = match catch_unwind(AssertUnwindSafe(|| build(prev))) {
+            Ok(built) => built,
+            Err(payload) => {
+                self.st.lock().flights.remove(key);
+                f.finish(Err(crate::sync::panic_message(payload.as_ref())));
+                return;
+            }
+        };
+        let mut out: Result<Arc<QueryResult>, GuardError> = match built {
             Ok(mut res) => {
                 res.version = version.to_string();
                 Ok(Arc::new(res))
@@ -464,7 +474,7 @@ impl ResultCache {
             }
         }
         drop(st);
-        f.finish(out);
+        f.finish(Ok(out));
     }
 }
 
@@ -474,7 +484,9 @@ fn wait_flight(f: &Flight, guard: Option<&Guard>) -> Result<Arc<QueryResult>, Gu
     let mut done = f.done.lock();
     loop {
         if let Some(r) = done.as_ref() {
-            return r.clone();
+            let r = r.clone();
+            drop(done);
+            return r.unwrap_or_else(|message| resume_unwind(Box::new(message)));
         }
 
         let (g, timed_out) = f.cv.wait_timeout(done, Duration::from_millis(20));

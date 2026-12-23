@@ -19,6 +19,7 @@ mod migrate;
 mod pagecheck;
 mod pagesync;
 mod pointintime;
+mod recount;
 mod release;
 mod trigram;
 mod tx;

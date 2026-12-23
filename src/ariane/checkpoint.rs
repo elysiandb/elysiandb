@@ -563,7 +563,16 @@ impl Engine {
             }
         }
 
-        for r in m.roots() {
+        let roots: Vec<PageRoot> = if m.version.is_empty() {
+            m.entities
+                .iter()
+                .flat_map(|me| [me.slots.clone(), me.ids.clone()])
+                .collect()
+        } else {
+            m.roots()
+        };
+
+        for r in roots {
             if r.id == 0 {
                 continue;
             }
@@ -675,13 +684,7 @@ impl Engine {
 
             let mut indexes: Indexes = BTreeMap::new();
             for ci in &ce.indexes {
-                indexes.insert(
-                    ci.spec.name(),
-                    Index::ready(
-                        ci.spec.clone(),
-                        Tree::from_sorted(Some(self.loader.clone()), &ci.keys, None::<&[Vec<u8>]>),
-                    ),
-                );
+                indexes.insert(ci.spec.name(), Index::dormant(ci.spec.clone()));
             }
 
             if let Some(extras) = &ck.extras
@@ -709,6 +712,7 @@ impl Engine {
         }
 
         self.live.reset(&live);
+        self.older_folder.store(true, Ordering::SeqCst);
 
         self.restore_kv(
             ck.kv
@@ -753,6 +757,8 @@ impl Engine {
 
     pub(crate) fn restore_pages(&self, m: &Manifest) -> Result<(), BoxError> {
         self.catalog.write().types = m.types.clone();
+        let older = m.version.is_empty();
+        self.older_folder.store(older, Ordering::SeqCst);
 
         for me in &m.entities {
             let ent = self.entity_or_create(&me.name);
@@ -771,7 +777,7 @@ impl Engine {
                     )));
                 };
 
-                if mi.dormant {
+                if mi.dormant || older {
                     indexes.insert(mi.name.clone(), Index::dormant(spec));
                     continue;
                 }
@@ -807,6 +813,7 @@ impl Engine {
             live.insert(id as u32, n);
         }
         self.live.reset(&live);
+        self.plan_recount(m);
 
         if m.kv.is_empty() {
             return Ok(());
@@ -919,6 +926,7 @@ impl Engine {
         let ents = self.all_entities();
         let mut snaps: Vec<EntitySnapshot> = Vec::with_capacity(ents.len());
         let mut doc_live = self.live.snapshot();
+        let exact = self.recount.exact();
         for ent in ents {
             let g = ent.lock_first();
             let r = ent.root.load_full();
@@ -983,7 +991,7 @@ impl Engine {
                 if origin != ORIGIN_QUERY.as_bytes() {
                     me.origins.insert(name.clone(), origin);
                 }
-                if idx.dormant {
+                if idx.dormant || !idx.ready {
                     me.add_index(
                         &idx.spec,
                         ManifestIndex {
@@ -1093,6 +1101,9 @@ impl Engine {
         }
 
         m.created_at = Time::now().utc().format(gotime::RFC3339).into_bytes();
+        if exact {
+            m.version = crate::globals::version().into_bytes();
+        }
         if let Some(cur) = &ck.current {
             m.previous = cur.lsn;
         }
@@ -1113,10 +1124,12 @@ impl Engine {
         ck.previous = ck.current.take();
         ck.current = Some(Arc::new(m));
         self.remove_old_checkpoints(&ck);
-        self.segment_live.store(Some(Arc::new(SegmentLive {
-            bytes: live.clone(),
-            weight,
-        })));
+        if exact {
+            self.segment_live.store(Some(Arc::new(SegmentLive {
+                bytes: live.clone(),
+                weight,
+            })));
+        }
         self.ck_state.store(Some(Arc::new(CheckpointState {
             pos,
             at: Some(Instant::now()),
@@ -1138,7 +1151,9 @@ impl Engine {
         }
         let manifest_ms = log::since(step);
         let step = Instant::now();
-        self.retire_dead_segments(retain, &live);
+        if exact {
+            self.retire_dead_segments(retain, &live);
+        }
         let mut cleaning = Cleaning::default();
         self.guarded("page cleaning", || {
             cleaning = self.clean_pages(&snaps, current, &mut ck);

@@ -219,12 +219,7 @@ fn from_a_down_disk(payload: &(dyn std::any::Any + Send)) -> bool {
     if payload.is::<Stopped>() {
         return true;
     }
-    let text = payload
-        .downcast_ref::<String>()
-        .map(String::as_str)
-        .or_else(|| payload.downcast_ref::<&str>().copied())
-        .unwrap_or_default();
-    text.contains("the machine is down")
+    elysiandb::sync::panic_message(payload).contains("the machine is down")
 }
 
 fn crash_run(dir: &Path, crash_at: i64, steps: usize) -> (MemFs, Ledger) {

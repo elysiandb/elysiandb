@@ -11,6 +11,8 @@ use std::sync as stdsync;
 use std::sync::PoisonError;
 use std::time::{Duration, Instant};
 
+use crate::pagetree::UnreadablePage;
+
 pub use std::sync::{MutexGuard, RwLockReadGuard, RwLockWriteGuard};
 
 #[derive(Default)]
@@ -399,6 +401,10 @@ pub fn install_base_panic_hook() {
 }
 
 pub fn panic_message(payload: &(dyn Any + Send)) -> String {
+    if let Some(p) = payload.downcast_ref::<UnreadablePage>() {
+        return p.to_string();
+    }
+
     if let Some(s) = payload.downcast_ref::<&str>() {
         return (*s).to_string();
     }

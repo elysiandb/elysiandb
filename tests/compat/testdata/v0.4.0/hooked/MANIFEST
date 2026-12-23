@@ -1,0 +1,106 @@
+{
+  "format": 2,
+  "kv": "kv-0000000000000417.ckpt",
+  "lsn": 417,
+  "segment": 1,
+  "offset": 25065,
+  "created_at": "2026-12-22T23:32:19Z",
+  "types": [
+    "_elysiandb_core_hook",
+    "_elysiandb_core_schema",
+    "_elysiandb_core_user",
+    "books",
+    "notes",
+    "plain"
+  ],
+  "entities": [
+    {
+      "name": "_elysiandb_core_hook",
+      "gen": 0,
+      "next_seq": 1,
+      "version": 417,
+      "slots": {
+        "id": 4294967296,
+        "size": 27
+      },
+      "ids": {
+        "id": 4294967331,
+        "size": 19
+      }
+    },
+    {
+      "name": "_elysiandb_core_schema",
+      "gen": 0,
+      "next_seq": 5,
+      "version": 416,
+      "slots": {
+        "id": 4294967358,
+        "size": 118
+      },
+      "ids": {
+        "id": 4294967484,
+        "size": 87
+      }
+    },
+    {
+      "name": "_elysiandb_core_user",
+      "gen": 0,
+      "next_seq": 1,
+      "version": 6,
+      "slots": {
+        "id": 4294967579,
+        "size": 18
+      },
+      "ids": {
+        "id": 4294967605,
+        "size": 13
+      }
+    },
+    {
+      "name": "books",
+      "gen": 0,
+      "next_seq": 400,
+      "version": 408,
+      "slots": {
+        "id": 4294976164,
+        "size": 194
+      },
+      "ids": {
+        "id": 4294982486,
+        "size": 254
+      }
+    },
+    {
+      "name": "notes",
+      "gen": 0,
+      "next_seq": 3,
+      "version": 413,
+      "slots": {
+        "id": 4294982748,
+        "size": 59
+      },
+      "ids": {
+        "id": 4294982815,
+        "size": 38
+      }
+    },
+    {
+      "name": "plain",
+      "gen": 0,
+      "next_seq": 1,
+      "version": 414,
+      "slots": {
+        "id": 4294982861,
+        "size": 18
+      },
+      "ids": {
+        "id": 4294982887,
+        "size": 11
+      }
+    }
+  ],
+  "live": {
+    "1": 13077
+  },
+  "previous_lsn": 417
+}

@@ -244,6 +244,13 @@ impl Engine {
             return CheckpointDue::Blocked;
         }
 
+        if self.recount.counted() && self.segment_live.load().is_none() {
+            return CheckpointDue::Regular {
+                volume: true,
+                urgent: true,
+            };
+        }
+
         if !signalled
             && self.dirty.load(Ordering::SeqCst) < self.dirty_flush_bytes()
             && self.reclaim_due()

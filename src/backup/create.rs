@@ -26,6 +26,7 @@ use crate::gocompat::json::{self, Map, Value};
 use crate::gocompat::time::{self as gotime, RFC3339, Time};
 use crate::gocompat::utf8;
 use crate::log::{self, Value as LogValue};
+use crate::pagetree::UnreadablePage;
 use crate::schema::SCHEMA_ENTITY;
 use crate::security::{self, ByteString};
 use crate::storage;
@@ -1478,6 +1479,10 @@ fn write_entry_header<W: Write>(
 }
 
 fn panic_message(payload: &(dyn Any + Send)) -> String {
+    if let Some(p) = payload.downcast_ref::<UnreadablePage>() {
+        return p.to_string();
+    }
+
     if let Some(s) = payload.downcast_ref::<&str>() {
         return (*s).to_string();
     }

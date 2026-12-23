@@ -14,6 +14,7 @@ use crate::durable::{self, Fs, PageStore, filepath, find_errno};
 use crate::gocompat::errors::{self, BoxError};
 use crate::journal::{self, Journal, Position, Record};
 use crate::log::{self, Logger, Throttle};
+use crate::pagetree::UnreadablePage;
 use crate::pagetree::{Loader, Tree};
 use crate::sync::{Condvar, Mutex, MutexGuard, RwLock, Ticker, WaitGroup, spawn};
 
@@ -342,6 +343,8 @@ pub struct Engine {
     pub(crate) kv: KvStore,
     pub(crate) ck_state: ArcSwapOption<CheckpointState>,
     pub(crate) segment_live: ArcSwapOption<SegmentLive>,
+    pub(crate) recount: super::recount::Recount,
+    pub(crate) older_folder: AtomicBool,
     pub(crate) compaction: Mutex<CompactionState>,
     pub(crate) moves: MoveLock,
     pub(crate) dirty: AtomicI64,
@@ -449,6 +452,8 @@ pub fn open(mut opts: Options) -> Result<Arc<Engine>, BoxError> {
         kv: KvStore::new(shards),
         ck_state: ArcSwapOption::empty(),
         segment_live: ArcSwapOption::empty(),
+        recount: Default::default(),
+        older_folder: AtomicBool::new(false),
         compaction: Mutex::new(CompactionState::default()),
         moves: MoveLock::default(),
         dirty: AtomicI64::new(0),
@@ -586,6 +591,9 @@ pub(crate) const SCAN_WINDOW_BYTES: usize = 4 << 20;
 pub(crate) const LOG_SYNC_BYTES: i64 = 8 << 20;
 
 pub(crate) fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(p) = payload.downcast_ref::<UnreadablePage>() {
+        return p.to_string();
+    }
     if let Some(s) = payload.downcast_ref::<&str>() {
         return (*s).to_string();
     }
@@ -941,6 +949,16 @@ impl Engine {
         threads.push(spawn("dirty", move || e.dirty_loop()));
         let e = self.arc();
         threads.push(spawn("backlog", move || e.backlog_loop()));
+        threads.extend(self.start_recount());
+
+        if self.older_folder.load(Ordering::SeqCst) {
+            ENGINE_LOG.info(
+                "the data folder was written by an earlier version, its indexes are built again in the background: searches and sorts can be slower until it is done",
+                crate::kv![],
+            );
+            let e = self.arc();
+            threads.push(spawn("wake-indexes", move || e.wake_indexes()));
+        }
 
         if self.inline {
             let e = self.arc();

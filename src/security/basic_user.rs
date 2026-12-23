@@ -525,21 +525,29 @@ pub fn get_basic_user_by_username(username: &[u8]) -> Result<Map, SecurityError>
 pub fn list_basic_users() -> Result<Vec<Map>, SecurityError> {
     init_basic_users_storage()?;
 
-    let entity = USER_ENTITY.as_bytes();
     let mut result = Vec::new();
+    let mut unreadable = false;
     if let Some(engine) = storage::engine() {
-        let accounts = engine.snapshot(entity);
-        for id in engine::entity_ids(entity) {
-            let Some(doc) = accounts.get(&id) else {
-                continue;
-            };
-            api::stored_bytes(&doc)
-                .map_err(|_| SecurityError::Storage("Error processing request".to_string()))?;
-            if let Ok(Some(mut user)) = api::decode_stored(&doc) {
-                user.remove("password");
-                result.push(user);
-            }
-        }
+        engine
+            .snapshot(USER_ENTITY.as_bytes())
+            .ascend(0, |doc| match api::stored_bytes(&doc) {
+                Ok(_) => {
+                    if let Ok(Some(mut user)) = api::decode_stored(&doc) {
+                        user.remove("password");
+                        result.push(user);
+                    }
+                    true
+                }
+                Err(_) => {
+                    unreadable = true;
+                    false
+                }
+            });
+    }
+    if unreadable {
+        return Err(SecurityError::Storage(
+            "Error processing request".to_string(),
+        ));
     }
     api::sort_entities(
         &mut result,

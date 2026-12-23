@@ -364,16 +364,19 @@ fn readable_users() -> (Vec<Map>, bool) {
     }
 
     let mut every_account_read = true;
-    let mut ids = engine::entity_ids(USER_ENTITY.as_bytes());
-    ids.sort();
-
-    for id in ids {
-        match api::read_document(USER_ENTITY.as_bytes(), &id) {
-            Ok(Some(user)) => users.push(user),
-            Ok(None) => {}
-            Err(_) => every_account_read = false,
-        }
+    let mut found = Vec::new();
+    if let Some(e) = storage::engine() {
+        e.snapshot(USER_ENTITY.as_bytes()).ascend(0, |doc| {
+            match api::decode_stored(&doc) {
+                Ok(Some(user)) => found.push((doc.id().into_owned(), user)),
+                Ok(None) => {}
+                Err(_) => every_account_read = false,
+            }
+            true
+        });
     }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    users.extend(found.into_iter().map(|(_, user)| user));
 
     (users, every_account_read)
 }

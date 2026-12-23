@@ -1,0 +1,149 @@
+{
+  "format": 2,
+  "kv": "kv-0000000000001504.ckpt",
+  "lsn": 1504,
+  "segment": 9,
+  "offset": 7075,
+  "created_at": "2026-12-23T11:33:49Z",
+  "types": [
+    "book",
+    "filler",
+    "author"
+  ],
+  "entities": [
+    {
+      "name": "author",
+      "gen": 0,
+      "next_seq": 600,
+      "version": 1503,
+      "refs": [
+        {
+          "Path": "owner",
+          "Target": "filler"
+        }
+      ],
+      "slots": {
+        "id": 4294982161,
+        "size": 290
+      },
+      "ids": {
+        "id": 4294992839,
+        "size": 416
+      },
+      "indexes": [
+        {
+          "name": "f:v",
+          "root": {
+            "id": 8589934675,
+            "size": 35
+          }
+        },
+        {
+          "name": "g:",
+          "root": {
+            "id": 8589934718,
+            "size": 158
+          }
+        },
+        {
+          "name": "r:",
+          "root": {
+            "id": 8589934884,
+            "size": 36
+          }
+        },
+        {
+          "name": "s:n",
+          "root": {
+            "id": 8589934928,
+            "size": 17
+          }
+        }
+      ],
+      "derived_indexes": [
+        {
+          "name": "b:tags",
+          "root": {
+            "id": 8589934592,
+            "size": 43
+          }
+        },
+        {
+          "name": "c:v,n",
+          "root": {
+            "id": 8589934643,
+            "size": 24
+          }
+        }
+      ]
+    },
+    {
+      "name": "book",
+      "gen": 0,
+      "next_seq": 600,
+      "version": 601,
+      "refs": [
+        {
+          "Path": "owner",
+          "Target": "filler"
+        }
+      ],
+      "slots": {
+        "id": 4295006790,
+        "size": 290
+      },
+      "ids": {
+        "id": 4295016268,
+        "size": 380
+      },
+      "indexes": [
+        {
+          "name": "f:v",
+          "root": {
+            "id": 8589955133,
+            "size": 804
+          }
+        },
+        {
+          "name": "s:n",
+          "root": {
+            "id": 8589965075,
+            "size": 327
+          }
+        }
+      ]
+    },
+    {
+      "name": "filler",
+      "gen": 0,
+      "next_seq": 301,
+      "version": 1504,
+      "refs": [
+        {
+          "Path": "owner",
+          "Target": "filler"
+        }
+      ],
+      "slots": {
+        "id": 8589966544,
+        "size": 146
+      },
+      "ids": {
+        "id": 8589967473,
+        "size": 209
+      }
+    }
+  ],
+  "live": {
+    "1": 24387,
+    "2": 24366,
+    "3": 24366,
+    "4": 24014,
+    "5": 23909,
+    "6": 23994,
+    "7": 23940,
+    "8": 23940,
+    "9": 5187
+  },
+  "previous_lsn": 1503
+}

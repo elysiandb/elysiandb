@@ -17,6 +17,7 @@ use crate::httpd::{
 use crate::httprouter::{self, PanicHandler};
 use crate::log::{self, Attr, Level, Logger, Throttle, ToValue, Value};
 use crate::metrics;
+use crate::pagetree::UnreadablePage;
 use crate::security::{self, SESSION_COOKIE_NAME};
 use crate::sync::RwLock;
 
@@ -134,6 +135,10 @@ pub fn install_panic_hook() {
 }
 
 pub fn panic_message(recovered: &(dyn Any + Send)) -> String {
+    if let Some(p) = recovered.downcast_ref::<UnreadablePage>() {
+        return p.to_string();
+    }
+
     if let Some(s) = recovered.downcast_ref::<&str>() {
         return (*s).to_string();
     }
