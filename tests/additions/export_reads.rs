@@ -25,7 +25,7 @@ use crate::long_transfers::{
 };
 use crate::tempdir::TempDir;
 
-const DOCUMENTS: usize = 400;
+const DOCUMENTS: usize = 512;
 const BYTES: usize = 64 << 10;
 
 fn id(i: usize) -> String {

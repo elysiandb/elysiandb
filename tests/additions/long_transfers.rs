@@ -153,7 +153,7 @@ pub(crate) fn documents(export: &[u8]) -> BTreeMap<String, String> {
         .collect()
 }
 
-const EXPORTED: usize = 128;
+const EXPORTED: usize = 512;
 const EXPORTED_BYTES: usize = 64 << 10;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -171,7 +171,7 @@ fn test_an_export_follows_the_write_timeout() {
     let started = Instant::now();
     let mut raw = Vec::new();
     for step in 1..=5 {
-        read_until_len(&mut conn, &mut raw, step * (512 << 10));
+        read_until_len(&mut conn, &mut raw, step * (2 << 20));
         thread::sleep(Duration::from_millis(450));
         assert_eq!(
             running.server.open_connections(),
@@ -346,7 +346,7 @@ fn test_a_long_read_of_a_held_point_in_time_keeps_every_document() {
     }
 }
 
-const BACKED_UP: usize = 176;
+const BACKED_UP: usize = 720;
 
 fn backup_window<const MILLIS: u64>(h: &mut RequestHeader) -> RequestConfig {
     let mut route = http_api::streaming_routes(h);
