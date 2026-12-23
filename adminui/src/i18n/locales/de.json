@@ -12,6 +12,7 @@
         "updating": "Wird aktualisiert...",
         "error": "Fehler: {message}",
         "unknownError": "Unbekannter Fehler",
+        "unmanageableName": "Dieser Name kann nicht über die Oberfläche verwaltet werden: Es wurde nichts geändert. Die Dokumentation erläutert diese Einschränkung.",
         "username": "Benutzername",
         "password": "Passwort",
         "role": "Rolle",

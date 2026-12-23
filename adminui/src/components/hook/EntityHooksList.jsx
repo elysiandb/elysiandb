@@ -72,7 +72,11 @@ export default function EntityHooksList({ entity, onSelect }) {
 
     const handleCreate = async () => {
         if (!name.trim()) return;
-        await create(entity, event, name.trim());
+        try {
+            await create(entity, event, name.trim());
+        } catch {
+            return;
+        }
         await loadAllForEntity(entity);
         closeModal();
     };
