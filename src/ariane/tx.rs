@@ -290,10 +290,10 @@ impl Engine {
     fn written_entities(&self, tx: &Tx<'_>) -> BTreeSet<Vec<u8>> {
         let mut names: BTreeSet<Vec<u8>> = BTreeSet::new();
         for op in &tx.ops {
-            if !op.entity.is_empty()
-                && op.kind != journal::KIND_ENTITY_CREATE
-                && op.kind != journal::KIND_ENTITY_DROP
-            {
+            if matches!(
+                op.kind,
+                journal::KIND_DOC_PUT | journal::KIND_DOC_DELETE | journal::KIND_ENTITY_RESET
+            ) {
                 names.insert(op.entity.clone());
             }
         }

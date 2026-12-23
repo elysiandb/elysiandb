@@ -20,6 +20,9 @@ use super::tempdir::TempDir;
 const GUARD: Duration = Duration::from_secs(60);
 const HELD: &str = "held-writer";
 const HOLDER: &str = "lock-holder";
+const NAMELESS: &[u8] = b"";
+const PAUSE: Duration = Duration::from_secs(1);
+const LIMIT: Duration = Duration::from_secs(20);
 
 struct Armed {
     thread: String,
@@ -395,11 +398,21 @@ impl Holder {
 }
 
 fn hold_entity(e: &Arc<Engine>, gate: &ReadGate, folder: &str, id: &str) -> Holder {
+    hold_in(e, gate, folder, b"t", id)
+}
+
+fn hold_in(
+    e: &Arc<Engine>,
+    gate: &ReadGate,
+    folder: &str,
+    entity: &'static [u8],
+    id: &str,
+) -> Holder {
     e.flush_log().unwrap_or_else(|err| panic!("{err}"));
     let g = gate.arm(HOLDER, folder);
     let holder = e.clone();
     let id = id.to_string();
-    let done = spawn_named(HOLDER, move || delete(&holder, b"t", &id));
+    let done = spawn_named(HOLDER, move || delete(&holder, entity, &id));
     g.reached
         .recv_timeout(GUARD)
         .unwrap_or_else(|_| panic!("the lock holder never read the {folder} folder"));
@@ -829,4 +842,141 @@ fn concurrent_writes_and_deletes_keep_documents_and_indexes_exact() {
 #[test]
 fn concurrent_writes_and_deletes_keep_indexes_exact_in_background() {
     concurrent_writes(true);
+}
+
+fn put_case(e: &Engine, entity: &[u8], id: &str) {
+    e.update(|tx| tx.put(entity, id.as_bytes(), &tagged(id, "two", 2.0)))
+        .unwrap_or_else(|err| panic!("{err}"));
+}
+
+fn seeded_cases() -> (TempDir, ReadGate, Arc<Engine>) {
+    let (dir, gate, _opts, e) = seeded(false);
+    for id in ["a", "b", "c", "shared"] {
+        put_case(&e, NAMELESS, id);
+    }
+    for spec in specs() {
+        e.ensure_index(NAMELESS, &spec);
+    }
+    wait_ready(&e, NAMELESS, &specs());
+    e.flush_log().unwrap_or_else(|err| panic!("{err}"));
+    (dir, gate, e)
+}
+
+type HeldWrite = (&'static str, &'static str, fn(&Engine));
+
+#[test]
+fn test_nameless_collection_case_1() {
+    let (_dir, gate, e) = seeded_cases();
+    let writes: [HeldWrite; 3] = [
+        ("put", "a", |e| put_case(e, NAMELESS, "shared")),
+        ("delete", "b", |e| delete(e, NAMELESS, "shared")),
+        ("reset", "c", |e| {
+            e.update(|tx| {
+                tx.reset_entity(NAMELESS);
+                Ok(())
+            })
+            .unwrap_or_else(|err| panic!("{err}"));
+        }),
+    ];
+
+    for (label, held_id, write) in writes {
+        let holder = hold_in(&e, &gate, LOG_FOLDER, NAMELESS, held_id);
+        let before = e.log_since_checkpoint();
+        let writer = e.clone();
+        let wrote = spawn_named("case-writer", move || write(&writer));
+        std::thread::sleep(PAUSE);
+        let logged = e.log_since_checkpoint() - before;
+
+        holder.release();
+        wrote
+            .recv_timeout(GUARD)
+            .unwrap_or_else(|_| panic!("case 1 {label}: timeout"));
+        assert_eq!(logged, 0, "case 1 {label}");
+    }
+    let _ = e.close();
+}
+
+#[test]
+fn test_nameless_collection_case_2() {
+    let (_dir, _gate, _opts, e) = seeded(false);
+
+    e.update(|tx| {
+        tx.clear_all();
+        Ok(())
+    })
+    .unwrap_or_else(|err| panic!("{err}"));
+
+    assert!(!e.snapshot_all().contains_key(NAMELESS), "case 2");
+    let _ = e.close();
+}
+
+#[test]
+fn test_nameless_collection_case_3() {
+    let (_dir, gate, e) = seeded_cases();
+    let holder = hold_in(&e, &gate, LOG_FOLDER, NAMELESS, "a");
+
+    let writers: Vec<Receiver<()>> = ["first", "second"]
+        .into_iter()
+        .map(|field| {
+            let (read_tx, read) = mpsc::channel();
+            let writer = e.clone();
+            let done = spawn_named(field, move || {
+                writer
+                    .update(|tx| {
+                        let Some(mut current) = tx.read(NAMELESS, b"shared") else {
+                            panic!("case 3: setup");
+                        };
+                        let _ = read_tx.send(());
+                        current.insert(field.to_string(), text("set"));
+                        tx.put(NAMELESS, b"shared", &current)
+                    })
+                    .unwrap_or_else(|err| panic!("{err}"));
+            });
+            read.recv_timeout(GUARD)
+                .unwrap_or_else(|_| panic!("case 3 {field}: timeout"));
+            done
+        })
+        .collect();
+    std::thread::sleep(PAUSE);
+
+    holder.release();
+    for done in writers {
+        done.recv_timeout(GUARD)
+            .unwrap_or_else(|_| panic!("case 3: timeout"));
+    }
+
+    let got = e
+        .snapshot(NAMELESS)
+        .get(b"shared")
+        .and_then(|d| d.decode().ok())
+        .unwrap_or_default();
+    for field in ["first", "second"] {
+        assert_eq!(
+            got.get(field).and_then(Value::as_str),
+            Some("set"),
+            "case 3 {field}"
+        );
+    }
+    let _ = e.close();
+}
+
+#[test]
+fn test_nameless_collection_case_4() {
+    let (_dir, gate, e) = seeded_cases();
+    let holder = hold_entity(&e, &gate, LOG_FOLDER, "d0000");
+
+    let reader = e.clone();
+    let first_done = spawn_named("case-reader", move || reader.point_in_time().release());
+    std::thread::sleep(PAUSE);
+
+    let writer = e.clone();
+    let second_done = spawn_named("case-writer", move || {
+        put(&writer, NAMELESS, &tagged("new", "two", 2.0))
+    });
+    std::thread::sleep(PAUSE);
+
+    holder.release();
+    assert!(first_done.recv_timeout(LIMIT).is_ok(), "case 4 a");
+    assert!(second_done.recv_timeout(LIMIT).is_ok(), "case 4 b");
+    let _ = e.close();
 }
