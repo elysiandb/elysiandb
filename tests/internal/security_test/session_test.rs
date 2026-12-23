@@ -350,8 +350,8 @@ fn session_follows_the_current_role() {
 
     let got = security::get_session(s.id.as_bytes()).ok().flatten();
     assert!(
-        got.as_ref().is_some_and(|g| g.role == Role::user()),
-        "expected the stored role to apply, got {got:?}"
+        got.is_none(),
+        "expected the session to be refused, got {got:?}"
     );
 }
 

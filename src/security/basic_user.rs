@@ -6,10 +6,17 @@ use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
+use crate::acl::delete_user_acls_in;
+use crate::api::storage::{
+    EntityExists, InvalidDocument, create_entity_checked, delete_entity_checked, edit_entity,
+    entity_ids, log_write_error,
+};
+use crate::ariane::{Tx, Unreadable};
 use crate::crypto::{bcrypt, rand, sha256};
 use crate::durable::{self, Fs, FsError};
-use crate::engine::{self, ByteFields};
+use crate::engine::{self, ByteFields, StoredDocument};
 use crate::gocompat::base64::STD_ENCODING;
+use crate::gocompat::errors::BoxError;
 use crate::gocompat::fmt::{ScanError, fscanf_word};
 use crate::gocompat::json::{
     self, Decode, DecodeState, Encode, EncodeState, Expected, Kind, Map, Value,
@@ -17,7 +24,8 @@ use crate::gocompat::json::{
 use crate::gocompat::{unicode, utf8};
 use crate::httpd::{HEADER_AUTHORIZATION, RequestCtx};
 use crate::kv;
-use crate::log;
+use crate::log::{self, Logger};
+use crate::schema::ValidationError;
 use crate::storage;
 use crate::sync::RwLock;
 
@@ -25,7 +33,9 @@ use super::admin_account::{AdminAccount, admin_account, check_admin_account};
 use super::authentication::{basic_authentication_is_enabled, user_authentication_is_enabled};
 use super::login::authenticate_user_from;
 use super::login_source::login_source_from_request;
-use super::session::{credentials_fingerprint, delete_user_sessions, delete_user_sessions_except};
+use super::session::{
+    credentials_fingerprint, delete_user_sessions, delete_user_sessions_except, get_session,
+};
 use super::{config, text};
 
 pub const KEY_FILENAME: &str = "users.key";
@@ -40,6 +50,7 @@ pub const ROLE_ADMIN: &str = "admin";
 pub const ROLE_USER: &str = "user";
 
 const DUMMY_PASSWORD: &[u8] = b"elysiandb-dummy-password";
+const SECURITY_LOG: Logger = log::for_component("security");
 
 #[derive(Debug)]
 pub enum SecurityError {
@@ -49,6 +60,9 @@ pub enum SecurityError {
     DefaultAdminProtected,
     LastAdmin,
     UserAlreadyExists,
+    SessionEnded,
+    AccountNotRead,
+    AmbiguousName(Vec<u8>),
     InvalidUsername,
     PasswordTooShort,
     AdminMissing { others: usize },
@@ -81,6 +95,12 @@ impl SecurityError {
                 out.extend_from_slice(b"' not found");
                 out
             }
+            SecurityError::AmbiguousName(name) => {
+                let mut out = b"an account is named exactly \"".to_vec();
+                out.extend_from_slice(name);
+                out.extend_from_slice(b"\": write % as %25 in the path to select it");
+                out
+            }
             other => other.to_string().into_bytes(),
         }
     }
@@ -98,6 +118,15 @@ impl fmt::Display for SecurityError {
             }
             SecurityError::LastAdmin => f.write_str("at least one admin user must remain"),
             SecurityError::UserAlreadyExists => f.write_str("user already exists"),
+            SecurityError::SessionEnded => f.write_str("the session has ended"),
+            SecurityError::AccountNotRead => {
+                f.write_str("the account could not be read: nothing was deleted, check the disk and try again, or restore a backup")
+            }
+            SecurityError::AmbiguousName(name) => write!(
+                f,
+                "an account is named exactly \"{}\": write % as %25 in the path to select it",
+                text(name)
+            ),
             SecurityError::InvalidUsername => f.write_str(
                 "invalid username: 1 to 128 characters, without spaces, control characters or '/'",
             ),
@@ -320,20 +349,60 @@ impl BasicHashedUser {
     }
 
     pub fn save(&self) -> Result<(), SecurityError> {
-        let fields = ByteFields::id(&self.username).with("username", &self.username);
+        let fields = account_fields(&self.username);
         let errors =
             engine::write_entity_bytes(USER_ENTITY.as_bytes(), &mut self.to_data_map(), &fields);
         if errors.is_empty() {
             return Ok(());
         }
 
-        let mut result = String::new();
-        for (i, e) in errors.iter().enumerate() {
-            result.push_str(&format!("Error {i}: {}\n", e.to_error()));
-        }
-
-        Err(SecurityError::Validation(result))
+        Err(validation_error(&errors))
     }
+}
+
+fn account_fields(username: &[u8]) -> ByteFields {
+    ByteFields::id(username).with("username", username)
+}
+
+fn validation_error(errors: &[ValidationError]) -> SecurityError {
+    let mut result = String::new();
+    for (i, e) in errors.iter().enumerate() {
+        result.push_str(&format!("Error {i}: {}\n", e.to_error()));
+    }
+
+    SecurityError::Validation(result)
+}
+
+fn finish_account_write(op: &str, written: Result<(), BoxError>) -> Result<(), SecurityError> {
+    let Err(err) = written else {
+        return Ok(());
+    };
+    let err = match err.downcast::<SecurityError>() {
+        Ok(refusal) => return Err(*refusal),
+        Err(err) => err,
+    };
+    if err.is::<EntityExists>() {
+        return Err(SecurityError::UserAlreadyExists);
+    }
+    if let Some(InvalidDocument(errors)) = err.downcast_ref() {
+        return Err(validation_error(errors));
+    }
+
+    let cause = err.to_string();
+    log_write_error(op, USER_ENTITY.as_bytes(), Err(err));
+
+    Err(SecurityError::Storage(cause))
+}
+
+fn report_unsaved_sessions(username: &[u8], removed: Result<(), SecurityError>) {
+    let Err(err) = removed else {
+        return;
+    };
+
+    SECURITY_LOG.error(
+        "the sessions of an account could not be removed from the sessions file: an old session can only work with the current password and role of the account",
+        kv!["user" => username, "err" => log::display(&err)],
+    );
 }
 
 pub fn init_admin_user_if_not_exists() -> Result<(), SecurityError> {
@@ -495,6 +564,50 @@ pub fn validate_username(username: &[u8]) -> Result<(), SecurityError> {
     Ok(())
 }
 
+pub fn decoded_account_name(received: &[u8]) -> Option<Vec<u8>> {
+    let mut name = Vec::with_capacity(received.len());
+    let mut rest = received;
+    while let Some((&byte, tail)) = rest.split_first() {
+        if byte != b'%' {
+            name.push(byte);
+            rest = tail;
+            continue;
+        }
+        let [high, low, tail @ ..] = tail else {
+            return None;
+        };
+        name.push(hex_value(*high)? << 4 | hex_value(*low)?);
+        rest = tail;
+    }
+
+    let selects_another_name =
+        name != received && std::str::from_utf8(&name).is_ok() && validate_username(&name).is_ok();
+
+    selects_another_name.then_some(name)
+}
+
+fn hex_value(digit: u8) -> Option<u8> {
+    char::from(digit)
+        .to_digit(16)
+        .and_then(|value| u8::try_from(value).ok())
+}
+
+pub(crate) fn keep_unclaimed(
+    tx: &mut Tx<'_>,
+    unclaimed: Option<&[u8]>,
+) -> Result<(), SecurityError> {
+    let Some(name) = unclaimed else {
+        return Ok(());
+    };
+
+    tx.exists(USER_ENTITY.as_bytes(), name);
+    if engine::entity_exists(USER_ENTITY.as_bytes(), name) {
+        return Err(SecurityError::AmbiguousName(name.to_vec()));
+    }
+
+    Ok(())
+}
+
 pub fn validate_password(password: &[u8]) -> Result<(), SecurityError> {
     if utf8::rune_count(password) < MIN_PASSWORD_LENGTH {
         return Err(SecurityError::PasswordTooShort);
@@ -504,7 +617,7 @@ pub fn validate_password(password: &[u8]) -> Result<(), SecurityError> {
 }
 
 pub fn basic_user_exists(username: &[u8]) -> bool {
-    engine::read_entity_by_id(USER_ENTITY.as_bytes(), username).is_some()
+    engine::entity_exists(USER_ENTITY.as_bytes(), username)
 }
 
 pub fn create_basic_user(user: &BasicUser) -> Result<(), SecurityError> {
@@ -512,11 +625,20 @@ pub fn create_basic_user(user: &BasicUser) -> Result<(), SecurityError> {
 
     let hashed_user = user.to_hased_user()?;
 
-    hashed_user.save()
+    finish_account_write(
+        "write",
+        create_entity_checked(
+            USER_ENTITY.as_bytes(),
+            &hashed_user.username,
+            &hashed_user.to_data_map(),
+            &account_fields(&hashed_user.username),
+            |tx| remove_rights(tx, &hashed_user.username),
+        ),
+    )
 }
 
 pub fn change_user_password(username: &[u8], new_password: &[u8]) -> Result<(), SecurityError> {
-    change_password(username, new_password, b"")
+    change_password(username, new_password, b"", None)
 }
 
 pub fn change_user_password_keeping_session(
@@ -524,94 +646,186 @@ pub fn change_user_password_keeping_session(
     new_password: &[u8],
     session_id: &[u8],
 ) -> Result<(), SecurityError> {
-    change_password(username, new_password, session_id)
+    change_password(username, new_password, session_id, None)
+}
+
+pub fn change_selected_user_password(
+    username: &[u8],
+    new_password: &[u8],
+    session_id: &[u8],
+    unclaimed: Option<&[u8]>,
+) -> Result<(), SecurityError> {
+    change_password(username, new_password, session_id, unclaimed)
 }
 
 fn change_password(
     username: &[u8],
     new_password: &[u8],
     kept_session_id: &[u8],
+    unclaimed: Option<&[u8]>,
 ) -> Result<(), SecurityError> {
-    let Some(u) = engine::read_entity_by_id(USER_ENTITY.as_bytes(), username) else {
-        return Err(SecurityError::UserNotFound(username.to_vec()));
-    };
+    match engine::read_stored_document(USER_ENTITY.as_bytes(), username) {
+        StoredDocument::Absent | StoredDocument::Null => {
+            return Err(SecurityError::UserNotFound(username.to_vec()));
+        }
+        StoredDocument::Readable(data) => {
+            BasicHashedUser::from_data_map(&data)?;
+        }
+        StoredDocument::Damaged(_) | StoredDocument::ReadFailed(_) => {}
+    }
 
-    let mut user = BasicHashedUser::from_data_map(&u)?;
+    let session_credentials = if kept_session_id.is_empty() {
+        None
+    } else {
+        let session = get_session(kept_session_id)?.ok_or(SecurityError::SessionEnded)?;
+        Some(session.credentials)
+    };
 
     let key = create_key_file_or_get_key()?;
 
-    user.password = hash_password(new_password, &key)?;
+    let password = hash_password(new_password, &key)?;
 
-    user.save()?;
+    let written = edit_entity(USER_ENTITY.as_bytes(), username, |tx, current| {
+        keep_unclaimed(tx, unclaimed)?;
+        let Some(mut data) = current else {
+            return Err(Box::new(SecurityError::UserNotFound(username.to_vec())));
+        };
+        let user = BasicHashedUser::from_data_map(&data)?;
+        if session_credentials.as_ref().is_some_and(|credentials| {
+            *credentials != credentials_fingerprint(user.password.as_bytes())
+        }) {
+            return Err(Box::new(SecurityError::SessionEnded));
+        }
 
-    delete_user_sessions_except(
+        data.insert("password".to_string(), Value::String(password.clone()));
+
+        Ok((data, account_fields(&user.username)))
+    });
+    finish_account_write("write", written)?;
+
+    let removed = delete_user_sessions_except(
         username,
         kept_session_id,
-        &credentials_fingerprint(user.password.as_bytes()),
-    )
+        &credentials_fingerprint(password.as_bytes()),
+    );
+    report_unsaved_sessions(username, removed);
+
+    Ok(())
 }
 
 pub fn change_user_role(username: &[u8], new_role: &[u8]) -> Result<(), SecurityError> {
-    let Some(u) = engine::read_entity_by_id(USER_ENTITY.as_bytes(), username) else {
-        return Err(SecurityError::UserNotFoundWrapped(username.to_vec()));
-    };
+    change_selected_user_role(username, new_role, None)
+}
 
-    if new_role != ROLE_ADMIN.as_bytes() && new_role != ROLE_USER.as_bytes() {
-        return Err(SecurityError::InvalidRole);
-    }
+pub fn change_selected_user_role(
+    username: &[u8],
+    new_role: &[u8],
+    unclaimed: Option<&[u8]>,
+) -> Result<(), SecurityError> {
+    let mut role_changed = false;
+    let written = edit_entity(USER_ENTITY.as_bytes(), username, |tx, current| {
+        keep_unclaimed(tx, unclaimed)?;
+        let Some(mut data) = current else {
+            return Err(Box::new(SecurityError::UserNotFoundWrapped(
+                username.to_vec(),
+            )));
+        };
 
-    let mut user = BasicHashedUser::from_data_map(&u)?;
+        if new_role != ROLE_ADMIN.as_bytes() && new_role != ROLE_USER.as_bytes() {
+            return Err(Box::new(SecurityError::InvalidRole));
+        }
 
-    if new_role != ROLE_ADMIN.as_bytes() && is_last_admin(username) {
-        return Err(SecurityError::LastAdmin);
-    }
+        let user = BasicHashedUser::from_data_map(&data)?;
 
-    let role_changed = user.role.0.as_bytes() != new_role;
-    user.role = Role::new(text(new_role));
+        if new_role != ROLE_ADMIN.as_bytes()
+            && user.role.is_admin()
+            && !another_admin_remains(tx, username)?
+        {
+            return Err(Box::new(SecurityError::LastAdmin));
+        }
 
-    user.save()?;
+        role_changed = user.role.0.as_bytes() != new_role;
+        data.insert("role".to_string(), Value::String(text(new_role)));
+
+        Ok((data, account_fields(&user.username)))
+    });
+    finish_account_write("write", written)?;
 
     if role_changed {
-        return delete_user_sessions(username);
+        report_unsaved_sessions(username, delete_user_sessions(username));
     }
 
     Ok(())
 }
 
 pub fn delete_basic_user(username: &[u8]) -> Result<(), SecurityError> {
+    delete_selected_user(username, None).map(drop)
+}
+
+pub fn delete_selected_user(
+    username: &[u8],
+    unclaimed: Option<&[u8]>,
+) -> Result<bool, SecurityError> {
     if username == DEFAULT_ADMIN_USERNAME.as_bytes() {
         return Err(SecurityError::DefaultAdminProtected);
     }
 
-    if is_last_admin(username) {
-        return Err(SecurityError::LastAdmin);
-    }
+    let mut held = false;
+    let written = delete_entity_checked(USER_ENTITY.as_bytes(), username, |tx| {
+        keep_unclaimed(tx, unclaimed)?;
+        let content = tx.try_read(USER_ENTITY.as_bytes(), username);
+        held = engine::entity_exists(USER_ENTITY.as_bytes(), username);
+        let may_be_admin = match content {
+            Ok(Some(data)) => {
+                BasicHashedUser::from_data_map(&data).is_ok_and(|user| user.role.is_admin())
+            }
+            Ok(None) => held,
+            Err(err) => match err.downcast_ref::<Unreadable>() {
+                Some(unreadable) if unreadable.is_damaged() => held,
+                Some(_) => return Err(Box::new(SecurityError::AccountNotRead)),
+                None => return Err(err),
+            },
+        };
+        if may_be_admin && !another_admin_remains(tx, username)? {
+            return Err(Box::new(SecurityError::LastAdmin));
+        }
 
-    engine::delete_entity_by_id(USER_ENTITY.as_bytes(), username);
+        remove_rights(tx, username)
+    });
+    finish_account_write("delete", written)?;
 
-    delete_user_sessions(username)
+    report_unsaved_sessions(username, delete_user_sessions(username));
+
+    Ok(held)
 }
 
-fn is_admin_value(v: Option<&Value>) -> bool {
-    matches!(v, Some(Value::String(s)) if s == ROLE_ADMIN)
+fn remove_rights(tx: &mut Tx<'_>, username: &[u8]) -> Result<(), BoxError> {
+    if delete_user_acls_in(tx, username) {
+        Ok(())
+    } else {
+        Err(Box::new(SecurityError::InvalidUserData("access rights")))
+    }
 }
 
-fn is_last_admin(username: &[u8]) -> bool {
-    let Some(u) = engine::read_entity_by_id(USER_ENTITY.as_bytes(), username) else {
-        return false;
-    };
-    if !is_admin_value(u.get("role")) {
-        return false;
+fn another_admin_remains(tx: &mut Tx<'_>, username: &[u8]) -> Result<bool, BoxError> {
+    for id in entity_ids(USER_ENTITY.as_bytes()) {
+        if id == username {
+            continue;
+        }
+        let data = match tx.try_read(USER_ENTITY.as_bytes(), &id) {
+            Ok(data) => data,
+            Err(err) if err.is::<Unreadable>() => None,
+            Err(err) => return Err(err),
+        };
+        if data
+            .and_then(|data| BasicHashedUser::from_data_map(&data).ok())
+            .is_some_and(|user| user.role.is_admin())
+        {
+            return Ok(true);
+        }
     }
 
-    let users = list_basic_users().unwrap_or_default();
-
-    let admins = users
-        .iter()
-        .filter(|user| is_admin_value(user.get("role")))
-        .count();
-
-    admins <= 1
+    Ok(false)
 }
 
 pub(crate) fn hex_string(b: &[u8]) -> String {

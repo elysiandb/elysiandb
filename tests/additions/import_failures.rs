@@ -295,8 +295,8 @@ fn test_an_import_into_a_closed_store_rejects_every_document() {
     assert_eq!(logs.count(r#"msg="write failed""#), 1);
 }
 
-struct FailingDisk {
-    fs: FailingSyncFs,
+pub(crate) struct FailingDisk {
+    pub(crate) fs: FailingSyncFs,
     previous: storage::Hooks,
 }
 
@@ -309,7 +309,7 @@ impl Drop for FailingDisk {
     }
 }
 
-fn setup_on_a_failing_disk() -> (crate::hook::Setup, FailingDisk) {
+pub(crate) fn setup_on_a_failing_disk() -> (crate::hook::Setup, FailingDisk) {
     setup_on_a_disk(None)
 }
 
@@ -430,7 +430,9 @@ fn setup_on_a_disk_that_fills_at(marker: &str) -> (crate::hook::Setup, FailingDi
     (setup, disk)
 }
 
-fn setup_on_a_fillable_disk(marker: &str) -> (crate::hook::Setup, FailingDisk, Arc<AtomicI64>) {
+pub(crate) fn setup_on_a_fillable_disk(
+    marker: &str,
+) -> (crate::hook::Setup, FailingDisk, Arc<AtomicI64>) {
     let free = Arc::new(AtomicI64::new(1 << 40));
     let low_reads = Arc::new(AtomicUsize::new(0));
     let (space, reads) = (free.clone(), low_reads.clone());

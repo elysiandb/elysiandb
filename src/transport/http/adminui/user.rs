@@ -1,10 +1,11 @@
+use crate::durable::find_errno;
 use crate::gocompat::json;
 use crate::httpd::{
-    RequestCtx, STATUS_BAD_REQUEST, STATUS_INTERNAL_SERVER_ERROR, STATUS_NO_CONTENT,
-    STATUS_TOO_MANY_REQUESTS, STATUS_UNAUTHORIZED,
+    RequestCtx, STATUS_BAD_REQUEST, STATUS_INSUFFICIENT_STORAGE, STATUS_INTERNAL_SERVER_ERROR,
+    STATUS_NO_CONTENT, STATUS_SERVICE_UNAVAILABLE, STATUS_TOO_MANY_REQUESTS, STATUS_UNAUTHORIZED,
 };
 use crate::json_struct;
-use crate::security::{self, ByteString, Role, SESSION_COOKIE_NAME};
+use crate::security::{self, ByteString, Role, SESSION_COOKIE_NAME, SecurityError};
 use crate::transport::http::observe;
 
 json_struct! {
@@ -58,15 +59,19 @@ pub fn login_controller(ctx: &mut RequestCtx) {
         }
     };
 
-    let session =
-        match security::create_session(&user.username, user.role.clone(), security::SESSION_TTL) {
-            Ok(session) => session,
-            Err(err) => {
-                observe::set_error(ctx, &err);
-                ctx.set_status_code(STATUS_INTERNAL_SERVER_ERROR);
-                return;
-            }
-        };
+    let session = match security::create_verified_session(&user, security::SESSION_TTL) {
+        Ok(Some(session)) => session,
+        Ok(None) => {
+            security::record_refused_login(req.username.as_bytes(), source);
+            ctx.set_status_code(STATUS_UNAUTHORIZED);
+            return;
+        }
+        Err(err) => {
+            observe::set_error(ctx, &err);
+            ctx.set_status_code(STATUS_INTERNAL_SERVER_ERROR);
+            return;
+        }
+    };
 
     security::set_session_cookie(ctx, &session);
     security::log_login(&user.username, source);
@@ -81,16 +86,36 @@ pub fn login_controller(ctx: &mut RequestCtx) {
     ctx.set_body(body);
 }
 
+const LOGOUT_NOT_SAVED: &str = r#"{"error":"the session is closed, but this could not be saved: it may be accepted again after a restart of the server"}"#;
+
+pub fn logout_failure_status(err: &SecurityError) -> u16 {
+    match err {
+        SecurityError::Fs(cause) if find_errno(cause, libc::ENOSPC) => STATUS_INSUFFICIENT_STORAGE,
+        SecurityError::Fs(_) => STATUS_SERVICE_UNAVAILABLE,
+        _ => STATUS_INTERNAL_SERVER_ERROR,
+    }
+}
+
 pub fn logout_controller(ctx: &mut RequestCtx) {
     let id = ctx.request.header.cookie(SESSION_COOKIE_NAME).to_vec();
-    if !id.is_empty() {
-        let _ = security::delete_session(&id);
-    }
+    let removed = if id.is_empty() {
+        Ok(())
+    } else {
+        security::delete_session(&id)
+    };
 
     security::log_logout(&security::get_current_username(ctx));
     security::clear_session_cookie(ctx);
 
-    ctx.set_status_code(STATUS_NO_CONTENT);
+    let Err(err) = removed else {
+        ctx.set_status_code(STATUS_NO_CONTENT);
+        return;
+    };
+
+    observe::set_error(ctx, &err);
+    ctx.set_status_code(logout_failure_status(&err));
+    ctx.set_content_type("application/json");
+    ctx.set_body_string(LOGOUT_NOT_SAVED);
 }
 
 pub fn me_controller(ctx: &mut RequestCtx) {

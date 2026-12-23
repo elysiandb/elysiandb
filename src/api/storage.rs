@@ -503,14 +503,105 @@ pub fn get_list_of_ids(
 }
 
 pub fn delete_entity_by_id(entity: &[u8], id: &[u8]) {
-    log_write_error(
-        "delete",
-        entity,
-        update(|tx| {
-            tx.delete(entity, id);
-            Ok(())
-        }),
-    );
+    let _ = delete_entity_reporting(entity, id);
+}
+
+pub(crate) fn delete_entity_reporting(entity: &[u8], id: &[u8]) -> Result<(), String> {
+    let written = update(|tx| {
+        tx.delete(entity, id);
+        Ok(())
+    });
+    let Err(err) = written else {
+        return Ok(());
+    };
+    let cause = err.to_string();
+    log_write_error("delete", entity, Err(err));
+
+    Err(cause)
+}
+
+#[derive(Debug)]
+pub(crate) struct EntityExists;
+
+impl fmt::Display for EntityExists {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("entity already exists")
+    }
+}
+
+impl std::error::Error for EntityExists {}
+
+#[derive(Debug)]
+pub(crate) struct InvalidDocument(pub(crate) Vec<ValidationError>);
+
+impl fmt::Display for InvalidDocument {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("validation failed")
+    }
+}
+
+impl std::error::Error for InvalidDocument {}
+
+fn put_validated(
+    tx: &mut Tx<'_>,
+    entity: &[u8],
+    data: &mut Map,
+    fields: &ByteFields,
+) -> Result<(), BoxError> {
+    fields.apply(data);
+    let errors = write_entity_tx(tx, entity, data, true, fields);
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(Box::new(InvalidDocument(errors)))
+    }
+}
+
+pub(crate) fn create_entity_checked<F>(
+    entity: &[u8],
+    id: &[u8],
+    data: &Map,
+    fields: &ByteFields,
+    mut prepare: F,
+) -> Result<(), BoxError>
+where
+    F: FnMut(&mut Tx<'_>) -> Result<(), BoxError>,
+{
+    update(|tx| {
+        tx.exists(entity, id);
+        if entity_exists(entity, id) {
+            return Err(Box::new(EntityExists));
+        }
+
+        prepare(tx)?;
+        put_validated(tx, entity, &mut deep_copy_document(data), fields)
+    })
+}
+
+pub(crate) fn edit_entity<F>(entity: &[u8], id: &[u8], mut edit: F) -> Result<(), BoxError>
+where
+    F: FnMut(&mut Tx<'_>, Option<Map>) -> Result<(Map, ByteFields), BoxError>,
+{
+    update(|tx| {
+        let current = tx.read(entity, id);
+        let (mut data, fields) = edit(tx, current)?;
+        put_validated(tx, entity, &mut data, &fields)
+    })
+}
+
+pub(crate) fn delete_entity_checked<F>(
+    entity: &[u8],
+    id: &[u8],
+    mut check: F,
+) -> Result<(), BoxError>
+where
+    F: FnMut(&mut Tx<'_>) -> Result<(), BoxError>,
+{
+    update(|tx| {
+        check(tx)?;
+        tx.delete(entity, id);
+        Ok(())
+    })
 }
 
 pub fn entity_ids(entity: &[u8]) -> Vec<Vec<u8>> {

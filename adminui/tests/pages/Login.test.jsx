@@ -15,6 +15,24 @@ describe("Login", () => {
         expectNoRawTranslationKeys();
     });
 
+    it("says that the logout was not saved", () => {
+        useAccountStore.setState({ logoutNotSaved: true });
+        renderWithProviders(<Login />, { language: "fr" });
+
+        expect(screen.getByRole("alert")).toHaveTextContent(
+            "Vous êtes déconnecté, mais le serveur n'a pas pu l'enregistrer."
+        );
+        expectNoRawTranslationKeys();
+        useAccountStore.setState({ logoutNotSaved: false });
+    });
+
+    it("shows no alert otherwise", () => {
+        useAccountStore.setState({ logoutNotSaved: false });
+        renderWithProviders(<Login />);
+
+        expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    });
+
     it("starts with empty credentials", () => {
         renderWithProviders(<Login />);
 

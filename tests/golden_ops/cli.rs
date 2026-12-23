@@ -73,13 +73,26 @@ const MARKERS: [(&str, &str, &str); 15] = [
     ("restore not gzip", GO_GZIP, "invalid gzip header"),
 ];
 
+const EXIT_ONE: [&str; 4] = [
+    "create-user off",
+    "create-user user mode",
+    "change-password user mode",
+    "delete-user user mode",
+];
+
 const RESET_HELP: &str = "\x1b[1mreset\x1b[0m  Reset the database";
 const REPAIR_LOG_AND_RESET_HELP: &str = "\x1b[1mrepair-log\x1b[0m  Check that the log replays, or skip a batch of the log that cannot be applied: elysiandb repair-log --check | --lsn <first>-<last>\n  \x1b[1mreset\x1b[0m  Reset the database";
 
 const BACKUP_HELP: &str = "elysiandb backup [--output <folder>] [--url <address of a live instance> [--user <name>] [--token <token>]]";
 const SKIP_BACKUP_HELP: &str = "elysiandb backup [--output <folder>] [--skip-unreadable] [--url <address of a live instance> [--user <name>] [--token <token>]], or elysiandb backup --show-keys to print the names of the KV keys that block it, which can be secrets, without writing an archive";
 
-const GO_TEXTS: [(&str, &str, &str, &str); 8] = [
+const GO_TEXTS: [(&str, &str, &str, &str); 9] = [
+    (
+        "delete-user user mode",
+        "stdout",
+        "User 'ghost' deleted successfully.",
+        "user \"ghost\" not found",
+    ),
     ("unknown command", "stdout", BACKUP_HELP, SKIP_BACKUP_HELP),
     ("help command", "stdout", BACKUP_HELP, SKIP_BACKUP_HELP),
     (
@@ -410,11 +423,14 @@ fn check(name: &str, row: &Value, got: &Run, stdout: &str, stderr: &str) {
         with_durability_shown(&with_crash_recovery_shown(stderr, true), "fsync"),
         "{name}: stderr"
     );
-    assert_eq!(
-        Some(got.exit),
-        row.get("exit").and_then(Value::as_i64),
-        "{name}: exit code"
-    );
+    let go = row.get("exit").and_then(Value::as_i64);
+    let expected = if EXIT_ONE.contains(&name) {
+        assert_eq!(go, Some(0), "{name}: the Go exit code is not 0");
+        Some(1)
+    } else {
+        go
+    };
+    assert_eq!(Some(got.exit), expected, "{name}: exit code");
 }
 
 fn expected_rows() -> BTreeMap<String, Value> {
@@ -507,6 +523,7 @@ fn cli_golden_matches_go() {
     let expected = expected_rows();
 
     let (mut local, mut invalid, mut remote) = (0usize, 0usize, Vec::new());
+    let mut exit_one = 0usize;
     for (i, row) in rows.iter().enumerate() {
         let name = str_field(row, "name");
         let args = strings(row, "args");
@@ -545,9 +562,11 @@ fn cli_golden_matches_go() {
         let stderr = resolve(name, "stderr", str_field(row, "stderr"));
         check(name, row, &got, &stdout, &stderr);
         local += 1;
+        exit_one += usize::from(EXIT_ONE.contains(&name));
     }
 
     assert_eq!(local, LOCAL_ROWS);
+    assert_eq!(exit_one, EXIT_ONE.len());
     assert_eq!(invalid, INVALID_ROWS);
     assert_eq!(replay_remote(&remote), REMOTE_ROWS);
     assert_eq!(local + invalid + remote.len(), ROWS);
@@ -791,7 +810,7 @@ fn a_closed_stdout_ends_the_cli_with_sigpipe() {
 #[test]
 fn password_prompt_at_the_end_of_input_fails() {
     let (seen, exit) = create_user_on_terminal(b"\x04", None);
-    assert_eq!(exit, 0);
+    assert_eq!(exit, 1);
     assert!(
         contains(
             &seen,

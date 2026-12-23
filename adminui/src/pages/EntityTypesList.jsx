@@ -30,7 +30,7 @@ export default function EntityTypesList() {
 
     const handleCreate = async () => {
         if (!newEntityName.trim()) return;
-        const name = newEntityName;
+        const name = newEntityName.trim();
         try {
             await createEntityType(name);
         } catch {

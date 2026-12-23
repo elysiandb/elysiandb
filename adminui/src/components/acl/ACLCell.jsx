@@ -1,30 +1,17 @@
-import { Spinner, Form } from "react-bootstrap";
-import { useEffect, useState } from "react";
+import { Form } from "react-bootstrap";
 
-export default function ACLCell({ entity, permissions, onChange }) {
-    const [current, setCurrent] = useState(null);
-    const [initial, setInitial] = useState(null);
-
-    useEffect(() => {
-        if (permissions) {
-            setCurrent(permissions);
-            setInitial(permissions);
-        }
-    }, [permissions]);
-
-    if (!current) {
+export default function ACLCell({ entity, permissions, initial, onChange }) {
+    if (!permissions) {
         return null;
     }
 
     const toggle = (key) => {
-        const updated = { ...current, [key]: !current[key] };
-        setCurrent(updated);
-        onChange(entity, updated, initial);
+        onChange(entity, { ...permissions, [key]: !permissions[key] }, initial);
     };
 
     return (
         <Form className="d-flex flex-column gap-1">
-            {Object.entries(current).map(([permission, enabled]) => (
+            {Object.entries(permissions).map(([permission, enabled]) => (
                 <Form.Check
                     key={permission}
                     type="checkbox"

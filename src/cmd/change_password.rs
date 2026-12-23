@@ -1,7 +1,7 @@
 use crate::globals::{self, GOLD, RED, RESET};
 use crate::security::{self, SecurityError};
 
-use super::cmd::{print, printf, println, read_password, scanln_word};
+use super::cmd::{mark_failed, print, printf, println, read_password, scanln_word};
 
 pub fn change_password() {
     let Some(cfg) = globals::config() else {
@@ -11,6 +11,7 @@ pub fn change_password() {
         printf(format!(
             "{GOLD}Authentication is disabled in the configuration.{RESET}\n"
         ));
+        mark_failed();
         return;
     }
 
@@ -19,6 +20,7 @@ pub fn change_password() {
         printf(format!(
             "{GOLD}Create user command only supports basic and user authentication modes.{RESET}\n"
         ));
+        mark_failed();
         return;
     }
 
@@ -32,6 +34,7 @@ pub fn change_password() {
         Ok(p) => p,
         Err(err) => {
             printf(format!("{RED}Failed to read password: {err}{RESET}\n"));
+            mark_failed();
             return;
         }
     };
@@ -45,12 +48,14 @@ pub fn change_password() {
             printf(format!(
                 "{RED}Failed to read password confirmation: {err}{RESET}\n"
             ));
+            mark_failed();
             return;
         }
     };
 
     if password != confirm {
         printf(format!("{RED}Passwords do not match.{RESET}\n"));
+        mark_failed();
         return;
     }
 
@@ -80,4 +85,5 @@ fn failed_to_update(err: &SecurityError) {
     out.extend_from_slice(RESET.as_bytes());
     out.push(b'\n');
     printf(out);
+    mark_failed();
 }

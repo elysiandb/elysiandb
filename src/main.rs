@@ -221,7 +221,20 @@ fn run() {
         init_admin();
     }
     handler();
-    cmd::close_storage();
+    let closed = cmd::close_storage();
+    if changes_accounts(&args[0]) && (cmd::take_failed() || !closed) {
+        cmd::exit(1);
+    }
+}
+
+fn changes_accounts(command: &[u8]) -> bool {
+    [
+        cmd::CREATE_USER_COMMAND,
+        cmd::CHANGE_PASSWORD_COMMAND,
+        cmd::DELETE_USER_COMMAND,
+    ]
+    .iter()
+    .any(|name| name.as_bytes() == command)
 }
 
 fn uses_accounts(command: &[u8]) -> bool {

@@ -12,7 +12,7 @@ use crate::httpd::{
     STATUS_BAD_REQUEST, STATUS_INSUFFICIENT_STORAGE, STATUS_INTERNAL_SERVER_ERROR,
     STATUS_SERVICE_UNAVAILABLE, Server, ServerConfig, bind_tcp4,
 };
-use crate::httprouter::Router;
+use crate::httprouter::{Router, trim_slashes};
 use crate::kv;
 use crate::log::{self, Logger};
 use crate::metrics::{self, HttpPathSample};
@@ -57,23 +57,21 @@ pub fn changes_data(ctx: &RequestCtx) -> bool {
         return false;
     }
 
-    let path = ctx.path();
-    if path.starts_with(b"/kv/") {
-        return true;
-    }
-    if !path.starts_with(b"/api/") {
+    let path = ctx.uri().path_original();
+    if ctx.is_post()
+        && matches!(
+            trim_slashes(path),
+            b"api/query" | b"api/security/login" | b"api/security/logout"
+        )
+    {
         return false;
     }
-    if path == b"/api/query" || path.starts_with(b"/api/security/log") {
-        return false;
-    }
-
-    true
+    path.starts_with(b"/kv/") || path.starts_with(b"/api/")
 }
 
 pub fn refuse_writes_without_disk(next: Handler) -> Handler {
     Arc::new(move |ctx: &mut RequestCtx| {
-        let reset = ctx.is_post() && ctx.path() == b"/reset";
+        let reset = ctx.is_post() && ctx.uri().path_original() == b"/reset";
         if !changes_data(ctx) && !reset {
             next(ctx);
             return;

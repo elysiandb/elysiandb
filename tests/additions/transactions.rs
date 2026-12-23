@@ -60,6 +60,13 @@ fn ensure_user(username: &str, role: Role) {
 }
 
 fn grant(username: &str, permissions: &[Permission]) {
+    let role = if username == security::DEFAULT_ADMIN_USERNAME {
+        Role::admin()
+    } else {
+        Role::user()
+    };
+    ensure_user(username, role);
+
     let mut perms = acl::new_permissions();
     for p in permissions {
         perms[*p as usize] = true;

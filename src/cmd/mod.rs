@@ -22,7 +22,7 @@ pub use cmd::{
     PrintfHook, REPAIR_LOG_COMMAND, RESET_COMMAND, RESTORE_COMMAND, ReadPasswordHook,
     SERVER_COMMAND, exit, flag_args, get_available_commands, get_handlers, opens_storage, print,
     print_help, printf, println, read_password, set_exit, set_flag_args, set_os_args, set_printf,
-    set_read_password, set_stdin, set_stdout, terminal_password, write_stderr,
+    set_read_password, set_stdin, set_stdout, take_failed, terminal_password, write_stderr,
 };
 pub use create_user::create_user;
 pub use delete_user::delete_user;

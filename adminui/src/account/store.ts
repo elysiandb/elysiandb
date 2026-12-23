@@ -7,11 +7,13 @@ export const useAccountStore = create(
     combine(
       {
         account: null as undefined | null | Account,
+        logoutNotSaved: false,
       },
       (set) => ({
         setAccount: (account: Account | null) => set({ account }),
+        setLogoutNotSaved: (logoutNotSaved: boolean) => set({ logoutNotSaved }),
       })
     ),
-    { name: "account" }
+    { name: "account", partialize: (state) => ({ account: state.account }) }
   )
 );
