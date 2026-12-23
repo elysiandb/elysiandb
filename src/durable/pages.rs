@@ -129,8 +129,20 @@ pub fn open_page_store(
     limit: i64,
     seg_size: i64,
 ) -> Result<Arc<PageStore>, FsError> {
+    open_page_store_with(fs, dir, limit, seg_size, true)
+}
+
+pub(crate) fn open_page_store_with(
+    fs: Option<Arc<dyn Fs>>,
+    dir: &Path,
+    limit: i64,
+    seg_size: i64,
+    make_folder: bool,
+) -> Result<Arc<PageStore>, FsError> {
     let fs = or(fs);
-    fs.mkdir_all(dir, 0o755)?;
+    if make_folder {
+        fs.mkdir_all(dir, 0o755)?;
+    }
 
     let seg_size = if seg_size <= 0 {
         PAGE_SEGMENT_SIZE
@@ -176,7 +188,11 @@ pub fn open_page_store(
     };
     s.limit.store(limit, Ordering::SeqCst);
 
-    let entries = s.fs.read_dir(dir)?;
+    let entries = match s.fs.read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if !make_folder && err.is_not_exist() => Vec::new(),
+        Err(err) => return Err(err),
+    };
 
     for e in entries {
         let name = e.name().as_bytes();

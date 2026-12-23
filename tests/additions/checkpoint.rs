@@ -452,18 +452,29 @@ fn test_a_missing_manifest_reports_the_previous_checkpoint() {
 }
 
 #[test]
-fn test_an_unreadable_manifest_file_reports_the_previous_checkpoint() {
+fn test_a_manifest_file_that_cannot_be_opened_stops_the_start() {
     let _serial = crate::serial();
     let dir = TempDir::new();
     two_checkpoints(dir.path());
     let manifest = dir.path().join(durable::MANIFEST_FILE);
 
-    let lines = fallback_lines(&reopened(dir.path(), Some(Arc::new(ManifestEio))));
-    let reason = format!(
-        "MANIFEST: open {}: Input/output error (os error 5)",
+    let message = match ariane::open(ariane::Options {
+        folder: dir.path().to_path_buf(),
+        shards: 2,
+        durability: journal::Mode::Write,
+        fs: Some(Arc::new(ManifestEio)),
+        ..ariane::Options::default()
+    }) {
+        Ok(_) => panic!("the folder opened"),
+        Err(err) => err.to_string(),
+    };
+
+    let start = format!(
+        "cannot read MANIFEST: open {}: Input/output error (os error 5). Nothing was changed. ",
         manifest.display()
     );
-    assert_eq!(lines, vec![expected_line(&reason)]);
+    assert!(message.starts_with(&start), "{message}");
+    assert!(message.contains("move MANIFEST out of it"), "{message}");
 }
 
 #[test]

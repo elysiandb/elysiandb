@@ -21,6 +21,8 @@ const NAMED_SEGMENTS: usize = 10;
 
 static UNREADABLE_KEYS: Throttle = Throttle::new(Duration::from_secs(60));
 
+const LOST_KEYS: &str = "an old log segment is missing, too short or damaged, keys stored in it cannot be read: if log files were moved, put the originals back and start again, or else write these keys again or delete them, see the documentation";
+
 pub type KvValue = Result<Option<Vec<u8>>, KvUnreadable>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,6 +74,21 @@ impl UnreadableKeys {
 
     pub fn count(&self) -> usize {
         self.count
+    }
+
+    fn per_segment(&self) -> impl Iterator<Item = KvUnreadable> + '_ {
+        self.faults
+            .iter()
+            .map(|(&segment, &fault)| KvUnreadable { segment, fault })
+    }
+
+    pub fn checked(&self) -> String {
+        let mut text = format!("KV keys that cannot be read: {}.", self.count);
+        if let Some(first) = self.per_segment().next() {
+            text.push_str(&format!(" First cause: {first}."));
+        }
+
+        format!("{text}\n{}.", crate::globals::SHOW_KEYS_HINT)
     }
 
     pub fn counted(&self) -> String {
@@ -335,6 +352,34 @@ impl Engine {
             log_unreadable(unreadable);
         }
         Some((entry.value.clone(), entry.expires_at))
+    }
+
+    pub(crate) fn unreadable_keys(&self) -> UnreadableKeys {
+        let now = unix_now();
+        let mut found = UnreadableKeys::default();
+        for shard in &self.kv.shards {
+            for entry in shard.read().values() {
+                if let Err(unreadable) = &entry.value
+                    && !has_expired(entry.expires_at, now)
+                {
+                    found.add(*unreadable);
+                }
+            }
+        }
+
+        found
+    }
+
+    pub(crate) fn report_unreadable_keys(&self) {
+        for unreadable in self.unreadable_keys().per_segment() {
+            ENGINE_LOG.error(
+                LOST_KEYS,
+                crate::kv![
+                    "segment" => unreadable.segment,
+                    "err" => log::display(&unreadable),
+                ],
+            );
+        }
     }
 
     #[doc(hidden)]

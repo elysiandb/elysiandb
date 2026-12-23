@@ -431,7 +431,7 @@ fn check(label: &str, e: &Engine, keys: &Keys, docs: &Docs) {
     for (k, v) in keys {
         assert_eq!(
             e.kv_get(k)
-                .map(|(got, _)| got.ok().flatten().unwrap_or_default()),
+                .and_then(|(got, _)| got.ok().map(Option::unwrap_or_default)),
             Some(v.clone()),
             "{label}: key {}",
             String::from_utf8_lossy(k)

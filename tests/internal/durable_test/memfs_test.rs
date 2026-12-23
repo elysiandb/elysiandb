@@ -161,19 +161,16 @@ impl MemFs {
         let out = new_mem_fs();
         {
             let mut o = out.lock();
-            for (name, &idx) in &m.names {
-                let n = &m.nodes[idx];
-                let c = o.add(MemNode {
+            for n in &m.nodes {
+                o.add(MemNode {
                     data: n.data.clone(),
-                    synced: n.data.clone(),
+                    synced: n.synced.clone(),
                     shared: None,
                 });
-                o.names.insert(name.clone(), c);
-                o.durable.insert(name.clone(), c);
             }
-            for d in &m.dirs {
-                o.dirs.insert(d.clone());
-            }
+            o.names = m.names.clone();
+            o.durable = m.durable.clone();
+            o.dirs = m.dirs.clone();
         }
         out
     }

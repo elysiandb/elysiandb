@@ -1,7 +1,8 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::error::Error as StdError;
 use std::fmt;
+use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,13 +12,18 @@ use std::time::{Duration, Instant};
 
 use super::check::{Document, Expected};
 use super::fs::{File, Fs};
+use super::header::{self, HeaderRepair, Start, follows};
+use super::loss::{Accept, Found, LogIncomplete, Loss, LossChanged};
 use super::record::{
-    BATCH_MAGIC, Error, Location, Position, Record, SEGMENT_HEADER_SIZE, append_batch, batch_size,
-    check_batches, check_kinds, check_segment_header, decode_batch, segment_header,
+    BATCH_HEADER_SIZE, BATCH_MAGIC, Batch, Error, Location, Position, Record, SEGMENT_HEADER_SIZE,
+    append_batch, batch_fits, batch_payload, batch_size, check_batches, check_segment_header,
+    decode_batch, is_empty_batch, read_batch, recover_batch, segment_header, whole_batch,
 };
-use crate::durable::{self, FsError, OpenFlags, filepath};
+use crate::durable::{self, DirEntry, FsError, OpenFlags, filepath, find_errno};
 use crate::gocompat::errors::{self as goerrors, BoxError};
+use crate::gocompat::time as gotime;
 use crate::gocompat::{sort, strconv};
+use crate::log::{self, Throttle};
 use crate::sync::{Condvar, Mutex, RwLock, Signal, Stop, Ticker, spawn};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -34,6 +40,16 @@ const RETIRE_GRACE: Duration = Duration::from_secs(2 * 60);
 const SEGMENT_SUFFIX: &str = ".seg";
 const DAMAGED_SUFFIX: &str = ".damaged";
 const CHUNK_BUFFER_SIZE: usize = 64 << 10;
+const LOST_START: usize = 512;
+const FILE_JUMP: u32 = 1_000_000;
+pub(super) const LSN_JUMP: u64 = 1 << 32;
+const EARLIER_DAMAGE: &str = "the previous checkpoint is used and the log ends before write <n>: recorded writes are missing, so documents, keys, accounts and access rights may be missing or back to an earlier state. A damaged part of the log was set aside by an earlier start. Check your recent data, or restore a backup";
+const UNSIZED_AT_START: &str = "cannot read the size of a log segment";
+const UNSIZED_LEFT_ASIDE: &str = "cannot read the size of a log segment, it is left aside";
+static UNSIZED_WARNINGS: Throttle = Throttle::new(Duration::from_secs(60));
+pub(crate) const UNCHANGED: &str = "Nothing was changed. ";
+pub(crate) const REFUSAL_END: &str =
+    "Start again first. If the error stays, check the disk and the permissions of the data folder.";
 
 pub type WriteErrorHook = Arc<dyn Fn(&(dyn StdError + Send + Sync + 'static)) + Send + Sync>;
 
@@ -47,6 +63,7 @@ pub struct Options {
     pub fs: Option<Arc<dyn Fs>>,
     pub on_write_error: Option<WriteErrorHook>,
     pub sync_bytes: i64,
+    pub changed_at_start: bool,
 }
 
 #[derive(Clone)]
@@ -62,6 +79,21 @@ struct RetiredFile {
     id: u32,
     file: Arc<dyn File>,
     since: Instant,
+}
+
+struct Cut {
+    id: u32,
+    file: Arc<dyn File>,
+    at: u64,
+    header: Option<Vec<u8>>,
+    tail: Option<Vec<u8>>,
+}
+
+enum Content {
+    Blank,
+    Partial,
+    Header,
+    Data,
 }
 
 struct State {
@@ -81,11 +113,19 @@ struct State {
     held_len: usize,
     rewrite: bool,
     failures: u64,
+    fresh: Option<u32>,
+    unloaded: Vec<u32>,
+    cited_lsn: u64,
+    named_lsns: Vec<u64>,
+    checkpointed_at: Option<String>,
+    accept: Option<(Accept, Vec<Loss>)>,
+    replayed: u64,
 }
 
 #[derive(Default)]
 struct Files {
     files: HashMap<u32, Arc<dyn File>>,
+    created: HashSet<u32>,
     dirty: HashSet<u32>,
     dir_unsynced: bool,
     retired: Vec<RetiredFile>,
@@ -109,6 +149,7 @@ pub struct Journal {
 
     holds: AtomicI32,
     sync_mu: Mutex<()>,
+    names_mu: Mutex<()>,
     sync_kick: Signal,
     unsynced: AtomicU64,
     syncing_len: AtomicUsize,
@@ -160,7 +201,83 @@ pub fn segment_name(id: u32) -> String {
     format!("{id:06}{SEGMENT_SUFFIX}")
 }
 
-pub fn open(dir: &Path, mut opts: Options) -> Result<Arc<Journal>, FsError> {
+#[derive(Debug)]
+struct Refused {
+    cause: Box<dyn StdError + Send + Sync>,
+    changed_at_start: bool,
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let unchanged = if self.changed_at_start { "" } else { UNCHANGED };
+        write!(f, "{}. {unchanged}{REFUSAL_END}", self.cause)
+    }
+}
+
+impl StdError for Refused {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        Some(&*self.cause)
+    }
+}
+
+#[derive(Debug)]
+struct UnreadableSize {
+    id: u32,
+    path: PathBuf,
+    cause: FsError,
+}
+
+impl fmt::Display for UnreadableSize {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "cannot read the size of {}: {}",
+            self.path.display(),
+            self.cause.io_error()
+        )
+    }
+}
+
+impl StdError for UnreadableSize {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        Some(&self.cause)
+    }
+}
+
+struct Listed {
+    sized: Vec<SegmentInfo>,
+    unsized_: Vec<UnreadableSize>,
+    taken: u32,
+    aside: BTreeSet<u32>,
+}
+
+fn entry_size(fs: &dyn Fs, path: &Path, entry: &DirEntry) -> Result<u64, FsError> {
+    if let Some(size) = entry.size() {
+        return Ok(size);
+    }
+
+    if let Some(errno) = entry.size_errno() {
+        return Err(FsError::new(
+            "stat",
+            path,
+            io::Error::from_raw_os_error(errno),
+        ));
+    }
+
+    let f = fs.open_file(path, OpenFlags::RDONLY, 0o600)?;
+    let size = f.size();
+    let _ = f.close();
+    size
+}
+
+pub fn open(dir: &Path, opts: Options) -> Result<Arc<Journal>, FsError> {
+    let journal = open_without_folder(dir, opts);
+    journal.fs.mkdir_all(dir, 0o700)?;
+
+    Ok(journal)
+}
+
+pub(crate) fn open_without_folder(dir: &Path, mut opts: Options) -> Arc<Journal> {
     let fs = durable::or(opts.fs.take());
     opts.fs = Some(fs.clone());
 
@@ -175,9 +292,7 @@ pub fn open(dir: &Path, mut opts: Options) -> Result<Arc<Journal>, FsError> {
         opts.max_pending = DEFAULT_MAX_PENDING;
     }
 
-    fs.mkdir_all(dir, 0o700)?;
-
-    Ok(Arc::new(Journal {
+    Arc::new(Journal {
         dir: dir.to_path_buf(),
         opts,
         fs,
@@ -196,6 +311,13 @@ pub fn open(dir: &Path, mut opts: Options) -> Result<Arc<Journal>, FsError> {
             held_len: 0,
             rewrite: false,
             failures: 0,
+            fresh: None,
+            unloaded: Vec::new(),
+            cited_lsn: 0,
+            named_lsns: Vec::new(),
+            checkpointed_at: None,
+            accept: None,
+            replayed: 0,
             attempts: 0,
             closed: false,
         }),
@@ -209,13 +331,14 @@ pub fn open(dir: &Path, mut opts: Options) -> Result<Arc<Journal>, FsError> {
         threads: Mutex::new(Vec::new()),
         holds: AtomicI32::new(0),
         sync_mu: Mutex::new(()),
+        names_mu: Mutex::new(()),
         sync_kick: Signal::new(),
         unsynced: AtomicU64::new(0),
         syncing_len: AtomicUsize::new(0),
         room_wanted: AtomicBool::new(false),
         draining: AtomicBool::new(false),
         files: RwLock::new(Files::default()),
-    }))
+    })
 }
 
 fn new_chunk_cap(size: usize) -> usize {
@@ -277,6 +400,42 @@ pub struct BatchAt {
     pub crc: u32,
 }
 
+impl BatchAt {
+    fn of(data: &[u8], segment: u32, pos: usize, size: usize) -> BatchAt {
+        BatchAt {
+            segment,
+            offset: pos as u32,
+            size: size as u32,
+            crc: u32::from_le_bytes([data[pos + 8], data[pos + 9], data[pos + 10], data[pos + 11]]),
+        }
+    }
+}
+
+pub enum Replayed<'a> {
+    Recovering {
+        at: &'a BatchAt,
+        lsns: (u64, u64),
+    },
+    Batch {
+        recs: &'a mut [Record],
+        at: &'a BatchAt,
+    },
+    SettingAside {
+        stats: &'a ReplayStats,
+    },
+    Unrecognised {
+        segment: u32,
+        last_lsn: u64,
+        cited: &'a mut bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scan {
+    Done,
+    Left { damaged_at: Option<u32> },
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReplayStats {
     pub set_aside: Vec<u32>,
@@ -285,9 +444,209 @@ pub struct ReplayStats {
     pub records: usize,
     pub truncated: i64,
     pub last_lsn: u64,
+    pub repaired: bool,
+    pub empty_last: Option<u32>,
+    pub headers: Vec<HeaderRepair>,
+    pub unloaded: Vec<u32>,
+    pub reached: u64,
+    pub listed: Vec<SegmentInfo>,
+    pub aside: BTreeSet<u32>,
+    pub taken: u32,
+    pub missing_before: Option<String>,
+    pub found: Option<Found>,
 }
 
-fn valid_batch_after(data: &[u8], mut from: usize, segment: u32) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Beyond {
+    Follows,
+    CutShort,
+    Apart,
+}
+
+struct Pass<F> {
+    apply: F,
+    failure: Option<BoxError>,
+    losses: Vec<Loss>,
+    lost: bool,
+    accepting: bool,
+    gap: bool,
+    keeps: bool,
+    absent: Vec<Loss>,
+    hole: Option<(u32, u32)>,
+    later_holes: Vec<(u32, u32)>,
+    ranges: Vec<(u32, u32)>,
+}
+
+impl<F> Pass<F>
+where
+    F: FnMut(Replayed<'_>) -> Result<(), BoxError>,
+{
+    fn cites(&mut self, segment: u32, last_lsn: u64) -> Result<bool, BoxError> {
+        let mut cited = false;
+        let asked = (self.apply)(Replayed::Unrecognised {
+            segment,
+            last_lsn,
+            cited: &mut cited,
+        });
+        if let Err(err) = asked
+            && self.failure.is_none()
+        {
+            return Err(err);
+        }
+
+        Ok(cited)
+    }
+
+    fn check_behind(
+        &mut self,
+        unloaded: u32,
+        behind: &[SegmentInfo],
+        last_lsn: u64,
+    ) -> Result<(), BoxError> {
+        for seg in behind {
+            if self.cites(seg.id, last_lsn)? {
+                self.losses.push(Loss::Header {
+                    segment: unloaded,
+                    carried: None,
+                });
+                break;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn step(&mut self, step: Replayed<'_>) {
+        if self.losses.is_empty() && (self.accepting || !self.lost) && self.failure.is_none() {
+            self.failure = (self.apply)(step).err();
+        }
+    }
+
+    fn reach(&mut self, recs: &[Record], last: u64, reached: &mut u64) {
+        let Some(first) = recs.first().map(|r| r.lsn) else {
+            return;
+        };
+        if let Some(hole) = self.hole.take() {
+            let later = std::mem::take(&mut self.later_holes);
+            if !follows(first, last.saturating_add(LSN_JUMP + 1)) {
+                note_missing(&mut self.absent, hole.0);
+                self.ranges
+                    .extend(std::iter::once(hole).chain(later).map(numbers));
+                self.lost = true;
+            }
+        }
+        let next = reached.wrapping_add(1);
+        self.gap |= first > next && !follows(first, next);
+        if !self.gap {
+            *reached = recs.iter().map(|r| r.lsn).fold(*reached, u64::max);
+        }
+    }
+}
+
+fn note_missing(losses: &mut Vec<Loss>, segment: u32) {
+    let named = |loss: &Loss| matches!(*loss, Loss::Missing { segment: id, .. } if id == segment);
+    if !losses.iter().any(named) {
+        losses.push(Loss::Missing {
+            segment,
+            checkpoint: false,
+        });
+    }
+}
+
+fn holes(from: u32, listed: &[SegmentInfo], aside: &BTreeSet<u32>) -> Vec<(u32, u32)> {
+    let mut found = Vec::new();
+    let mut next = from.max(1);
+    for seg in listed.iter().filter(|s| s.id >= from) {
+        for &id in aside.range(next.min(seg.id)..seg.id) {
+            if id != next {
+                break;
+            }
+            next += 1;
+        }
+        if next < seg.id {
+            found.push((next, seg.id));
+        }
+        next = next.max(seg.id.saturating_add(1));
+    }
+
+    found
+}
+
+fn jumped((first, next): (u32, u32)) -> bool {
+    next - first >= FILE_JUMP - 1
+}
+
+fn numbers((first, next): (u32, u32)) -> (u32, u32) {
+    (first, next - 1)
+}
+
+pub(crate) fn missing_ranges(mut found: Vec<(u32, u32)>, aside: &BTreeSet<u32>) -> Vec<(u32, u32)> {
+    found.sort_unstable();
+    let mut joined: Vec<(u32, u32)> = Vec::new();
+    for (first, last) in found {
+        match joined.last_mut() {
+            Some(prev) if first <= prev.1.saturating_add(1) => prev.1 = prev.1.max(last),
+            _ => joined.push((first, last)),
+        }
+    }
+
+    let mut ranges = Vec::new();
+    for (first, last) in joined {
+        let mut next = Some(first);
+        for &kept in aside.range(first..=last) {
+            ranges.extend(next.filter(|&n| n < kept).map(|n| (n, kept - 1)));
+            next = kept.checked_add(1);
+        }
+        ranges.extend(next.filter(|&n| n <= last).map(|n| (n, last)));
+    }
+
+    ranges
+}
+
+fn lost_at_checkpoint(
+    segments: &[SegmentInfo],
+    from: Position,
+    aside: &BTreeSet<u32>,
+    copied: bool,
+) -> Option<Loss> {
+    let segment = from.segment;
+    let recorded = from.offset as usize > SEGMENT_HEADER_SIZE;
+    match segments.iter().find(|s| s.id == segment) {
+        Some(found) => {
+            (recorded && found.size < i64::from(from.offset)).then_some(Loss::Short { segment })
+        }
+        None if aside.contains(&segment) => None,
+        None => {
+            let first = from.offset == 0 && segment == 1 && (copied || !segments.is_empty());
+            let ends = segment > 1 && segments.iter().all(|s| s.id < segment);
+            (recorded || first || ends).then_some(Loss::Missing {
+                segment,
+                checkpoint: recorded,
+            })
+        }
+    }
+}
+
+pub(super) const SEARCHED_BYTES: usize = 128 << 20;
+
+fn note_damage<F>(
+    read_only: bool,
+    later: &[SegmentInfo],
+    apply: &mut F,
+    stats: &mut ReplayStats,
+) -> Result<(), BoxError>
+where
+    F: FnMut(Replayed<'_>) -> Result<(), BoxError>,
+{
+    stats.set_aside.extend(later.iter().map(|s| s.id));
+    if !read_only && (!stats.set_aside.is_empty() || !stats.damaged.is_empty()) {
+        apply(Replayed::SettingAside { stats })?;
+    }
+
+    Ok(())
+}
+
+fn valid_batch_after(data: &[u8], mut from: usize, budget: &mut usize) -> bool {
     let magic = BATCH_MAGIC.to_le_bytes();
 
     while from < data.len() {
@@ -296,13 +655,143 @@ fn valid_batch_after(data: &[u8], mut from: usize, segment: u32) -> bool {
         };
 
         from += i;
-        if decode_batch(&data[from..], segment, from as u32).is_ok() {
+        let at = &data[from..];
+        let cost = BATCH_HEADER_SIZE + batch_payload(at).map_or(0, <[u8]>::len);
+        if cost > *budget {
+            return true;
+        }
+        *budget -= cost;
+
+        if whole_batch(at).is_some() || is_empty_batch(at) {
             return true;
         }
         from += 1;
     }
 
     false
+}
+
+fn lost_start(data: &[u8]) -> bool {
+    data.first_chunk::<LOST_START>()
+        .is_some_and(|start| start.iter().all(|&b| b == 0))
+}
+
+fn read_segment(f: &dyn File, id: u32) -> Result<Vec<u8>, BoxError> {
+    let mut data = vec![0u8; f.size()? as usize];
+    let (n, err) = f.read_at(&mut data, 0);
+    match err {
+        Some(e) if !e.is_eof() => Err(Box::new(e)),
+        _ if n != data.len() => Err(Box::new(Error::ShortRead(id))),
+        _ => Ok(data),
+    }
+}
+
+fn holds_data(f: &dyn File, id: u32, size: u64) -> Result<bool, BoxError> {
+    let mut block = vec![0u8; CHUNK_BUFFER_SIZE];
+    let mut at = 0;
+    while at < size {
+        let len = (size - at).min(CHUNK_BUFFER_SIZE as u64) as usize;
+        let (n, err) = f.read_at(&mut block[..len], at);
+        match err {
+            Some(e) if !e.is_eof() => return Err(Box::new(e)),
+            _ if n != len => return Err(Box::new(Error::ShortRead(id))),
+            _ => {}
+        }
+        if block[..len].iter().any(|&b| b != 0) {
+            return Ok(true);
+        }
+        at += len as u64;
+    }
+    Ok(false)
+}
+
+fn content_in(f: &dyn File, id: u32) -> Result<Content, BoxError> {
+    let size = f.size()?;
+    if size == SEGMENT_HEADER_SIZE as u64 && check_segment_header(&read_segment(f, id)?, id).is_ok()
+    {
+        return Ok(Content::Header);
+    }
+    if !holds_data(f, id, size)? {
+        return Ok(Content::Blank);
+    }
+    if size < SEGMENT_HEADER_SIZE as u64 {
+        return Ok(Content::Partial);
+    }
+
+    Ok(Content::Data)
+}
+
+fn empty_unused_segment(f: &dyn File, id: u32, path: &Path) -> Result<(), BoxError> {
+    let size = f.size()?;
+    if size <= SEGMENT_HEADER_SIZE as u64 {
+        return Ok(());
+    }
+    if holds_data(f, id, size)? {
+        return Err(Box::new(Error::SegmentHoldsData {
+            segment: id,
+            path: std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()),
+        }));
+    }
+    f.truncate(0)?;
+
+    Ok(())
+}
+
+#[derive(Debug)]
+struct TailNotKept {
+    segment: u32,
+    path: PathBuf,
+    dir: PathBuf,
+    needed: usize,
+    cause: FsError,
+}
+
+impl fmt::Display for TailNotKept {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "cannot write a copy of the damaged end of segment {} to {} ({} bytes needed): {}; the log was not changed, free {} bytes in {} and start again",
+            self.segment,
+            self.path.display(),
+            self.needed,
+            self.cause,
+            self.needed,
+            self.dir.display()
+        )
+    }
+}
+
+impl StdError for TailNotKept {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        Some(&self.cause)
+    }
+}
+
+#[derive(Debug)]
+struct FreshNotCreated {
+    segment: u32,
+    path: PathBuf,
+    dir: PathBuf,
+    cause: BoxError,
+}
+
+impl fmt::Display for FreshNotCreated {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "cannot create log segment {} at {} ({SEGMENT_HEADER_SIZE} bytes needed): {}; the log was not changed, free some disk space in {} or check its permissions, then start again",
+            self.segment,
+            self.path.display(),
+            self.cause,
+            self.dir.display()
+        )
+    }
+}
+
+impl StdError for FreshNotCreated {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        Some(&*self.cause)
+    }
 }
 
 impl fmt::Debug for Ticket {
@@ -354,9 +843,72 @@ impl Journal {
         self.mu.lock().next_lsn
     }
 
+    pub(crate) fn set_accept(&self, accept: Accept, unread: Vec<Loss>) {
+        self.mu.lock().accept = Some((accept, unread));
+    }
+
+    pub(crate) fn copy_exists(&self) -> bool {
+        self.list_segments()
+            .is_ok_and(|listed| !listed.aside.is_empty())
+    }
+
+    pub(crate) fn set_cited_lsn(&self, lsn: u64) {
+        self.mu.lock().cited_lsn = lsn;
+    }
+
+    pub(crate) fn set_named_lsns(&self, lsns: Vec<u64>) {
+        self.mu.lock().named_lsns = lsns;
+    }
+
+    fn unreached(&self, origin: &Start, stats: &mut ReplayStats, file: u32) -> Option<Loss> {
+        let last = origin.lsn.max(stats.last_lsn);
+        let cited = (origin.cited > stats.reached).then_some(origin.cited);
+        let named = self
+            .mu
+            .lock()
+            .named_lsns
+            .iter()
+            .copied()
+            .filter(|&n| n > last && !follows(n, last))
+            .max();
+        if cited.is_none()
+            && let Some(n) = named.filter(|&n| n - last < LSN_JUMP)
+            && stats.taken >= origin.from.segment.max(file)
+        {
+            stats.missing_before = Some(EARLIER_DAMAGE.replace("<n>", &n.to_string()));
+            return None;
+        }
+
+        cited.max(named).map(|recorded| Loss::Unreached {
+            read: stats.reached,
+            recorded,
+        })
+    }
+
+    pub(crate) fn set_checkpointed_at(&self, created_at: &[u8]) {
+        let at = gotime::parse(gotime::RFC3339, created_at)
+            .ok()
+            .map(|_| String::from_utf8_lossy(created_at).into_owned());
+        self.mu.lock().checkpointed_at = at;
+    }
+
     pub fn position(&self) -> Position {
         let st = self.mu.lock();
         Journal::position_locked(&st)
+    }
+
+    pub fn logged(&self) -> u64 {
+        let st = self.mu.lock();
+        st.replayed.saturating_add(st.appended)
+    }
+
+    pub fn mark(&self) -> (Position, u64, u64) {
+        let st = self.mu.lock();
+        (
+            Journal::position_locked(&st),
+            st.next_lsn.wrapping_sub(1),
+            st.replayed.saturating_add(st.appended),
+        )
     }
 
     fn position_locked(st: &State) -> Position {
@@ -379,7 +931,8 @@ impl Journal {
         }
 
         let size = batch_size(recs);
-        if size as i64 > i64::from(u32::MAX) - SEGMENT_HEADER_SIZE as i64 {
+        if !batch_fits(recs.len()) || size as i64 > i64::from(u32::MAX) - SEGMENT_HEADER_SIZE as i64
+        {
             return Err(Error::TooLarge(size));
         }
 
@@ -389,9 +942,16 @@ impl Journal {
         }
 
         if st.active == 0
+            || st.fresh.is_some()
             || (i64::from(st.active_size) + size as i64 > self.opts.segment_size
                 && st.active_size as usize > SEGMENT_HEADER_SIZE)
         {
+            if st.fresh.is_none() && st.active == u32::MAX {
+                return Err(Error::SegmentHoldsData {
+                    segment: st.active,
+                    path: self.segment_path(st.active),
+                });
+            }
             Journal::rotate_locked(&mut st);
         }
 
@@ -420,10 +980,17 @@ impl Journal {
     }
 
     fn rotate_locked(st: &mut State) {
-        st.active = st.active.wrapping_add(1);
+        st.active = st.fresh.take().unwrap_or(st.active.saturating_add(1));
         st.active_size = 0;
         let header = segment_header(st.active);
         Journal::append_bytes_locked(st, &header, true);
+    }
+
+    pub fn jump_lsn(&self, recorded: u64) {
+        let mut st = self.mu.lock();
+        let recorded = st.named_lsns.iter().copied().fold(recorded, u64::max);
+        let jumps = (recorded.saturating_sub(st.next_lsn) >> 32) + 1;
+        st.next_lsn = st.next_lsn.saturating_add(jumps.saturating_mul(LSN_JUMP));
     }
 
     fn tail_chunk_locked(st: &mut State, size: usize) -> usize {
@@ -619,10 +1186,19 @@ impl Journal {
         }
     }
 
+    fn sync_new_names(&self) -> Result<(), FsError> {
+        let _names = self.names_mu.lock();
+        let unsynced = std::mem::take(&mut self.files.write().dir_unsynced);
+        if unsynced && let Err(e) = self.fs.sync_dir(&self.dir) {
+            self.files.write().dir_unsynced = true;
+            return Err(e);
+        }
+        Ok(())
+    }
+
     fn flush_files(&self) -> Result<(), BoxError> {
-        let (mut ids, files, dir) = {
+        let (mut ids, files) = {
             let mut f = self.files.write();
-            let dir = std::mem::take(&mut f.dir_unsynced);
             let mut ids = Vec::with_capacity(f.dirty.len());
             let mut files = HashMap::with_capacity(f.dirty.len());
             for &id in &f.dirty {
@@ -632,15 +1208,14 @@ impl Journal {
                 }
             }
             f.dirty = HashSet::new();
-            (ids, files, dir)
+            (ids, files)
         };
 
         sort::slice(&mut ids, |a, b| a < b);
 
         let mut errs: Vec<Option<BoxError>> = Vec::new();
-        if dir && let Err(e) = self.fs.sync_dir(&self.dir) {
+        if let Err(e) = self.sync_new_names() {
             errs.push(Some(Box::new(e)));
-            self.files.write().dir_unsynced = true;
         }
         for id in ids {
             if let Err(e) = files[&id].sync() {
@@ -923,8 +1498,9 @@ impl Journal {
         filepath::join(&self.dir, segment_name(id))
     }
 
-    fn file_for(&self, segment: u32, create: bool) -> Result<Arc<dyn File>, FsError> {
-        {
+    fn file_for(&self, segment: u32, create: bool) -> Result<Arc<dyn File>, BoxError> {
+        let new = create && !self.files.read().created.contains(&segment);
+        if !new {
             let files = self.files.read();
             let mut found = files.files.get(&segment).cloned();
             if found.is_none() && !create {
@@ -944,21 +1520,26 @@ impl Journal {
             flags = flags | OpenFlags::CREATE;
         }
 
-        let f = self
-            .fs
-            .open_file(&self.segment_path(segment), flags, 0o600)?;
+        let path = self.segment_path(segment);
+        let f = if new {
+            self.sync_new_names()?;
+            self.create_segment(&path, segment)?
+        } else {
+            self.fs.open_file(&path, flags, 0o600)?
+        };
 
         {
             let mut files = self.files.write();
-            if let Some(existing) = files.files.get(&segment).cloned() {
+            if create {
+                files.created.insert(segment);
+                files.dir_unsynced = true;
+            }
+            if !new && let Some(existing) = files.files.get(&segment).cloned() {
                 drop(files);
                 let _ = f.close();
                 return Ok(existing);
             }
             files.files.insert(segment, f.clone());
-            if create {
-                files.dir_unsynced = true;
-            }
         }
 
         if create {
@@ -973,6 +1554,23 @@ impl Journal {
             if let Some(previous) = previous {
                 durable::trim_preallocated(&*previous);
             }
+        }
+
+        Ok(f)
+    }
+
+    fn create_segment(&self, path: &Path, id: u32) -> Result<Arc<dyn File>, BoxError> {
+        let flags = OpenFlags::RDWR | OpenFlags::CREATE;
+        match self.fs.open_file(path, flags | OpenFlags::EXCL, 0o600) {
+            Ok(f) => return Ok(f),
+            Err(e) if !e.is_exist() => return Err(Box::new(e)),
+            Err(_) => {}
+        }
+
+        let f = self.fs.open_file(path, flags, 0o600)?;
+        if let Err(e) = empty_unused_segment(&*f, id, path) {
+            let _ = f.close();
+            return Err(e);
         }
 
         Ok(f)
@@ -1074,10 +1672,8 @@ impl Journal {
         Ok(Cow::Borrowed(&w.buf[from..from + loc.length as usize]))
     }
 
-    pub fn bytes_from(&self, from: Position) -> i64 {
-        let Ok(segments) = self.segments() else {
-            return 0;
-        };
+    pub fn bytes_from(&self, from: Position) -> Result<i64, BoxError> {
+        let segments = self.replay_listing(from.segment)?.sized;
 
         let mut n: i64 = 0;
         for seg in segments {
@@ -1091,40 +1687,104 @@ impl Journal {
             }
         }
 
-        n.max(0)
+        Ok(n.max(0))
     }
 
     pub fn segments(&self) -> Result<Vec<SegmentInfo>, FsError> {
+        let listed = self.list_segments()?;
+        for seg in listed.unsized_ {
+            if seg.cause.is_not_exist() {
+                continue;
+            }
+
+            let (suppressed, ok) = UNSIZED_WARNINGS.allow(seg.path.as_os_str().as_bytes());
+            if ok {
+                log::warn(
+                    UNSIZED_LEFT_ASIDE,
+                    &log::with_suppressed(
+                        crate::kv![
+                            "component" => "storage",
+                            "segment" => seg.id,
+                            "err" => log::display(&seg.cause),
+                        ],
+                        suppressed,
+                    ),
+                );
+            }
+        }
+
+        Ok(listed.sized)
+    }
+
+    fn replay_listing(&self, from: u32) -> Result<Listed, BoxError> {
+        let mut listed = self.list_segments()?;
+        if let Some(i) = listed.unsized_.iter().position(|s| s.id >= from) {
+            return Err(self.refused(listed.unsized_.swap_remove(i)));
+        }
+
+        Ok(listed)
+    }
+
+    fn list_segments(&self) -> Result<Listed, FsError> {
+        let mut listed = Listed {
+            sized: Vec::new(),
+            unsized_: Vec::new(),
+            taken: 0,
+            aside: BTreeSet::new(),
+        };
         let entries = match self.fs.read_dir(&self.dir) {
             Ok(entries) => entries,
-            Err(e) if e.is_not_exist() => return Ok(Vec::new()),
+            Err(e) if e.is_not_exist() => return Ok(listed),
             Err(e) => return Err(e),
         };
 
-        let mut out = Vec::new();
+        let suffix = SEGMENT_SUFFIX.as_bytes();
         for e in entries {
             let name = e.name().as_bytes();
-            let Some(stem) = name.strip_suffix(SEGMENT_SUFFIX.as_bytes()) else {
+            let Some(at) = name.windows(suffix.len()).position(|w| w == suffix) else {
                 continue;
             };
 
-            let Ok(id) = strconv::parse_uint(stem, 10, 32) else {
+            let Ok(id) = strconv::parse_uint(&name[..at], 10, 32) else {
                 continue;
             };
 
-            let Some(size) = e.size() else {
+            let id = id as u32;
+            let rest = &name[at + suffix.len()..];
+            if !rest.is_empty() {
+                if !rest.ends_with(b".tmp")
+                    && rest
+                        .windows(DAMAGED_SUFFIX.len())
+                        .any(|w| w == DAMAGED_SUFFIX.as_bytes())
+                {
+                    listed.taken = listed.taken.max(id);
+                    if rest
+                        .strip_prefix(DAMAGED_SUFFIX.as_bytes())
+                        .is_some_and(|copy| copy.is_empty() || copy.starts_with(b"."))
+                    {
+                        listed.aside.insert(id);
+                    }
+                }
                 continue;
-            };
+            }
 
-            out.push(SegmentInfo {
-                id: id as u32,
-                size: size as i64,
-            });
+            let path = filepath::join(&self.dir, e.name());
+            match entry_size(&*self.fs, &path, &e) {
+                Ok(size) => listed.sized.push(SegmentInfo {
+                    id,
+                    size: size as i64,
+                }),
+                Err(cause) => {
+                    listed.taken = listed.taken.max(id);
+                    listed.unsized_.push(UnreadableSize { id, path, cause });
+                }
+            }
         }
 
-        sort::slice(&mut out, |a, b| a.id < b.id);
+        sort::slice(&mut listed.sized, |a, b| a.id < b.id);
+        sort::slice(&mut listed.unsized_, |a, b| a.id < b.id);
 
-        Ok(out)
+        Ok(listed)
     }
 
     pub fn active_segment(&self) -> u32 {
@@ -1135,52 +1795,409 @@ impl Journal {
     where
         F: FnMut(&mut [Record]) -> Result<(), BoxError>,
     {
-        self.replay_batches(from, false, |recs, _| apply(recs))
+        self.replay_batches(from, false, None, |step| match step {
+            Replayed::Recovering { .. }
+            | Replayed::SettingAside { .. }
+            | Replayed::Unrecognised { .. } => Ok(()),
+            Replayed::Batch { recs, .. } => apply(recs),
+        })
     }
 
     pub fn replay_batches<F>(
         &self,
         from: Position,
         read_only: bool,
-        mut apply: F,
+        cited: Option<&BTreeSet<u32>>,
+        apply: F,
     ) -> Result<ReplayStats, BoxError>
     where
-        F: FnMut(&mut [Record], &BatchAt) -> Result<(), BoxError>,
+        F: FnMut(Replayed<'_>) -> Result<(), BoxError>,
     {
         let mut stats = ReplayStats::default();
-        let segments = self.segments()?;
+        let listed = self.replay_listing(from.segment)?;
+        let taken = listed.taken;
+        let mut segments = listed.sized;
+        let present = segments.iter().any(|s| s.id == from.segment);
+        if !present {
+            self.check_not_left_out(from.segment)?;
+        }
+        if let Some(last) = segments.last().filter(|s| s.id >= from.segment)
+            && let Some(next) = last.id.checked_add(1)
+        {
+            self.check_not_left_out(next)?;
+        }
+        for seg in listed.unsized_ {
+            log::error(
+                UNSIZED_AT_START,
+                crate::kv![
+                    "component" => "storage",
+                    "segment" => seg.id,
+                    "err" => log::display(&seg.cause),
+                ],
+            );
+        }
+
+        let lsn = self.next_lsn().wrapping_sub(1);
+        let origin = Start {
+            from,
+            lsn,
+            cited: self.mu.lock().cited_lsn,
+        };
+        stats.reached = origin.lsn;
+        stats.listed = segments.clone();
+        stats.aside = listed.aside;
+        stats.taken = taken;
+        let accept = self.mu.lock().accept.clone();
+        let accepting = accept.is_some();
+        let lost = cited.and_then(|_| lost_at_checkpoint(&segments, from, &stats.aside, taken > 0));
+        let mut pass = Pass {
+            apply,
+            failure: None,
+            losses: Vec::new(),
+            lost: false,
+            accepting,
+            gap: false,
+            keeps: cited.is_some(),
+            absent: lost.into_iter().collect(),
+            hole: None,
+            later_holes: Vec::new(),
+            ranges: Vec::new(),
+        };
+        if let Some(Loss::Missing { segment, .. }) = lost {
+            pass.ranges.push((segment, segment));
+        }
+        let highest = stats.listed.last().map_or(0, |s| s.id);
+        for &id in cited.iter().flat_map(|c| c.range(from.segment..)) {
+            let listed = stats.listed.binary_search_by_key(&id, |s| s.id).is_ok();
+            if !listed && !stats.aside.contains(&id) {
+                note_missing(&mut pass.absent, id);
+                let first = if id > highest {
+                    from.segment.max(highest + 1)
+                } else {
+                    id
+                };
+                pass.ranges.push((first, id));
+            }
+        }
+        pass.lost = !pass.absent.is_empty();
+        let found = cited.map(|_| holes(from.segment, &stats.listed, &stats.aside));
+        let mut holes = found.into_iter().flatten().peekable();
+        let mut blank = Vec::new();
+        let mut fresh = None;
+        if let Some(cited) = cited {
+            let taken = cited.last().map_or(taken, |&id| id.max(taken));
+            let dropped =
+                self.drop_blank_end(&mut segments, from, taken, &mut stats, &mut blank)?;
+            let present = accepting.then_some(&stats.listed[..]);
+            fresh = Some(self.fresh_number(dropped, present, &segments, from, taken)?);
+        }
 
         let mut end = Position::default();
+        let mut replayed = 0u64;
+        let mut torn = None;
+        let mut behind: &[SegmentInfo] = &[];
         for (idx, seg) in segments.iter().enumerate() {
-            if seg.id < from.segment {
+            if seg.id < from.segment || lost == Some(Loss::Short { segment: seg.id }) {
                 continue;
             }
 
-            let last = idx == segments.len() - 1;
-            let mut start = SEGMENT_HEADER_SIZE as u32;
-            if seg.id == from.segment && from.offset > start {
-                start = from.offset;
+            let before = if seg.id == from.segment {
+                from.offset
+            } else {
+                0
+            };
+
+            while let Some(found) = holes.next_if(|hole| hole.1 <= seg.id) {
+                if pass.hole.is_none_or(jumped) {
+                    pass.hole = Some(found);
+                } else if !jumped(found) {
+                    pass.later_holes.push(found);
+                }
             }
 
             let later = &segments[idx + 1..];
-            let (stop, truncated, torn) =
-                self.replay_segment(seg.id, start, read_only, later, &mut apply, &mut stats)?;
+            let (stop, truncated, cut) = match self
+                .replay_segment(seg.id, &origin, read_only, later, &mut pass, &mut stats)
+            {
+                Ok(found) => found,
+                Err(err) => return Err(pass.failure.take().unwrap_or(err)),
+            };
+            if !pass.losses.is_empty() {
+                if accepting {
+                    continue;
+                }
+                break;
+            }
+            if stats.unloaded.last() == Some(&seg.id) {
+                let beyond = match self.goes_on(later, origin.lsn.max(stats.last_lsn)) {
+                    Ok(found) => found,
+                    Err(err) => return Err(pass.failure.take().unwrap_or(err)),
+                };
+                let idle: Vec<SegmentInfo> = stats
+                    .listed
+                    .iter()
+                    .copied()
+                    .filter(|s| s.id > seg.id)
+                    .filter(|s| beyond != Beyond::Follows || !self.used(s.id, true))
+                    .collect();
+                if let Err(err) = pass.check_behind(seg.id, &idle, stats.last_lsn) {
+                    return Err(pass.failure.take().unwrap_or(err));
+                }
+                if beyond == Beyond::Apart {
+                    behind = later;
+                    break;
+                }
+                if !accepting && !pass.losses.is_empty() {
+                    break;
+                }
+                continue;
+            }
 
             stats.truncated += truncated;
             end = Position {
                 segment: seg.id,
                 offset: stop,
             };
+            replayed = replayed.saturating_add(u64::from(stop.saturating_sub(before)));
 
-            if torn && !last {
-                for seg in later {
-                    stats.set_aside.push(seg.id);
-                    if !read_only {
-                        self.set_aside(seg.id)?;
-                    }
-                }
+            if let Some(cut) = cut {
+                torn = Some((cut, later));
                 break;
             }
+        }
+
+        if accepting || pass.losses.is_empty() {
+            for id in blank {
+                if let Err(err) = self.check_uncited(id, stats.last_lsn, &mut pass) {
+                    return Err(pass.failure.take().unwrap_or(err));
+                }
+            }
+        }
+
+        let other_damage = match (cited, fresh) {
+            (Some(cited), Some(fresh)) => {
+                torn.as_ref().is_some_and(|(cut, later)| {
+                    cut.header.is_some()
+                        || cut.tail.is_some()
+                        || later
+                            .iter()
+                            .any(|s| cited.contains(&s.id) || self.used(s.id, false))
+                }) || !stats.headers.is_empty()
+                    || !behind.is_empty()
+                    || (!present && fresh != 1 && !stats.aside.contains(&from.segment))
+                    || segments
+                        .iter()
+                        .any(|s| s.id == from.segment && s.size < i64::from(from.offset))
+                    || cited.range(from.segment..).any(|&id| {
+                        segments.iter().find(|s| s.id == id).is_none_or(|s| {
+                            let size = match &torn {
+                                Some((cut, _)) if cut.id == id => cut.at as i64,
+                                _ => s.size,
+                            };
+                            size <= SEGMENT_HEADER_SIZE as i64
+                        })
+                    })
+            }
+            _ => false,
+        };
+        let damaged = other_damage
+            || !stats.unloaded.is_empty()
+            || (fresh.is_some() && !present && stats.aside.contains(&from.segment));
+
+        pass.ranges.extend(pass.later_holes.drain(..).map(numbers));
+        for hole in pass.hole.take().into_iter().chain(holes) {
+            if !jumped(hole) {
+                note_missing(&mut pass.absent, hole.0);
+                pass.ranges.push(numbers(hole));
+            }
+        }
+        let mut unread = Vec::new();
+        for &loss in accept.iter().flat_map(|(_, unread)| unread) {
+            if let Loss::Missing { segment, .. } = loss {
+                note_missing(&mut pass.absent, segment);
+                unread.push((segment, segment));
+            } else if !pass.absent.contains(&loss) {
+                pass.absent.push(loss);
+            }
+        }
+        pass.absent.append(&mut pass.losses);
+        pass.losses = pass.absent;
+        if pass.losses.is_empty() && cited.is_some() {
+            let file = segments.last().map_or(0, |s| s.id);
+            pass.losses
+                .extend(self.unreached(&origin, &mut stats, file));
+        }
+        if !pass.losses.is_empty() {
+            for loss in &pass.losses {
+                if let Loss::Missing { segment, .. } = *loss {
+                    self.check_not_left_out(segment)?;
+                }
+            }
+            let mut missing = missing_ranges(pass.ranges, &stats.aside);
+            missing.append(&mut unread);
+            let missing = missing_ranges(missing, &BTreeSet::new());
+            let unrecognised = pass
+                .losses
+                .iter()
+                .any(|loss| matches!(loss, Loss::Header { .. }));
+            if !accepting || unrecognised {
+                return Err(Box::new(LogIncomplete {
+                    losses: pass.losses,
+                    missing,
+                    dir: self.dir.clone(),
+                    changed_at_start: self.opts.changed_at_start,
+                    copies: !stats.aside.is_empty(),
+                }));
+            }
+            let damaged_at = torn
+                .as_ref()
+                .filter(|(cut, later)| {
+                    cut.tail.is_some() || cut.header.is_some() || !later.is_empty()
+                })
+                .map(|(cut, _)| (cut.id, cut.at));
+            let skipped = torn.as_ref().map_or(behind, |(_, later)| *later);
+            stats.found = Some(Found {
+                losses: pass.losses,
+                missing,
+                from,
+                written: self.mu.lock().checkpointed_at.clone(),
+                base: origin.lsn,
+                recorded: origin.cited,
+                reached: stats.reached,
+                last_lsn: stats.last_lsn,
+                damaged_at,
+                not_read: skipped
+                    .iter()
+                    .map(|s| s.id)
+                    .chain(stats.unloaded.iter().copied())
+                    .collect(),
+                listed: stats.listed.clone(),
+            });
+        }
+        if let Some((Accept::Confirm(expected), _)) = &accept
+            && stats.found.as_ref() != Some(&**expected)
+        {
+            return Err(Box::new(LossChanged));
+        }
+        let accepted = stats.found.is_some();
+        if accepted {
+            torn = None;
+            behind = &[];
+            stats.headers.clear();
+            stats.unloaded.clear();
+            stats.truncated = 0;
+        }
+        if let Some(failure) = pass.failure {
+            return Err(failure);
+        }
+        if !read_only {
+            self.fs.mkdir_all(&self.dir, 0o700)?;
+        }
+
+        if damaged || accepted || torn.is_some() {
+            stats.empty_last = None;
+        }
+
+        let after = torn.as_ref().map_or(behind, |(_, later)| *later);
+        if torn.is_some() || !after.is_empty() {
+            note_damage(read_only, after, &mut pass.apply, &mut stats)?;
+        }
+
+        let mut repaired = fresh.filter(|_| (damaged || accepted) && !read_only);
+        if !read_only {
+            if let Some((cut, _)) = &torn
+                && let Some(tail) = &cut.tail
+                && let Err(e) = self.keep_damaged_tail(cut.id, tail)
+            {
+                return Err(e);
+            }
+            if let Some(id) = repaired {
+                let path = self.segment_path(id);
+                let unused = !behind.is_empty()
+                    && self
+                        .fs
+                        .open_file(&path, OpenFlags::RDONLY, 0o600)
+                        .is_err_and(|e| e.is_not_exist());
+                if let Err(e) = self.create_fresh(id) {
+                    if unused {
+                        let _ = self.fs.remove(&path);
+                    }
+                    let full = find_errno(e.as_ref(), libc::ENOSPC);
+                    if full && !behind.is_empty() {
+                        return Err(Box::new(Error::SetAsideOnFullDisk));
+                    }
+                    if other_damage || accepted || !full {
+                        return Err(e);
+                    }
+                    repaired = None;
+                }
+            }
+            self.rewrite_headers(&stats.headers)?;
+            if !behind.is_empty()
+                && let Err(e) = behind
+                    .iter()
+                    .try_for_each(|seg| {
+                        let to = self.free_name(seg.id)?;
+                        self.fs.rename(&self.segment_path(seg.id), &to)
+                    })
+                    .and_then(|()| self.fs.sync_dir(&self.dir))
+            {
+                if find_errno(&e, libc::ENOSPC) {
+                    return Err(Box::new(Error::SetAsideOnFullDisk));
+                }
+                return Err(Box::new(e));
+            }
+            if let Some((cut, later)) = &torn {
+                for seg in *later {
+                    self.set_aside(seg.id)?;
+                }
+                self.fs.sync_dir(&self.dir)?;
+                cut.file.truncate(cut.at)?;
+                if let Some(header) = &cut.header
+                    && let (_, Some(e)) = cut.file.write_at(header, 0)
+                {
+                    return Err(Box::new(e));
+                }
+                cut.file.sync()?;
+            }
+        }
+
+        if !read_only && end.segment != 0 {
+            for seg in &segments {
+                if (from.segment..=end.segment).contains(&seg.id)
+                    && !stats.unloaded.contains(&seg.id)
+                {
+                    self.file_for(seg.id, false)?.sync()?;
+                }
+            }
+            self.fs.sync_dir(&self.dir)?;
+        }
+
+        if !read_only {
+            for &id in &stats.unloaded {
+                if repaired.is_some() {
+                    match self.keep_unloaded(id) {
+                        Ok(()) => continue,
+                        Err(e) if !find_errno(e.as_ref(), libc::ENOSPC) => return Err(e),
+                        Err(_) => {}
+                    }
+                }
+                self.report_in_place(id);
+                self.mu.lock().unloaded.push(id);
+            }
+        }
+
+        if let Some(id) = repaired {
+            end = Position {
+                segment: id,
+                offset: SEGMENT_HEADER_SIZE as u32,
+            };
+            stats.repaired = true;
+        } else if end.segment == 0 && fresh.is_some() && from.offset != 0 {
+            end = Position {
+                segment: from.segment,
+                offset: from.offset.max(SEGMENT_HEADER_SIZE as u32),
+            };
         }
 
         let mut st = self.mu.lock();
@@ -1194,6 +2211,10 @@ impl Journal {
                 Ordering::SeqCst,
             );
         }
+        st.replayed = replayed;
+        if repaired.is_none() && !read_only {
+            st.fresh = fresh;
+        }
         if stats.last_lsn.wrapping_add(1) > st.next_lsn {
             st.next_lsn = stats.last_lsn.wrapping_add(1);
         }
@@ -1202,13 +2223,149 @@ impl Journal {
         Ok(stats)
     }
 
-    fn keep_damaged_tail(&self, id: u32, tail: &[u8]) -> Result<(), FsError> {
+    fn content_of(&self, id: u32) -> Result<Content, BoxError> {
+        let f = self
+            .fs
+            .open_file(&self.segment_path(id), OpenFlags::RDONLY, 0o600)?;
+        let content = content_in(&*f, id);
+        let _ = f.close();
+
+        content
+    }
+
+    fn drop_blank_end(
+        &self,
+        segments: &mut Vec<SegmentInfo>,
+        from: Position,
+        taken: u32,
+        stats: &mut ReplayStats,
+        blank: &mut Vec<u32>,
+    ) -> Result<Option<u32>, BoxError> {
+        let mut dropped = None;
+        while let Some(&last) = segments.last() {
+            let held = last.id == from.segment && from.offset as usize > SEGMENT_HEADER_SIZE;
+            if held || last.id < from.segment || last.id <= taken {
+                break;
+            }
+            let content = self.content_of(last.id)?;
+            if matches!(content, Content::Data) {
+                break;
+            }
+            if !matches!(content, Content::Header) {
+                blank.push(last.id);
+            }
+            segments.pop();
+            if let Some((_, above, size)) = dropped.replace((last.id, content, last.size))
+                && !matches!(above, Content::Header)
+            {
+                stats.truncated += size;
+            }
+        }
+
+        match dropped {
+            Some((id, Content::Blank, _)) => stats.empty_last = Some(id),
+            Some((_, Content::Partial, size)) => stats.truncated += size,
+            _ => {}
+        }
+
+        Ok(dropped.map(|(id, _, _)| id))
+    }
+
+    fn fresh_number(
+        &self,
+        dropped: Option<u32>,
+        present: Option<&[SegmentInfo]>,
+        kept: &[SegmentInfo],
+        from: Position,
+        taken: u32,
+    ) -> Result<u32, Error> {
+        match (present, dropped) {
+            (Some(present), _) => self.number_after(present, from, taken),
+            (None, Some(id)) => Ok(id),
+            (None, None) => self.number_after(kept, from, taken),
+        }
+    }
+
+    fn number_after(
+        &self,
+        segments: &[SegmentInfo],
+        from: Position,
+        taken: u32,
+    ) -> Result<u32, Error> {
+        let unused = from.segment == 1 && from.offset as usize <= SEGMENT_HEADER_SIZE;
+        let recorded = if unused { 0 } else { from.segment };
+        let highest = segments.last().map_or(0, |s| s.id).max(taken).max(recorded);
+
+        highest
+            .checked_add(1)
+            .ok_or_else(|| Error::SegmentHoldsData {
+                segment: highest,
+                path: self.segment_path(highest),
+            })
+    }
+
+    fn create_fresh(&self, id: u32) -> Result<(), BoxError> {
+        self.write_fresh(id).map_err(|cause| {
+            Box::new(FreshNotCreated {
+                segment: id,
+                path: self.segment_path(id),
+                dir: self.dir.clone(),
+                cause,
+            }) as BoxError
+        })
+    }
+
+    fn write_fresh(&self, id: u32) -> Result<(), BoxError> {
+        let header = segment_header(id).to_vec();
+        self.write_chunks(&[Arc::new(Chunk {
+            segment: id,
+            offset: 0,
+            cap: header.len(),
+            data: header,
+            fresh: true,
+        })])?;
+        self.file_for(id, false)?.sync()?;
+        self.sync_new_names()?;
+
+        Ok(())
+    }
+
+    fn refused(&self, cause: impl StdError + Send + Sync + 'static) -> BoxError {
+        Box::new(Refused {
+            cause: Box::new(cause),
+            changed_at_start: self.opts.changed_at_start,
+        })
+    }
+
+    fn check_not_left_out(&self, id: u32) -> Result<(), BoxError> {
+        match self
+            .fs
+            .open_file(&self.segment_path(id), OpenFlags::RDONLY, 0o600)
+        {
+            Ok(f) => {
+                let _ = f.close();
+                Err(self.refused(Error::UnlistedSegment(id)))
+            }
+            Err(e) if e.is_not_exist() => Ok(()),
+            Err(e) => Err(self.refused(e)),
+        }
+    }
+
+    fn keep_damaged_tail(&self, id: u32, tail: &[u8]) -> Result<(), Box<TailNotKept>> {
         let path = filepath::join(
             &self.dir,
             format!("{}.tail{DAMAGED_SUFFIX}", segment_name(id)),
         );
 
-        durable::write_file_atomic(&*self.fs, &path, |w| w.write(tail))
+        durable::write_file_atomic(&*self.fs, &path, |w| w.write(tail)).map_err(|cause| {
+            Box::new(TailNotKept {
+                segment: id,
+                path,
+                dir: self.dir.clone(),
+                needed: tail.len(),
+                cause,
+            })
+        })
     }
 
     fn set_aside(&self, id: u32) -> Result<(), FsError> {
@@ -1219,18 +2376,163 @@ impl Journal {
         self.fs.rename(&path, Path::new(&to))
     }
 
-    fn check_later_segments(&self, later: &[SegmentInfo]) -> Result<(), Error> {
+    fn keep_unloaded(&self, id: u32) -> Result<(), BoxError> {
+        let path = self.segment_path(id);
+        let f = match self.fs.open_file(&path, OpenFlags::RDWR, 0o600) {
+            Ok(f) => f,
+            Err(e) if e.is_not_exist() => return Ok(self.fs.sync_dir(&self.dir)?),
+            Err(e) => return Err(Box::new(e)),
+        };
+        let synced = f.sync();
+        let _ = f.close();
+        synced?;
+
+        let to = self.free_name(id)?;
+        self.fs.rename(&path, &to)?;
+        self.report_unloaded(id, &to, true);
+        self.fs.sync_dir(&self.dir)?;
+
+        Ok(())
+    }
+
+    fn free_name(&self, id: u32) -> Result<PathBuf, FsError> {
+        let entries = self.fs.read_dir(&self.dir)?;
+        let first = format!("{}{DAMAGED_SUFFIX}", segment_name(id));
+        let mut name = first.clone();
+        let mut copy = 1u32;
+        while entries
+            .iter()
+            .any(|e| e.name().as_bytes() == name.as_bytes())
+        {
+            copy = copy.saturating_add(1);
+            name = format!("{first}.{copy}");
+        }
+        Ok(filepath::join(&self.dir, name))
+    }
+
+    fn report_in_place(&self, id: u32) {
+        let path = self.segment_path(id);
+        match self.fs.open_file(&path, OpenFlags::RDONLY, 0o600) {
+            Ok(f) => {
+                let _ = f.close();
+            }
+            Err(e) if e.is_not_exist() => return,
+            Err(_) => {}
+        }
+        self.report_unloaded(id, &path, false);
+    }
+
+    fn report_unloaded(&self, id: u32, path: &Path, renamed: bool) {
+        let at = self.mu.lock().checkpointed_at.clone();
+        header::report_unloaded(id, path, at.as_deref(), renamed);
+    }
+
+    fn used(&self, id: u32, loaded: bool) -> bool {
+        let path = self.segment_path(id);
+        let f = self.fs.open_file(&path, OpenFlags::RDONLY, 0o600);
+        let data = f.ok().and_then(|f| read_segment(&*f, id).ok());
+        data.is_none_or(|data| {
+            !(loaded && lost_start(&data)) && data.iter().skip(SEGMENT_HEADER_SIZE).any(|&b| b != 0)
+        })
+    }
+
+    fn goes_on(&self, later: &[SegmentInfo], base: u64) -> Result<Beyond, BoxError> {
+        let mut beyond = Beyond::Follows;
+        let mut budget = SEARCHED_BYTES;
         for seg in later {
             let path = self.segment_path(seg.id);
-            let Ok(f) = self.fs.open_file(&path, OpenFlags::RDONLY, 0o600) else {
-                continue;
+            let f = match self.fs.open_file(&path, OpenFlags::RDONLY, 0o600) {
+                Ok(f) => f,
+                Err(e) if e.is_not_exist() => continue,
+                Err(e) => return Err(Box::new(e)),
             };
 
-            let mut data = vec![0u8; f.size().unwrap_or(0) as usize];
-            let (n, _) = f.read_at(&mut data, 0);
+            let data = read_segment(&*f, seg.id);
+            let _ = f.close();
+            let data = data?;
+            let used = data
+                .get(SEGMENT_HEADER_SIZE..)
+                .is_some_and(|rest| rest.iter().any(|&b| b != 0));
+            if !used {
+                continue;
+            }
+            if beyond == Beyond::Follows {
+                if lost_start(&data) {
+                    continue;
+                }
+                if header::opens(&data, seg.id, base)? {
+                    return Ok(Beyond::Follows);
+                }
+                if check_segment_header(&data, seg.id).is_err() {
+                    return Ok(Beyond::Apart);
+                }
+                beyond = Beyond::CutShort;
+            }
+            if valid_batch_after(&data, SEGMENT_HEADER_SIZE, &mut budget) {
+                return Ok(Beyond::Apart);
+            }
+        }
+
+        Ok(beyond)
+    }
+
+    pub(crate) fn keep_unloaded_before(&self, segment: u32) -> Result<(), BoxError> {
+        let due: Vec<u32> = self
+            .mu
+            .lock()
+            .unloaded
+            .iter()
+            .copied()
+            .filter(|&id| id < segment)
+            .collect();
+        for id in due {
+            self.keep_unloaded(id)?;
+            self.mu.lock().unloaded.retain(|&other| other != id);
+        }
+
+        Ok(())
+    }
+
+    fn check_uncited<F>(&self, id: u32, last_lsn: u64, pass: &mut Pass<F>) -> Result<(), BoxError>
+    where
+        F: FnMut(Replayed<'_>) -> Result<(), BoxError>,
+    {
+        if pass.cites(id, last_lsn)? {
+            pass.losses.push(Loss::Header {
+                segment: id,
+                carried: None,
+            });
+        }
+
+        Ok(())
+    }
+
+    fn rewrite_headers(&self, headers: &[HeaderRepair]) -> Result<(), BoxError> {
+        for repair in headers {
+            let f = self.file_for(repair.segment, false)?;
+            if let (_, Some(e)) = f.write_at(&segment_header(repair.segment), 0) {
+                return Err(Box::new(e));
+            }
+            f.sync()?;
+            header::report(repair, &self.segment_path(repair.segment));
+        }
+
+        Ok(())
+    }
+
+    fn check_later_segments(&self, later: &[SegmentInfo]) -> Result<(), BoxError> {
+        for seg in later {
+            let path = self.segment_path(seg.id);
+            let f = match self.fs.open_file(&path, OpenFlags::RDONLY, 0o600) {
+                Ok(f) => f,
+                Err(e) if e.is_not_exist() => continue,
+                Err(e) => return Err(Box::new(e)),
+            };
+
+            let data = read_segment(&*f, seg.id);
             let _ = f.close();
 
-            check_batches(&data[..n], seg.id)?;
+            check_batches(&data?, seg.id)?;
         }
 
         Ok(())
@@ -1239,14 +2541,14 @@ impl Journal {
     fn replay_segment<F>(
         &self,
         id: u32,
-        start: u32,
+        origin: &Start,
         read_only: bool,
         later: &[SegmentInfo],
-        apply: &mut F,
+        pass: &mut Pass<F>,
         stats: &mut ReplayStats,
-    ) -> Result<(u32, i64, bool), BoxError>
+    ) -> Result<(u32, i64, Option<Cut>), BoxError>
     where
-        F: FnMut(&mut [Record], &BatchAt) -> Result<(), BoxError>,
+        F: FnMut(Replayed<'_>) -> Result<(), BoxError>,
     {
         let path = self.segment_path(id);
         let flags = if read_only {
@@ -1256,100 +2558,138 @@ impl Journal {
         };
         let f = self.fs.open_file(&path, flags, 0o600)?;
 
-        let size = match f.size() {
-            Ok(size) => size,
+        let data = match read_segment(&*f, id) {
+            Ok(data) => data,
             Err(e) => {
                 let _ = f.close();
-                return Err(Box::new(e));
+                return Err(e);
             }
         };
 
-        let mut data = vec![0u8; size as usize];
-        let _ = f.read_at(&mut data, 0);
-
-        if data.len() < SEGMENT_HEADER_SIZE || check_segment_header(&data, id).is_err() {
-            if let Err(e) = check_batches(&data, id).and_then(|()| self.check_later_segments(later))
-            {
-                let _ = f.close();
-                return Err(Box::new(e));
-            }
-
-            if read_only {
-                self.adopt_file(id, f);
-                return Ok((SEGMENT_HEADER_SIZE as u32, data.len() as i64, true));
-            }
-
-            if let Err(e) = f.truncate(0) {
-                let _ = f.close();
-                return Err(Box::new(e));
-            }
-
-            if let (_, Some(e)) = f.write_at(&segment_header(id), 0) {
-                let _ = f.close();
-                return Err(Box::new(e));
-            }
-
-            self.adopt_file(id, f);
-
-            return Ok((SEGMENT_HEADER_SIZE as u32, data.len() as i64, true));
-        }
-
-        let mut pos = start as usize;
-        while pos < data.len() {
-            let (mut recs, n) = match decode_batch(&data[pos..], id, pos as u32) {
-                Ok(decoded) => decoded,
-                Err(_) => {
-                    if let Err(e) = self.check_later_segments(later) {
+        if let Err(flaw) = check_segment_header(&data, id) {
+            let proof = check_batches(&data, id).and_then(|_| match flaw {
+                Error::SegmentMismatch { .. } => Ok(None),
+                _ => header::prove(&data, id, origin, stats.last_lsn),
+            });
+            match proof {
+                Err(e) => {
+                    let _ = f.close();
+                    return Err(Box::new(e));
+                }
+                Ok(Some(repair)) => stats.headers.push(repair),
+                Ok(None) => {
+                    let carried = match flaw {
+                        Error::SegmentMismatch { header, .. } => Some(header),
+                        _ => None,
+                    };
+                    let used = data
+                        .get(SEGMENT_HEADER_SIZE..)
+                        .is_some_and(|rest| rest.iter().any(|&b| b != 0));
+                    let unloaded = pass.keeps && used && lost_start(&data);
+                    let refused = pass.losses.len();
+                    let checked = self.check_later_segments(later).and_then(|()| {
+                        if carried.is_some() || (used && !unloaded) || origin.cites(id) {
+                            pass.losses.push(Loss::Header {
+                                segment: id,
+                                carried,
+                            });
+                            return Ok(());
+                        }
+                        self.check_uncited(id, stats.last_lsn, pass)
+                    });
+                    if let Err(e) = checked {
                         let _ = f.close();
-                        return Err(Box::new(e));
+                        return Err(e);
+                    }
+                    if pass.losses.len() > refused {
+                        let _ = f.close();
+                        return Ok((0, 0, None));
+                    }
+                    if unloaded {
+                        let _ = f.close();
+                        stats.unloaded.push(id);
+                        return Ok((0, 0, None));
                     }
 
-                    if valid_batch_after(&data, pos + 1, id) {
-                        if !read_only && let Err(e) = self.keep_damaged_tail(id, &data[pos..]) {
+                    let cut = Cut {
+                        id,
+                        file: f.clone(),
+                        at: 0,
+                        header: Some(segment_header(id).to_vec()),
+                        tail: None,
+                    };
+
+                    self.adopt_file(id, f);
+
+                    return Ok((SEGMENT_HEADER_SIZE as u32, data.len() as i64, Some(cut)));
+                }
+            }
+        }
+
+        let mut pos = origin.offset_in(id);
+        while pos < data.len() {
+            let batch = match read_batch(&data[pos..], id, pos as u32) {
+                Ok(batch) => batch,
+                Err(e) => {
+                    let _ = f.close();
+                    return Err(Box::new(e));
+                }
+            };
+            let (mut recs, at, n) = match batch {
+                Batch::Read(recs, n) => (recs, BatchAt::of(&data, id, pos, n), n),
+                Batch::Recoverable(found) => {
+                    let at = BatchAt::of(&data, id, pos, found.size);
+                    pass.step(Replayed::Recovering {
+                        at: &at,
+                        lsns: found.lsns,
+                    });
+                    match recover_batch(&data[pos..], id, pos as u32, &found) {
+                        Ok(recs) => (recs, at, found.size),
+                        Err(e) => {
                             let _ = f.close();
                             return Err(Box::new(e));
                         }
+                    }
+                }
+                Batch::Damaged(_) => {
+                    if let Err(e) = self.check_later_segments(later) {
+                        let _ = f.close();
+                        return Err(e);
+                    }
+
+                    let mut budget = SEARCHED_BYTES;
+                    let keep = valid_batch_after(&data, pos + 1, &mut budget);
+                    if keep {
                         stats.damaged.push(id);
                     }
 
                     let truncated = (data.len() - pos) as i64;
-                    if !read_only && let Err(e) = f.truncate(pos as u64) {
-                        let _ = f.close();
-                        return Err(Box::new(e));
-                    }
+                    let cut = Cut {
+                        id,
+                        file: f.clone(),
+                        at: pos as u64,
+                        header: None,
+                        tail: keep.then(|| data[pos..].to_vec()),
+                    };
 
                     self.adopt_file(id, f);
 
-                    return Ok((pos as u32, truncated, true));
+                    return Ok((pos as u32, truncated, Some(cut)));
                 }
             };
 
-            if let Err(e) = check_kinds(&recs, id, pos as u32) {
-                let _ = f.close();
-                return Err(Box::new(e));
-            }
-
+            let last = origin.lsn.max(stats.last_lsn);
             for r in &recs {
                 if r.lsn > stats.last_lsn {
                     stats.last_lsn = r.lsn;
                 }
             }
 
-            let at = BatchAt {
-                segment: id,
-                offset: pos as u32,
-                size: n as u32,
-                crc: u32::from_le_bytes([
-                    data[pos + 8],
-                    data[pos + 9],
-                    data[pos + 10],
-                    data[pos + 11],
-                ]),
-            };
-            if let Err(e) = apply(&mut recs, &at) {
-                let _ = f.close();
-                return Err(e);
-            }
+            pass.reach(&recs, last, &mut stats.reached);
+            pass.step(Replayed::Batch {
+                recs: &mut recs,
+                at: &at,
+            });
 
             stats.batches += 1;
             stats.records += recs.len();
@@ -1358,7 +2698,7 @@ impl Journal {
 
         self.adopt_file(id, f);
 
-        Ok((data.len() as u32, 0, false))
+        Ok((data.len() as u32, 0, None))
     }
 
     fn adopt_file(&self, id: u32, f: Arc<dyn File>) {
@@ -1369,19 +2709,21 @@ impl Journal {
         files.files.insert(id, f);
     }
 
-    pub fn scan_segment<F>(&self, id: u32, mut func: F) -> Result<(), BoxError>
+    pub fn scan_segment<F>(&self, id: u32, mut func: F) -> Result<Scan, BoxError>
     where
         F: FnMut(&mut [Record]) -> Result<(), BoxError>,
     {
         let f = self.file_for(id, false)?;
 
-        let size = f.size()?;
-
-        let mut data = vec![0u8; size as usize];
-        let _ = f.read_at(&mut data, 0);
+        let data = read_segment(&*f, id)?;
 
         check_segment_header(&data, id)?;
-        check_batches(&data, id)?;
+        let checked = check_batches(&data, id)?;
+        if checked.recoverable {
+            return Ok(Scan::Left {
+                damaged_at: checked.damaged_at,
+            });
+        }
 
         let mut pos = SEGMENT_HEADER_SIZE;
         while pos < data.len() {
@@ -1394,7 +2736,7 @@ impl Journal {
             pos += n;
         }
 
-        Ok(())
+        Ok(Scan::Done)
     }
 
     pub fn retire(&self, id: u32) -> Result<(), BoxError> {

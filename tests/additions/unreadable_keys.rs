@@ -297,7 +297,7 @@ fn test_segments_that_keep_unreadable_keys_do_not_hold_back_the_others() {
     };
     for i in 0..4 {
         put(&format!("k{i}"), b"v");
-        put("filler", &[b'x'; 200]);
+        put("filler", &[b'y'; 1000]);
         put("filler", &[b'x'; 5000]);
     }
     put("filler", b"small");

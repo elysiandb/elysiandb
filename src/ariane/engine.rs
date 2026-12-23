@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwapOption;
 
+use crate::durable::manifest::{Scanned, Unscanned};
 use crate::durable::{self, Fs, PageStore, filepath, find_errno};
 use crate::gocompat::errors::{self, BoxError};
 use crate::journal::{self, Journal, Position, Record};
@@ -116,6 +117,10 @@ pub enum ReplayStep {
 }
 
 pub enum ReplayEvent<'a> {
+    Recovering {
+        at: &'a journal::BatchAt,
+        lsns: (u64, u64),
+    },
     Batch {
         at: &'a journal::BatchAt,
         recs: &'a [Record],
@@ -164,7 +169,11 @@ pub struct Options {
     #[doc(hidden)]
     pub check_only: bool,
     #[doc(hidden)]
+    pub in_migration: bool,
+    #[doc(hidden)]
     pub on_replay_batch: Option<ReplayHook>,
+    #[doc(hidden)]
+    pub accept_loss: Option<journal::Accept>,
     #[doc(hidden)]
     pub compaction_clock: Option<CompactionClock>,
     #[doc(hidden)]
@@ -325,6 +334,8 @@ pub(crate) struct BuildQueue {
     pub(crate) cv: Condvar,
 }
 
+const UNSYNCED_FOLDER: &str = "the file system of the data folder cannot sync folders: after a power cut, recent log files can be missing and the next start can be refused. Use a disk that supports it for store.folder";
+
 pub struct Engine {
     me: Weak<Engine>,
     instance: u64,
@@ -345,6 +356,7 @@ pub struct Engine {
     pub(crate) segment_live: ArcSwapOption<SegmentLive>,
     pub(crate) recount: super::recount::Recount,
     pub(crate) older_folder: AtomicBool,
+    pub(crate) left_segments: Mutex<BTreeSet<u32>>,
     pub(crate) compaction: Mutex<CompactionState>,
     pub(crate) moves: MoveLock,
     pub(crate) dirty: AtomicI64,
@@ -371,6 +383,8 @@ pub struct Engine {
     pub(crate) closed: AtomicBool,
     pub(crate) writers: WaitGroup,
     migrated: Option<MigrationReport>,
+    pub(crate) first_scan: Mutex<Option<Result<Scanned, Unscanned>>>,
+    pub(crate) changed_at_start: bool,
     pub(crate) stats: EngineCounters,
 }
 
@@ -391,20 +405,38 @@ pub fn open(mut opts: Options) -> Result<Arc<Engine>, BoxError> {
         refuse_check(&opts.folder)?;
     }
 
-    durable::OS.mkdir_all(&opts.folder, 0o755)?;
+    let synced = durable::create_folder(&*durable::or(opts.fs.clone()), &opts.folder, 0o755)?;
 
     let lock = lock_folder(&opts.folder)?;
     let mut lock = Some(lock);
 
-    if opts.check_only && crate::legacy::present(&opts.folder) {
+    if !(opts.check_only
+        || opts.in_migration
+        || synced && durable::or(opts.fs.clone()).syncs_folder(&opts.folder))
+    {
+        let folder = opts.folder.display().to_string();
+        ENGINE_LOG.warn(UNSYNCED_FOLDER, crate::kv!["folder" => folder.as_str()]);
+    }
+
+    let manifests = durable::open_manifests(opts.fs.clone(), &opts.folder);
+    let scanned = manifests.scan();
+    let legacy_found = match super::migrate::legacy_found(&opts.folder, &scanned) {
+        Ok(found) => found,
+        Err(err) => {
+            unlock_file(&mut lock);
+            return Err(err);
+        }
+    };
+
+    if opts.check_only && legacy_found {
         unlock_file(&mut lock);
         return Err(errors::new(
             "the data folder holds 0.2.4 files, start the server once before checking it",
         ));
     }
 
-    let manifests = durable::open_manifests(opts.fs.clone(), &opts.folder);
-    let migrated = match super::migrate::migrate_if_needed(&opts, &manifests) {
+    let changed_at_start = opts.in_migration || legacy_found && scanned.is_ok();
+    let migrated = match super::migrate::migrate_if_needed(&opts, legacy_found, &scanned) {
         Ok(report) => report,
         Err(err) => {
             unlock_file(&mut lock);
@@ -412,11 +444,19 @@ pub fn open(mut opts: Options) -> Result<Arc<Engine>, BoxError> {
         }
     };
 
-    let pages = match durable::open_page_store(
+    let check_reads_pages = opts.check_only
+        && scanned.as_ref().is_ok_and(|s| {
+            s.stored.iter().any(|m| {
+                super::checkpoint::parse_manifest(&m.data)
+                    .is_ok_and(|m| m.format == super::checkpoint::MANIFEST_FORMAT_PAGES)
+            })
+        });
+    let pages = match durable::open_page_store_with(
         opts.fs.clone(),
         &filepath::join(&opts.folder, durable::PAGES_FOLDER),
         opts.page_cache_bytes,
         opts.page_segment_size,
+        check_reads_pages,
     ) {
         Ok(p) => p,
         Err(err) => {
@@ -454,6 +494,7 @@ pub fn open(mut opts: Options) -> Result<Arc<Engine>, BoxError> {
         segment_live: ArcSwapOption::empty(),
         recount: Default::default(),
         older_folder: AtomicBool::new(false),
+        left_segments: Mutex::new(BTreeSet::new()),
         compaction: Mutex::new(CompactionState::default()),
         moves: MoveLock::default(),
         dirty: AtomicI64::new(0),
@@ -479,7 +520,9 @@ pub fn open(mut opts: Options) -> Result<Arc<Engine>, BoxError> {
         close_mu: Mutex::new(()),
         closed: AtomicBool::new(false),
         writers: WaitGroup::new(),
+        first_scan: Mutex::new(migrated.is_none().then_some(scanned)),
         migrated,
+        changed_at_start,
         stats: EngineCounters::default(),
         opts,
     });
@@ -493,11 +536,14 @@ pub fn open(mut opts: Options) -> Result<Arc<Engine>, BoxError> {
         pages.close_retired_after(e.opts.retired_file_grace);
     }
 
-    if let Err(err) = e.load() {
-        let _ = e.pages.close();
-        e.unlock();
-        return Err(err);
-    }
+    let repaired = match e.load() {
+        Ok(repaired) => repaired,
+        Err(err) => {
+            let _ = e.pages.close();
+            e.unlock();
+            return Err(err);
+        }
+    };
 
     if e.opts.check_only {
         if e.upgrade_from.load(Ordering::SeqCst) != 0 {
@@ -509,13 +555,26 @@ pub fn open(mut opts: Options) -> Result<Arc<Engine>, BoxError> {
         return Ok(e);
     }
 
-    if e.upgrade_from.load(Ordering::SeqCst) != 0
-        && let Err(err) = e.finish_upgrade()
-    {
+    if e.opts.accept_loss.is_some() {
+        return Ok(e);
+    }
+
+    let upgrading = e.upgrade_from.load(Ordering::SeqCst) != 0;
+    if upgrading && let Err(err) = e.finish_upgrade() {
         e.journal().abandon();
         let _ = e.pages.close();
         e.unlock();
         return Err(err);
+    }
+
+    if repaired && !upgrading {
+        let res = e.checkpoint_try(true);
+        e.report_checkpoint(&res);
+        if let Err(err) = res
+            && !e.page_sync_waiting()
+        {
+            e.log_checkpoint_failure(&err);
+        }
     }
 
     if e.opts.background {
@@ -661,6 +720,32 @@ fn entity_names(recs: &[Record]) -> String {
     names.join(",")
 }
 
+fn replay_error(err: BoxError) -> BoxError {
+    if let Some(journal::Error::UnreadableBatch(_)) = err.downcast_ref() {
+        return errors::new(format!(
+            "cannot replay the log: {err}: nothing was changed, restore a backup into an empty folder"
+        ));
+    }
+
+    if let Some(journal::Error::SetAsideOnFullDisk) = err.downcast_ref() {
+        return err;
+    }
+
+    errors::wrap("cannot replay the log: ", err)
+}
+
+fn report_recovered_batch(at: &journal::BatchAt, lsns: (u64, u64)) {
+    ENGINE_LOG.warn(
+        "a logged batch is recovered at replay",
+        crate::kv![
+            "segment" => at.segment,
+            "offset" => at.offset,
+            "lsn" => lsns.0,
+            "last_lsn" => lsns.1,
+        ],
+    );
+}
+
 fn report_skipped_batch(recs: &[Record], at: &journal::BatchAt) {
     let (first, last) = journal::lsn_range(recs);
     ENGINE_LOG.warn(
@@ -687,6 +772,17 @@ impl Engine {
             STOP_AFTER_FAILED_BATCH,
             crate::kv!["component" => ENGINE_LOG.component()],
         )
+    }
+
+    pub(crate) fn settle_loss(&self) -> Result<Option<BoxError>, BoxError> {
+        self.checkpoint_once(true)?;
+        let second = if self.upgrade_from.load(Ordering::SeqCst) != 0 {
+            self.finish_upgrade()
+        } else {
+            self.checkpoint_once(true)
+        };
+
+        Ok(second.err())
     }
 
     pub(crate) fn arc(&self) -> Arc<Engine> {
@@ -751,6 +847,7 @@ impl Engine {
             retire_grace: self.opts.retired_file_grace,
             fs: self.opts.fs.clone(),
             on_write_error: self.opts.on_write_error.clone(),
+            changed_at_start: self.changed_at_start,
             ..journal::Options::default()
         };
         if self.opts.background {
@@ -760,11 +857,11 @@ impl Engine {
         o
     }
 
-    fn load(&self) -> Result<(), BoxError> {
-        let j = journal::open(
+    fn load(&self) -> Result<bool, BoxError> {
+        let j = journal::open_without_folder(
             &filepath::join(&self.dir, LOG_FOLDER),
             self.journal_options(),
-        )?;
+        );
         let _ = self.j.set(j);
 
         let (m, previous) = self.choose_manifest()?;
@@ -778,9 +875,11 @@ impl Engine {
             segment: 1,
             offset: 0,
         };
+        let mut unread = None;
         if let Some(m) = &m {
+            self.journal().set_checkpointed_at(&m.created_at);
             if m.format == super::checkpoint::MANIFEST_FORMAT_PAGES {
-                self.restore_pages(m)?;
+                unread = self.restore_pages(m)?;
 
                 from = Position {
                     segment: m.segment,
@@ -789,6 +888,7 @@ impl Engine {
                 self.ck_state.store(Some(Arc::new(CheckpointState {
                     pos: from,
                     at: None,
+                    logged: 0,
                 })));
                 self.journal().set_next_lsn(m.lsn.wrapping_add(1));
             } else {
@@ -806,20 +906,35 @@ impl Engine {
                     }
                 };
 
-                self.restore(&ck)?;
+                unread = self.restore(&ck)?;
 
                 from = ck.pos;
                 self.upgrade_from.store(m.format, Ordering::SeqCst);
                 self.ck_state.store(Some(Arc::new(CheckpointState {
                     pos: ck.pos,
                     at: None,
+                    logged: 0,
                 })));
                 self.journal().set_next_lsn(ck.last_lsn.wrapping_add(1));
             }
         }
 
+        if let Some(accept) = &self.opts.accept_loss {
+            let lost = unread
+                .take()
+                .and_then(|err| err.downcast::<journal::LogIncomplete>().ok())
+                .map(|found| found.losses);
+            self.journal()
+                .set_accept(accept.clone(), lost.unwrap_or_default());
+        }
+        let unread = unread.map(replay_error);
+        let cited = self.cited();
+        self.journal().set_cited_lsn(cited.lsn);
         let began = Instant::now();
-        let pending = self.journal().bytes_from(from);
+        let pending = match self.journal().bytes_from(from) {
+            Ok(n) => n,
+            Err(err) => return Err(unread.unwrap_or_else(|| replay_error(err))),
+        };
         if pending >= REPLAY_ANNOUNCE_BYTES {
             ENGINE_LOG.info(
                 "replaying the log",
@@ -829,13 +944,59 @@ impl Engine {
 
         let skipped = match journal::read_skipped(&*self.files(), self.journal().dir()) {
             Ok(list) => list,
-            Err(err) => return Err(errors::wrap("cannot replay the log: ", err)),
+            Err(err) => {
+                return Err(unread.unwrap_or_else(|| errors::wrap("cannot replay the log: ", err)));
+            }
         };
         let check = self.opts.check_only;
         let hook = self.opts.on_replay_batch.clone();
         let mut last_note = began;
         let mut applied = 0usize;
-        let stats = self.journal().replay_batches(from, check, |recs, at| {
+        let mut placed = None;
+        let cited_segments = Some(&cited.segments);
+        let deferred = unread.is_some();
+        let read_only = check || deferred;
+        let stats = self.journal().replay_batches(from, read_only, cited_segments, |step| {
+            if deferred
+                && matches!(
+                    step,
+                    journal::Replayed::Batch { .. } | journal::Replayed::Recovering { .. }
+                )
+            {
+                return Ok(());
+            }
+            let (recs, at) = match step {
+                journal::Replayed::Batch { recs, at } => (recs, at),
+                journal::Replayed::Recovering { at, lsns } => {
+                    let kept = skipped.contains(&journal::SkippedBatch::spanning(at, lsns));
+                    let event = ReplayEvent::Recovering { at, lsns };
+                    let applies = |h: &ReplayHook| h(event) == ReplayStep::Apply;
+                    if !kept && hook.as_ref().is_none_or(applies) {
+                        report_recovered_batch(at, lsns);
+                    }
+                    return Ok(());
+                }
+                journal::Replayed::SettingAside { stats } => {
+                    ENGINE_LOG.error(
+                        "the log is damaged before its end, what follows the damage will be set aside and not replayed",
+                        crate::kv![
+                            "segments" => log::json(&stats.set_aside),
+                            "damaged_tails" => log::json(&stats.damaged),
+                            "suffix" => ".damaged",
+                            "advice" => "stop the server and copy the data folder before you start it again, and keep the .damaged files until two checkpoints have succeeded after new writes",
+                        ],
+                    );
+                    return Ok(());
+                }
+                journal::Replayed::Unrecognised {
+                    segment,
+                    last_lsn,
+                    cited: used,
+                } => {
+                    *used = self.cites(segment, last_lsn, &cited.segments, &mut placed)?;
+                    return Ok(());
+                }
+            };
             if !skipped.is_empty() && skipped.contains(&journal::SkippedBatch::of(at, recs)) {
                 report_skipped_batch(recs, at);
                 if let Some(h) = &hook {
@@ -886,8 +1047,16 @@ impl Engine {
         });
         let stats = match stats {
             Ok(s) => s,
-            Err(err) => return Err(errors::wrap("cannot replay the log: ", err)),
+            Err(err) => {
+                return Err(match unread {
+                    Some(first) if !err.is::<journal::LogIncomplete>() => first,
+                    _ => replay_error(err),
+                });
+            }
         };
+        if let Some(err) = unread {
+            return Err(err);
+        }
 
         self.settle_all();
 
@@ -898,7 +1067,16 @@ impl Engine {
             h(ReplayEvent::Done { stats: &stats });
         }
         if check {
-            return Ok(());
+            if stats.found.is_some() {
+                self.upgrade_from.store(0, Ordering::SeqCst);
+            }
+            return Ok(false);
+        }
+        self.files()
+            .mkdir_all(&filepath::join(&self.dir, durable::PAGES_FOLDER), 0o755)?;
+        self.files().sync_dir(&self.dir)?;
+        if let Some(text) = &stats.missing_before {
+            ENGINE_LOG.error(text, &[]);
         }
         if stats.truncated > 0 {
             ENGINE_LOG.warn(
@@ -906,17 +1084,13 @@ impl Engine {
                 crate::kv!["bytes" => stats.truncated],
             );
         }
-
-        if !stats.set_aside.is_empty() || !stats.damaged.is_empty() {
-            ENGINE_LOG.error(
-                "the log is damaged before its end, what follows the damage is set aside and not replayed",
-                crate::kv![
-                    "segments" => log::json(&stats.set_aside),
-                    "damaged_tails" => log::json(&stats.damaged),
-                    "suffix" => ".damaged",
-                ],
+        if let Some(segment) = stats.empty_last {
+            ENGINE_LOG.warn(
+                "the last log file is empty; no recorded write is known to be missing",
+                crate::kv!["segment" => segment],
             );
         }
+        self.report_unreadable_keys();
 
         if stats.records > 0 {
             ENGINE_LOG.warn(
@@ -929,9 +1103,12 @@ impl Engine {
             );
         }
 
+        if m.is_some() || stats.repaired || !stats.listed.is_empty() || stats.taken > 0 {
+            self.journal().jump_lsn(cited.lsn);
+        }
         self.journal().start();
 
-        Ok(())
+        Ok(stats.repaired)
     }
 
     fn start_background(&self) {

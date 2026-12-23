@@ -276,6 +276,14 @@ impl Captured {
             .matches(needle)
             .count()
     }
+
+    fn count_under(&self, folder: &Path, needle: &str) -> usize {
+        let folder = format!("{}/", folder.display());
+        String::from_utf8_lossy(&self.0.lock().unwrap_or_else(|e| e.into_inner()))
+            .lines()
+            .filter(|line| line.contains(&folder) && line.contains(needle))
+            .count()
+    }
 }
 
 pub(crate) struct RestoreLog;
@@ -442,10 +450,10 @@ fn a_page_sync_failing_twice_is_retried_from_memory_then_succeeds() {
     assert_eq!(fs.sync_failures(), 2);
     assert_ne!(manifest(tmp.path()), before);
     assert!(!e.checkpoints_stopped());
-    assert_eq!(logs.count(RETRIED), 2);
-    assert_eq!(logs.count("attempt=1/3"), 1);
-    assert_eq!(logs.count("attempt=2/3"), 1);
-    assert_eq!(logs.count(STOPPED), 0);
+    assert_eq!(logs.count_under(tmp.path(), RETRIED), 2);
+    assert_eq!(logs.count_under(tmp.path(), "attempt=1/3"), 1);
+    assert_eq!(logs.count_under(tmp.path(), "attempt=2/3"), 1);
+    assert_eq!(logs.count_under(tmp.path(), STOPPED), 0);
     e.close().unwrap_or_else(|err| panic!("{err}"));
 
     let e = open(&options(tmp.path(), None, false, 64 << 20));
@@ -633,7 +641,7 @@ fn a_slice_whose_sync_fails_is_written_again_by_the_retry() {
     e.close().unwrap_or_else(|err| panic!("{err}"));
 }
 
-fn copy_tree(from: &Path, to: &Path) {
+pub(crate) fn copy_tree(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap_or_else(|err| panic!("{err}"));
     for entry in std::fs::read_dir(from).unwrap_or_else(|err| panic!("{err}")) {
         let entry = entry.unwrap_or_else(|err| panic!("{err}"));
@@ -646,7 +654,7 @@ fn copy_tree(from: &Path, to: &Path) {
     }
 }
 
-fn documents(e: &Engine) -> usize {
+pub(crate) fn documents(e: &Engine) -> usize {
     let mut n = 0usize;
     for t in e.types() {
         e.snapshot(&t).ascend(0, |_| {

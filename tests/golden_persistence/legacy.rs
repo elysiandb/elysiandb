@@ -196,7 +196,7 @@ fn golden_legacy_read() {
         }
 
         assert_eq!(
-            Some(legacy::present(&dir)),
+            Some(legacy::present(&dir).unwrap_or_else(|e| panic!("{e}"))),
             field(&want, "present").as_bool(),
             "{name}: present"
         );

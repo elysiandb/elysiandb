@@ -16,15 +16,16 @@ use elysiandb::gocompat::json::{Map, Value};
 use elysiandb::hash::crc32c;
 use elysiandb::journal::{self, Kind, Position, Record};
 
+use crate::fresh_segment::logged_by;
 use crate::tempdir::TempDir;
 
 const ITEMS: &[u8] = b"items";
 const UNKNOWN: u8 = 200;
-const SEGMENT_HEADER: usize = 16;
-const BATCH_HEADER: usize = 16;
+pub(crate) const SEGMENT_HEADER: usize = 16;
+pub(crate) const BATCH_HEADER: usize = 16;
 const PROCESS_LIMIT: Duration = Duration::from_secs(30);
 
-fn options(dir: &Path) -> Options {
+pub(crate) fn options(dir: &Path) -> Options {
     Options {
         folder: dir.to_path_buf(),
         shards: 4,
@@ -34,11 +35,11 @@ fn options(dir: &Path) -> Options {
     }
 }
 
-fn open(dir: &Path) -> Arc<Engine> {
+pub(crate) fn open(dir: &Path) -> Arc<Engine> {
     ariane::open(options(dir)).unwrap_or_else(|err| panic!("cannot open the engine: {err}"))
 }
 
-fn refusal(dir: &Path) -> String {
+pub(crate) fn refusal(dir: &Path) -> String {
     match ariane::open(options(dir)) {
         Ok(e) => {
             e.abandon();
@@ -48,22 +49,22 @@ fn refusal(dir: &Path) -> String {
     }
 }
 
-fn close(e: Arc<Engine>) {
+pub(crate) fn close(e: Arc<Engine>) {
     e.close()
         .unwrap_or_else(|err| panic!("cannot close the engine: {err}"));
 }
 
-fn checkpoint(e: &Engine) {
+pub(crate) fn checkpoint(e: &Engine) {
     e.checkpoint()
         .unwrap_or_else(|err| panic!("the checkpoint failed: {err}"));
 }
 
-fn flush(e: &Engine) {
+pub(crate) fn flush(e: &Engine) {
     e.flush_log()
         .unwrap_or_else(|err| panic!("the log could not be flushed: {err}"));
 }
 
-fn put(e: &Engine, id: &str, body: &str) {
+pub(crate) fn put(e: &Engine, id: &str, body: &str) {
     let doc = Map::from([
         ("id".to_string(), Value::String(id.to_string())),
         ("body".to_string(), Value::String(body.to_string())),
@@ -72,7 +73,7 @@ fn put(e: &Engine, id: &str, body: &str) {
         .unwrap_or_else(|err| panic!("the write of {id} failed: {err}"));
 }
 
-fn body_of(e: &Engine, id: &str) -> Option<String> {
+pub(crate) fn body_of(e: &Engine, id: &str) -> Option<String> {
     let d = e.snapshot(ITEMS).get(id.as_bytes())?;
     let m = d
         .decode()
@@ -83,11 +84,11 @@ fn body_of(e: &Engine, id: &str) -> Option<String> {
     }
 }
 
-fn id_of(i: usize) -> String {
+pub(crate) fn id_of(i: usize) -> String {
     format!("d{i:04}")
 }
 
-fn seed(dir: &Path, logged: usize) {
+pub(crate) fn seed(dir: &Path, logged: usize) {
     let e = open(dir);
     for i in 0..10 {
         put(&e, &id_of(i), "first");
@@ -100,9 +101,9 @@ fn seed(dir: &Path, logged: usize) {
     e.abandon();
 }
 
-type State = BTreeMap<PathBuf, (u32, Vec<u8>)>;
+pub(crate) type State = BTreeMap<PathBuf, (u32, Vec<u8>)>;
 
-fn folder_state(dir: &Path) -> State {
+pub(crate) fn folder_state(dir: &Path) -> State {
     let mut out = State::new();
     let mut todo = vec![dir.to_path_buf()];
     while let Some(d) = todo.pop() {
@@ -129,11 +130,11 @@ fn folder_state(dir: &Path) -> State {
     out
 }
 
-fn read(path: &Path) -> Vec<u8> {
+pub(crate) fn read(path: &Path) -> Vec<u8> {
     std::fs::read(path).unwrap_or_else(|err| panic!("cannot read {path:?}: {err}"))
 }
 
-fn write(path: &Path, data: &[u8]) {
+pub(crate) fn write(path: &Path, data: &[u8]) {
     std::fs::write(path, data).unwrap_or_else(|err| panic!("cannot write {path:?}: {err}"));
 }
 
@@ -142,23 +143,27 @@ fn set_mode(path: &Path, mode: u32) {
         .unwrap_or_else(|err| panic!("cannot change {path:?}: {err}"));
 }
 
+fn denied(path: &Path) -> String {
+    format!("open {}: Permission denied (os error 13)", path.display())
+}
+
 fn renamed(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(suffix);
     PathBuf::from(name)
 }
 
-fn segment(dir: &Path, id: u32) -> PathBuf {
+pub(crate) fn segment(dir: &Path, id: u32) -> PathBuf {
     dir.join(LOG_FOLDER).join(journal::segment_name(id))
 }
 
 #[derive(Clone, Debug)]
-struct Logged {
-    path: PathBuf,
-    segment: u32,
-    offset: usize,
-    size: usize,
-    lsn: u64,
+pub(crate) struct Logged {
+    pub(crate) path: PathBuf,
+    pub(crate) segment: u32,
+    pub(crate) offset: usize,
+    pub(crate) size: usize,
+    pub(crate) lsn: u64,
 }
 
 impl Logged {
@@ -174,7 +179,7 @@ fn le32(b: &[u8]) -> u32 {
     u32::from_le_bytes([b[0], b[1], b[2], b[3]])
 }
 
-fn batches(dir: &Path, id: u32) -> Vec<Logged> {
+pub(crate) fn batches(dir: &Path, id: u32) -> Vec<Logged> {
     let path = segment(dir, id);
     let data = read(&path);
     let mut out = Vec::new();
@@ -195,7 +200,7 @@ fn batches(dir: &Path, id: u32) -> Vec<Logged> {
     out
 }
 
-fn segments(dir: &Path) -> Vec<u32> {
+pub(crate) fn segments(dir: &Path) -> Vec<u32> {
     let mut out: Vec<u32> = (1..1000).filter(|id| segment(dir, *id).exists()).collect();
     out.sort_unstable();
     out
@@ -215,17 +220,17 @@ fn set_unknown_type(b: &Logged) {
     write(&b.path, &data);
 }
 
-fn damage(path: &Path, offset: usize) {
+pub(crate) fn damage(path: &Path, offset: usize) {
     let mut data = read(path);
     data[offset] ^= 0xff;
     write(path, &data);
 }
 
 #[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
+pub(crate) struct Captured(Arc<Mutex<Vec<u8>>>);
 
 impl Captured {
-    fn sink(&self) -> cmd::Sink {
+    pub(crate) fn sink(&self) -> cmd::Sink {
         let buf = self.0.clone();
         Arc::new(move |b: &[u8]| {
             buf.lock()
@@ -234,20 +239,23 @@ impl Captured {
         })
     }
 
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         String::from_utf8_lossy(&self.0.lock().unwrap_or_else(|e| e.into_inner())).into_owned()
     }
 }
 
-fn check(dir: &Path) -> (i32, String) {
+pub(crate) fn check(dir: &Path) -> (i32, String) {
     let out = Captured::default();
     let code = cmd::check_worker(options(dir), out.sink());
     (code, out.text())
 }
 
 fn assert_refused_without_change(dir: &Path, b: &Logged, when: &str) {
+    assert_refused(dir, &b.message(), when);
+}
+
+pub(crate) fn assert_refused(dir: &Path, message: &str, when: &str) {
     let before = folder_state(dir);
-    let message = b.message();
 
     assert_eq!(
         refusal(dir),
@@ -267,6 +275,65 @@ fn assert_refused_without_change(dir: &Path, b: &Logged, when: &str) {
         )),
         "{when}: {text}"
     );
+    assert!(
+        folder_state(dir) == before,
+        "the check changed the folder: {when}"
+    );
+}
+
+const LOST_END: &str = ". Recorded writes are missing, and documents or keys may come back with older content. Nothing was changed. If log files were moved, put the originals back. Otherwise restore a backup into an empty folder, or run `elysiandb repair-log --accept-loss` to start without the missing writes";
+
+pub(crate) fn missing(id: u32) -> String {
+    format!(
+        "the log is incomplete: log segment {id} is missing (log/{id:06}.seg) and the last checkpoint needs it{LOST_END}"
+    )
+}
+
+pub(crate) fn shortened(id: u32) -> String {
+    format!(
+        "the log is incomplete: log segment {id} (log/{id:06}.seg) ends before the last checkpoint{LOST_END}"
+    )
+}
+
+pub(crate) fn unreached(read: u64, recorded: u64) -> String {
+    format!(
+        "the log is incomplete: it can be read without a gap up to write {read}, but the last checkpoint reached write {recorded}{LOST_END}"
+    )
+}
+
+fn kept_advice(dir: &Path, message: &str) -> &'static str {
+    let copies = std::fs::read_dir(dir.join(ariane::LOG_FOLDER)).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains(".seg.damaged"))
+    });
+    if copies
+        && message.starts_with("the log is incomplete")
+        && !message.contains("; the header of")
+    {
+        ". Keep the .damaged files in the log folder under their current names."
+    } else {
+        ""
+    }
+}
+
+pub(crate) fn assert_incomplete(dir: &Path, message: &str, when: &str) {
+    let before = folder_state(dir);
+    let message = format!(
+        "cannot replay the log: {message}{}",
+        kept_advice(dir, message)
+    );
+
+    assert_eq!(refusal(dir), message, "{when}");
+    assert!(
+        folder_state(dir) == before,
+        "the start changed the folder: {when}"
+    );
+
+    let (code, text) = check(dir);
+    assert_eq!(code, cmd::EXIT_ERROR, "{when}: {text}");
+    assert!(text.contains(&message), "{when}: {text}");
+    assert!(!text.contains("The check failed"), "{when}: {text}");
     assert!(
         folder_state(dir) == before,
         "the check changed the folder: {when}"
@@ -363,7 +430,7 @@ fn test_an_unknown_record_type_inside_a_batch_refuses_the_start() {
     flush(&e);
     e.abandon();
 
-    let last = batches(dir.path(), 1)
+    let last = batches(dir.path(), 2)
         .pop()
         .unwrap_or_else(|| panic!("the log has no batch"));
     let second = Logged {
@@ -394,7 +461,11 @@ fn test_an_unknown_record_type_far_after_damage_refuses_before_any_change() {
             _ => {}
         }
 
-        assert_refused_without_change(dir.path(), &target, between);
+        if between == "unreadable segment" {
+            assert_refused(dir.path(), &denied(&next), between);
+        } else {
+            assert_refused_without_change(dir.path(), &target, between);
+        }
     }
 }
 
@@ -453,20 +524,31 @@ fn test_a_damaged_log_is_handled_as_before() {
             write(&path, &read(&path)[..8]);
         }
 
-        let mut expected = folder_state(dir.path());
+        let log = dir.path().join(LOG_FOLDER);
+        let trailing = name == "short after" && ids.len() == 4;
+        let fresh = if trailing {
+            ids[2]
+        } else {
+            ids[ids.len() - 1] + 1
+        };
+        let mut expected = folder_state(&log);
         let (mode, data) = expected[&all[0].path].clone();
         expected.insert(all[0].path.clone(), (mode, data[..at].to_vec()));
-        for id in &ids[2..] {
-            let path = segment(dir.path(), *id);
-            if let Some(found) = expected.remove(&path) {
-                expected.insert(renamed(&path, ".damaged"), found);
+        if !trailing {
+            for id in &ids[2..] {
+                let path = segment(dir.path(), *id);
+                if let Some(found) = expected.remove(&path) {
+                    expected.insert(renamed(&path, ".damaged"), found);
+                }
             }
         }
 
-        let later = segment(dir.path(), ids[2]);
-        let later_mode = expected[&renamed(&later, ".damaged")].0;
         if unreadable {
+            let later = segment(dir.path(), ids[2]);
+            let later_mode = expected[&renamed(&later, ".damaged")].0;
             set_mode(&later, 0o000);
+            assert_refused(dir.path(), &denied(&later), name);
+            set_mode(&later, later_mode);
         }
 
         let e = open(dir.path());
@@ -479,15 +561,17 @@ fn test_a_damaged_log_is_handled_as_before() {
         }
         assert_eq!(body_of(&e, &id_of(219)), None, "{name}");
         e.abandon();
-        if unreadable {
-            set_mode(&renamed(&later, ".damaged"), later_mode);
-        }
 
-        let mut state = folder_state(dir.path());
+        let mut state = folder_state(&log);
         let tail = state
             .remove(&renamed(&all[0].path, ".tail.damaged"))
             .unwrap_or_else(|| panic!("{name}: the end of the segment was not kept"));
         assert!(tail.1 == data[at..], "{name}: the kept end is not the same");
+        let new = state
+            .remove(&segment(dir.path(), fresh))
+            .unwrap_or_else(|| panic!("{name}: no new segment"));
+        assert_eq!(new.1.len(), SEGMENT_HEADER, "{name}");
+        expected.remove(&segment(dir.path(), fresh));
         assert!(state == expected, "{name}: the folder is not as expected");
     }
 }
@@ -507,10 +591,12 @@ fn test_writes_after_damage_are_kept_across_segments() {
         put(&e, &id_of(i), "after");
     }
     flush(&e);
+    let fresh = ids[ids.len() - 1] + 1;
     assert!(
-        segment(dir.path(), ids[2]).exists(),
+        segment(dir.path(), fresh + 1).exists(),
         "the next segment was not created"
     );
+    assert!(!segment(dir.path(), ids[2]).exists(), "a number was reused");
     e.abandon();
 
     let e = open(dir.path());
@@ -580,10 +666,10 @@ fn test_a_kept_copy_is_never_replayed() {
     close(e);
 }
 
-const KEPT_FIRST: &str = "kept-first";
+pub(crate) const KEPT_FIRST: &str = "kept-first";
 const KEPT_LATER: &str = "kept-later";
 
-fn seed_for_compaction(dir: &Path) {
+pub(crate) fn seed_for_compaction(dir: &Path) {
     let e = open(dir);
     put(&e, KEPT_FIRST, "kept");
     for i in 0..10 {
@@ -600,7 +686,7 @@ fn seed_for_compaction(dir: &Path) {
     close(e);
 }
 
-fn logged_batches(dir: &Path) -> usize {
+pub(crate) fn logged_batches(dir: &Path) -> usize {
     segments(dir)
         .into_iter()
         .map(|id| batches(dir, id).len())
@@ -614,6 +700,60 @@ fn last_lsn(dir: &Path) -> u64 {
         .map(|b| b.lsn)
         .max()
         .unwrap_or_default()
+}
+
+#[test]
+fn test_compaction_leaves_a_segment_with_a_recoverable_batch_and_cleans_the_next() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let e = open(dir.path());
+    for i in 0..200 {
+        put(&e, &id_of(i), "first");
+    }
+    for i in (0..200).filter(|i| i % 20 != 0) {
+        put(&e, &id_of(i), "second");
+    }
+    checkpoint(&e);
+    close(e);
+    let target = batches(dir.path(), 1)[3].clone();
+    let mut data = read(&target.path);
+    let at = target.offset + 12;
+    let count = le32(&data[at..]) + 1;
+    data[at..at + 4].copy_from_slice(&count.to_le_bytes());
+    write(&target.path, &data);
+    let content = read(&target.path);
+    assert!(segment(dir.path(), 2).exists(), "one segment only");
+
+    let ahead = Arc::new(AtomicU64::new(0));
+    let seen = ahead.clone();
+    let mut opts = options(dir.path());
+    opts.background = false;
+    opts.compaction_clock = Some(Arc::new(move || {
+        Instant::now() + Duration::from_secs(seen.load(Ordering::SeqCst))
+    }));
+    let logged = logged_by(|| {
+        let e = ariane::open(opts).unwrap_or_else(|err| panic!("cannot open the engine: {err}"));
+        for round in 0..3 {
+            ahead.store(600 * round, Ordering::SeqCst);
+            e.compact(1000)
+                .unwrap_or_else(|err| panic!("round {round}: {err}"));
+            checkpoint(&e);
+            put(&e, "other", "more");
+            checkpoint(&e);
+        }
+        close(e);
+    });
+
+    assert!(read(&target.path) == content, "the segment changed");
+    assert!(
+        !segment(dir.path(), 2).exists(),
+        "the next segment was not cleaned"
+    );
+    assert_eq!(
+        logged.matches("left out of compaction").count(),
+        1,
+        "{logged}"
+    );
 }
 
 #[test]
@@ -706,7 +846,7 @@ fn test_compaction_of_a_damaged_segment_fails_as_before() {
     close(e);
 }
 
-fn write_config(dir: &Path, folder: &Path) -> PathBuf {
+pub(crate) fn write_config(dir: &Path, folder: &Path) -> PathBuf {
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|ln| ln.local_addr())
         .unwrap_or_else(|err| panic!("no free port: {err}"))
@@ -730,7 +870,7 @@ log: {{ level: info, format: text }}
     path
 }
 
-fn run_binary(config: &Path, args: &[&str]) -> (Option<i32>, String) {
+pub(crate) fn run_binary(config: &Path, args: &[&str]) -> (Option<i32>, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_elysiandb"))
         .arg("--config")
         .arg(config)

@@ -81,7 +81,7 @@ const EXIT_ONE: [&str; 4] = [
 ];
 
 const RESET_HELP: &str = "\x1b[1mreset\x1b[0m  Reset the database";
-const REPAIR_LOG_AND_RESET_HELP: &str = "\x1b[1mrepair-log\x1b[0m  Check that the log replays, or skip a batch of the log that cannot be applied: elysiandb repair-log --check | --lsn <first>-<last>\n  \x1b[1mreset\x1b[0m  Reset the database";
+const REPAIR_LOG_AND_RESET_HELP: &str = "\x1b[1mrepair-log\x1b[0m  Check that the log replays, skip a batch of the log that cannot be applied, or accept a loss that stops the start: elysiandb repair-log --check | --lsn <first>-<last> | --accept-loss\n  \x1b[1mreset\x1b[0m  Reset the database";
 
 const BACKUP_HELP: &str = "elysiandb backup [--output <folder>] [--url <address of a live instance> [--user <name>] [--token <token>]]";
 const SKIP_BACKUP_HELP: &str = "elysiandb backup [--output <folder>] [--skip-unreadable] [--url <address of a live instance> [--user <name>] [--token <token>]], or elysiandb backup --show-keys to print the names of the KV keys that block it, which can be secrets, without writing an archive";
