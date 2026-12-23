@@ -12,6 +12,7 @@
         "updating": "Actualizando...",
         "error": "Error: {message}",
         "unknownError": "Error desconocido",
+        "unmanageableName": "Este nombre no se puede gestionar desde la interfaz: no se ha modificado nada. La documentación explica esta limitación.",
         "username": "Nombre de usuario",
         "password": "Contraseña",
         "role": "Rol",

@@ -287,6 +287,9 @@ impl Router {
         method: &[u8],
         path: &[u8],
     ) -> bool {
+        if method == METHOD_DELETE.as_bytes() {
+            return false;
+        }
         let code = if method == METHOD_GET.as_bytes() {
             STATUS_MOVED_PERMANENTLY
         } else {

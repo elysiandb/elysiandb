@@ -313,7 +313,7 @@ Use them as follows:
 
 * the Docker `HEALTHCHECK` and the Kubernetes `startupProbe` and `livenessProbe`: `/health`;
 * load balancers and the Kubernetes `readinessProbe`: `/ready`. A load balancer never uses `/health`;
-* supervision and alerts: `/monitoring/status`, `/metrics` and the critical problems.
+* supervision and alerts: `/monitoring/overview`, `/metrics` and the critical problems.
 
 While the log is replayed at startup, the HTTP server is not listening yet: neither route answers, and a probe gets a refused connection rather than a `503`. The replay lasts as long as the log written since the last checkpoint (see Crash recovery limits). The `HEALTHCHECK` of the image gives a container 6 minutes (`--start-period=6m`) before failed probes count; give a Kubernetes `startupProbe` the same room.
 
@@ -372,6 +372,8 @@ For some requests, there is a `X-Elysian-Cache` header with values : `HIT` or `M
 | `GET`    | `/api/acl/<user_name>`                    | Retrieve ACL for username and all entity types              |
 | `PUT`    | `/api/acl/<user_name>/<entity>`           | Update ACL for username and entity type                     |
 | `PUT`    | `/api/acl/<user_name>/<entity>/default`   | restore default ACL for username and entity type            |
+
+`DELETE` requests are never redirected: the address must be exact. For example, `DELETE /api/<entity>/`, with a trailing slash, answers `404` and deletes nothing. If your base URL ends with `/`, remove it: `//api/<entity>/<id>` also answers `404`.
 
 When a document is created without an `id`, including a nested sub-entity, the server generates a UUID v7 (RFC 9562, 36 lowercase characters). It starts with its creation time, so generated ids sort roughly by creation date, but that order is not guaranteed, and in an entity that holds older UUID v4 ids, sorting by id interleaves old and new ids.
 
@@ -455,6 +457,13 @@ A full disk and a failing log disk refuse writes as well (see Degraded cases). D
 ### Export and Import
 
 `GET /api/export` returns the documents of every entity type as `{ "<entity>": [ <document>, ... ] }`, hooks (`_elysiandb_core_hook`) included. `POST /api/import` takes the same format. Its body is limited by `api.import.maxBodyMB`, by default the 4 MB of `server.http.maxRequestBodyMB`: a larger dump is answered `400` with the plain-text body `request body too large`, and nothing is written.
+
+A document stored as `null` is left out of the export. An export started while a restore or an import is running can hold part of the data. Only import a file that was received in full.
+
+If a document cannot be read, the export stops there: the connection is closed before the end of the response, even when the status was already `200`. Check that the download completed (`curl` exits with a non-zero code) and discard the partial file. The log names the entity and, when it is known, the document. Only the first one is named: export again until it completes.
+For a hook, delete it with `DELETE /api/hook/<entity>/<id>`, then create it again with the same `id`.
+
+An export keeps the log and page files of its instant until it ends. On an almost full disk, a very long export can therefore cause writes to be refused with `507`. Stopping it frees that space a few minutes later, once no other export or backup is running.
 
 **Export and import are not a backup.** They exchange documents, and never include:
 
@@ -572,7 +581,7 @@ The reads go through the disk at a limited rate, at the lowest disk and CPU prio
 
 **Disk space.** On the server, a backup needs no temporary file. It only keeps the log and page segments of its instant until it ends, even when compaction retires them: the additional space is at most what is rewritten during the backup. The destination needs the size of the archive.
 
-### Production procedure
+### Backup procedure
 
 1. Back up without stopping anything, from another machine or a mounted folder, and check the exit code:
    `ELYSIANDB_PASSWORD=... elysiandb backup --url http://<host>:8089 --user admin --output /backups`
@@ -736,7 +745,7 @@ It offers:
 
 See Storage engine internals below.
 
-This engine is **production-ready**. It is well suited for prototyping, embedded deployments, internal tools, and high-performance read-heavy workloads.
+ElysianDB is in active development and **not yet recommended for production**. It is well suited for prototyping, embedded deployments, internal tools, and high-performance read-heavy workloads.
 
 ---
 
@@ -1191,7 +1200,7 @@ ElysianDB converts this payload into a **manual schema** for the entity.
 
 #### Behavior
 
-A refused request changes nothing. The type and its schema are saved together: if they cannot be saved, the answer is one of the write errors (see Write errors, including what a `503` or a `507` can leave behind) or `500` `{"error":"Error processing request"}`.
+A request refused with a `4xx` changes nothing. The type and its schema are saved together: if they cannot be saved, the answer is one of the write errors (see Write errors, including what a `503` or a `507` can leave behind) or `500` `{"error":"Error processing request"}`.
 
 On success:
 
@@ -1222,7 +1231,7 @@ Example response:
 * the `fields` property is missing or invalid
 * the entity type already exists
 
-In all error cases, nothing is created.
+In all these cases, nothing is created.
 
 ---
 
@@ -2193,6 +2202,8 @@ The Admin UI is served directly by the ElysianDB HTTP server and requires no ext
 
 The first start creates an `admin` account with the password `admin`, or with the value of `ELYSIANDB_ADMIN_PASSWORD` when it is set. The default password only works from the machine that runs ElysianDB, for example at `http://localhost:8089/admin`: log in there, or through an SSH tunnel, and change it from the Users page before opening the Admin UI from another machine (see Default admin password).
 
+The admin UI only manages entity names and document ids that a browser sends unchanged in an address. It refuses an empty name, `.`, `..` and their encoded forms such as `%2e`, and any name with a space, a control character, `/`, `\`, `#`, `?`, `"`, `<`, `>`, `^`, a backtick, `{`, `}` or a character outside plain ASCII; some browsers, Chrome among them, also refuse `|`. The REST API does not decode entity names and document ids: a document whose id holds `/`, `#`, `?`, or a character that the client percent-encodes, such as a space or an accented letter, cannot be read, updated or deleted at `/api/<entity>/<id>`. It can still be read with a filter on `id`, and `PUT /api/<entity>` with a list, which takes ids from the body, can still update it. No route deletes it on its own.
+
 ---
 
 ## Enabling the Admin UI
@@ -2734,6 +2745,8 @@ The KV API is a minimal interface for basic key–value operations.
 | `GET`    | `/config`                 | Return the configuration, with secrets redacted |
 | `GET`    | `/health`                 | Liveness check, no credentials needed |
 | `GET`    | `/ready`                  | Readiness check, no credentials needed |
+
+`PUT` stores the key exactly as it is written in the URL, while `GET` and `DELETE` decode percent-encoded characters first. Use keys that need no encoding: `user:1` works with all three, but a value stored with `PUT /kv/user%3A1` is not found by `GET /kv/user%3A1`.
 
 ### Example
 

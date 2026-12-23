@@ -12,6 +12,7 @@
         "updating": "Bijwerken...",
         "error": "Fout: {message}",
         "unknownError": "Onbekende fout",
+        "unmanageableName": "Deze naam kan niet via de interface worden beheerd: er is niets gewijzigd. De documentatie legt deze beperking uit.",
         "username": "Gebruikersnaam",
         "password": "Wachtwoord",
         "role": "Rol",

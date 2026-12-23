@@ -79,6 +79,7 @@ pub(crate) struct QueryResult {
     pub(crate) generation: u64,
     pub(crate) lsn: u64,
     frontier: bool,
+    mode: Option<ReadMode>,
     pub(crate) agg: OnceLock<Aggregates>,
 }
 
@@ -95,6 +96,7 @@ impl Default for QueryResult {
             generation: 0,
             lsn: 0,
             frontier: false,
+            mode: None,
             agg: OnceLock::new(),
         }
     }
@@ -532,6 +534,7 @@ pub(crate) fn build_result(
     let mut res = QueryResult {
         by_seq: true,
         entity: target.to_string(),
+        mode: Some(mode),
         ..QueryResult::default()
     };
     if mode == ReadMode::ReadNone {
@@ -562,7 +565,7 @@ pub(crate) fn build_result(
     let Some(snap) = api::snapshot(target.as_bytes()) else {
         return Ok(res);
     };
-    let prev = prev.filter(|p| p.instance == snap.instance());
+    let prev = prev.filter(|p| p.instance == snap.instance() && p.mode == Some(mode));
 
     if let Some(p) = &prev
         && let Some(next) = advance(p, &snap, filters, &keep, &mut b)
@@ -655,6 +658,7 @@ fn advance(
         lsn: snap.version(),
         bytes: r.bytes + b.bytes,
         frontier: true,
+        mode: r.mode,
         ..QueryResult::default()
     };
     let n = r.rows.len;

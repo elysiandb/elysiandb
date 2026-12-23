@@ -12,6 +12,7 @@
         "updating": "更新中...",
         "error": "エラー：{message}",
         "unknownError": "不明なエラー",
+        "unmanageableName": "この名前は画面から管理できないため、何も変更されていません。この制限はドキュメントで説明しています。",
         "username": "ユーザー名",
         "password": "パスワード",
         "role": "ロール",

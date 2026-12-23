@@ -223,7 +223,7 @@ fn not_found_by_method(method: &str) {
     }
     let req_method = if method == "*" { "PATCH" } else { method };
     let expected = match req_method {
-        "CONNECT" => 404,
+        "CONNECT" | "DELETE" => 404,
         "GET" => 301,
         _ => 308,
     };

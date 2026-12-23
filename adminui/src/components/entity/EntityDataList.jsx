@@ -6,7 +6,7 @@ import QueryHelp from "./QueryHelp.jsx";
 import { useTranslation } from "../../hooks/i18n/useTranslation.js";
 
 export default function EntityDataList({ entity }) {
-    const { list, loadAll, loading, error, dropEntity } = useEntities();
+    const { list, listType, loadAll, loading, error, dropEntity } = useEntities();
     const [queryText, setQueryText] = useState("");
     const [queryOpen, setQueryOpen] = useState(false);
     const { t } = useTranslation();
@@ -30,7 +30,11 @@ export default function EntityDataList({ entity }) {
 
     const onDelete = async (id) => {
         if (!confirm(t("browse.confirmDelete", { id }))) return;
-        await dropEntity(entity, id);
+        try {
+            await dropEntity(listType, id);
+        } catch {
+            return;
+        }
         runQuery();
     };
 
