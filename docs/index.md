@@ -753,6 +753,30 @@ Before the upgrade, stop the server and run `elysiandb repair-log --check` with 
 
 If the `log` folder holds `.damaged` files from an earlier start, keep them there until two checkpoints of the new version have succeeded after new writes. The first start on a folder written by an earlier version rebuilds its indexes in the background. Until it ends, filtered and sorted lists are slower. If an index of the earlier version cannot be read, the log can show `a background task failed, it will run again` once, with the task `page cleaning`. The index is built again from the documents.
 
+Take a backup with 0.4.0, before you install the new version, and keep it. Then check these points before you start the new version:
+
+* **TCP.** The TCP port is not opened. Move TCP clients to the KV HTTP API first (see TCP Protocol).
+* **Log limits.** `store.crashRecovery.maxReplayMB` must be at least 256 and at least twice `store.crashRecovery.maxLogMB`. With a `maxLogMB` above 256, set it first (see Crash recovery limits).
+* **Durability.** With crash recovery on, which is the default when the key is absent, `store.durability: default` syncs the log before each answer, so each write waits for a disk flush. `store.durability: write` answers once the log is written, before it is synced (see Durability).
+* **Authentication.** `security.authentication.enabled` needs a value when it is present. With `basic` or `user` authentication, ElysianDB does not start without `users.key` or without the `admin` account (see Missing or damaged admin account).
+* **Host names.** Without authentication, a real domain name can need `server.http.allowedHosts` (see Allowed hosts).
+* **Permissions.** In `user` mode, check the accounts that send nested documents (see Nested Entity Creation).
+* **Transactions.** Use each transaction with the account that opened it, and do not rely on the format of its id.
+* **References.** A document holds a limited number of references (see Documents beyond the reference limits).
+
+#### Documents beyond the reference limits
+
+A document holds at most 8,192 distinct references, each with a path of at most 128 bytes, its field names joined by dots. A stored document beyond a limit can be read and deleted. An update that leaves it beyond the limit is answered `400`. A backup that contains it is created without a warning, and its restore is refused before any data is changed. To find and correct such documents:
+
+1. Export the data of the 0.4.0 instance with `GET /api/export`, and import it with `POST /api/import` into an empty instance of this version that you can throw away. Set `api.import.maxBodyMB` on it if the export is larger than 4 MB. If some documents are beyond a limit, the answer lists them with their entity and id, and nothing is imported.
+2. Shorten or delete the listed documents on the 0.4.0 instance. An update merges fields: to remove one, send it as `null`.
+3. Import a new export until nothing is listed: a document beyond both limits is listed for one limit at a time. Start each time from an empty instance.
+4. Take a new backup, and restore it into an empty instance. The restore also checks what an export does not contain, such as the schemas.
+
+#### Going back to 0.4.0
+
+To go back to 0.4.0, restore the backup you made with 0.4.0 before the upgrade into an empty data folder, and start 0.4.0 on it. Writes made since that backup are not in it.
+
 ### Behavior changes since 0.4.0
 
 * Without authentication, ElysianDB checks the host name of HTTP requests when `server.http.allowedHosts` is set, as in the files of the repository and of the Docker image, or when it is not set and `server.http.host` is a loopback address. A name with a dot that is neither local nor listed is answered `403` (see Allowed hosts).
@@ -774,9 +798,9 @@ At the first start on a 0.2.4 data folder (`elysiandb.json`, `elysiandbjson.json
 
 The first start announces the migration and its estimated duration in the logs, and refuses to start if the disk does not have the space the first step asks for. An interruption at any step leaves the 0.2.4 files in place, and the next start finishes the job.
 
-Data folders written by earlier builds of this version are read as they are: `MANIFEST` format 1 is upgraded at the first start (see Storage engine internals), and format 2 folders gain the bitmap and composite indexes, `MANIFEST.prev` and the `previous_lsn`, `derived_indexes` and `index_origins` fields of `MANIFEST`. A build of this version from before these additions still reads such a folder: it ignores these fields and `MANIFEST.prev`, rebuilds the indexes it needs and cleans up the pages it does not use.
+Data folders written by earlier builds of this version are read as they are: `MANIFEST` format 1 is upgraded at the first start (see Storage engine internals), and format 2 folders gain the bitmap and composite indexes, `MANIFEST.prev` and the `previous_lsn`, `derived_indexes` and `index_origins` fields of `MANIFEST`.
 
-The storage format did not change since the previous builds of this version. To upgrade, stop the server and start the new binary on the same folder. To go back, stop it and start the previous binary on the same folder, even after a crash: an index that was not up to date in the last checkpoint is marked as to be rebuilt, which every build understands, and files that set aside a damaged part of the log are ignored. Take a backup first, as for every upgrade.
+To upgrade from an earlier version that already uses this storage engine, take a backup, stop the server and start the new binary on the same folder. To go back to 0.4.0, see [Going back to 0.4.0](#going-back-to-040).
 
 To go back to 0.2.4:
 
@@ -785,7 +809,7 @@ To go back to 0.2.4:
 
 #### Behavior changes since 0.2.4
 
-All of them but the last two fix defects of 0.2.4:
+All of them fix defects of 0.2.4:
 
 * Documents written at the same time on one entity are no longer missing from lists, counts and sorted lists, and a write made while a sort index is built is no longer missing from it.
 * Sorts give ties in insertion order and put documents without the sorted field last, in both directions. Values of different types are ordered like the Query API sorts them: numbers, dates, strings, booleans, then other values.
@@ -802,8 +826,6 @@ All of them but the last two fix defects of 0.2.4:
 * The REST API filters through references (for example `filter[author.name]`) and the sort indexes use the referenced documents' current values.
 * Under overload, heavy requests beyond `api.query.maxQueued`, or waiting longer than `api.query.queueTimeoutMs`, are answered `503` `{"error":"server busy"}` with `Retry-After: 1` instead of waiting; set both to `-1` to wait as 0.2.4 did. The work of a request whose client left is stopped (`api.query.cancelOnDisconnect`). With an explicit `store.memory.limitMB`, a request that the memory budget cannot hold gets the same answer.
 * A write is answered only once the log has accepted it: on a full disk, it is answered `507` instead of being acknowledged with a change that a crash would lose (see Degraded cases).
-* `store.crashRecovery.enabled` defaults to `true` when absent from the configuration.
-* After an interrupted restore, every command that opens the storage, the server included, refuses to run until `elysiandb restore` completes.
 
 ### Upgrading from 0.2.1
 
@@ -1074,7 +1096,7 @@ If the root page of a tree is damaged, the data folder cannot be opened: the ser
 
 When the answers match, the command keeps an exact copy of each batch in `<folder>/log/skipped-<first>-<last>.batch`, then records the batches in `<folder>/log/skipped-batches`, both readable by the owner only (`0600`) and written whole under a temporary name. A cut at any moment leaves the folder as it was or with the batches skipped, and running the command again completes it. The batches stay in the log, untouched: the next starts do not apply them and log a `WARN` `a logged batch is skipped at replay` with their range, segment and entities. After a checkpoint has passed them, a start does not replay them, and the next `repair-log --lsn` drops them from `skipped-batches`. A `skipped-batches` file that cannot be read stops the start. The copies are kept for analysis: they hold the data of the batch and never serve a start. `elysiandb reset` deletes the whole data folder, `skipped-batches` and the copies included; otherwise the copies stay, a restore included, until they are removed by hand.
 
-An older version of ElysianDB does not read `skipped-batches`: on such a folder it stops on the same batch until a checkpoint of the current version has passed it, then starts normally.
+An older version of ElysianDB does not read `skipped-batches`: until a checkpoint of the current version has passed the batch, it stops on it, or applies it if the cause is gone. Do not start an older version on this folder: restore a backup instead.
 
 
 ---
@@ -1760,6 +1782,12 @@ ElysianDB automatically assigns IDs when missing and replaces nested objects wit
 This mechanism also works recursively and supports **arrays of sub-entities**, allowing a document to include multiple nested or shared linked entities.
 
 An update only writes the nested documents that its body contains. A body read with `includes` and sent back contains the linked documents, so it writes them too: send only the fields to change.
+
+A document holds at most 8,192 distinct references, and the path to each one, its field names joined by dots, is at most 128 bytes. Beyond these limits, the write is answered `400` `{"error":"too many references"}` or `{"error":"reference path too long"}`.
+
+In `user` mode, nested documents follow the same permissions as the others: `create` on the type of each document to create, and `update`, or `owning_update` on a document the user owns, for each document to update. If one of them is not allowed, the whole request is answered `403` and nothing is written. The server sets the owner of the nested documents it creates. A link that only holds `@entity` and `id` needs no permission on its target.
+
+A request can hold the same nested document several times, in one document or in several documents of a list. For example, read two books of the same author with `includes`, change the name of the author in the first book, and send both books back. The answer is `200`, but only one value of each field is kept, and it may not be the one you changed. To change a linked document, update it directly (`PUT /api/author/a1`). To change the books, send only their `id` and the fields that changed. If you must send nested documents, send each one once, and plain links everywhere else.
 
 ### Query Parameters
 
@@ -2949,6 +2977,8 @@ POST /api/tx/begin
 ```
 
 Returns a transaction identifier used for subsequent operations.
+
+A transaction can only be used by the user who opened it: for any other user, its id is unknown. The id is an opaque string.
 
 #### Add Operations
 
