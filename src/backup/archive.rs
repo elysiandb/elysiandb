@@ -111,6 +111,18 @@ impl fmt::Display for UnreadableDocumentsError {
     }
 }
 
+pub(crate) fn octal_name(name: &[u8]) -> String {
+    name.iter()
+        .map(|&b| {
+            if b.is_ascii_alphanumeric() {
+                char::from(b).to_string()
+            } else {
+                format!("\\{b:03o}")
+            }
+        })
+        .collect()
+}
+
 fn named(names: &[String]) -> String {
     let mut text = names
         .iter()

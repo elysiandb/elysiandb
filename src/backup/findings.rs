@@ -13,7 +13,8 @@ use crate::journal::{ReadFailure, read_failure};
 use crate::log::Value;
 
 use super::archive::{
-    EntityManifest, NonTextKeysError, ReadStoppedError, escape_name, quote as json_quote,
+    EntityManifest, NonTextKeysError, ReadStoppedError, escape_name, octal_name,
+    quote as json_quote,
 };
 use super::create::{Line, document_line, shifted_id};
 use super::status::BACKUP_LOG;
@@ -114,7 +115,7 @@ impl Findings {
 
     pub(super) fn leave_out_empty_entity(&mut self, name: &[u8]) {
         BACKUP_LOG.warn(
-            "a manual schema has an entity name that is not valid UTF-8 and the entity has no documents, it is left out of the archive",
+            "a schema has an entity name that is not valid UTF-8 and the entity has no documents, it is left out of the archive",
             &[("entity", Value::Str(quote(name).as_bytes()))],
         );
         self.left_out_names.push(name.to_vec());
@@ -127,9 +128,13 @@ impl Findings {
     pub(super) fn entity_name(&mut self, name: &[u8], documents: i64) {
         let quoted = quote(name);
         if !self.entity_names.contains(&quoted) {
+            let octal = octal_name(name);
             BACKUP_LOG.error(
-                "an entity name is not valid UTF-8 and cannot be written to an archive",
-                &[("entity", Value::Str(quoted.as_bytes()))],
+                "an entity name is not valid UTF-8 and cannot be written to an archive: copy its documents to an entity with a new name, compare the counts, delete the old entity, then make the backup again. The octal attribute is the name to give to printf, see the documentation",
+                &[
+                    ("entity", Value::Str(quoted.as_bytes())),
+                    ("octal", Value::Str(octal.as_bytes())),
+                ],
             );
             self.entity_names.push(quoted.clone());
             self.raw_entity_names.push(name.to_vec());

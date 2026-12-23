@@ -17,6 +17,7 @@ mod indexkey;
 mod indexmeta;
 mod kv;
 mod migrate;
+mod names;
 mod pagecheck;
 mod pagesync;
 mod pointintime;

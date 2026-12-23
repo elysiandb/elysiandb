@@ -23,6 +23,7 @@ use super::indexkey::{
     seq_key, unique_document_refs, unique_keys,
 };
 use super::indexmeta::IndexMeta;
+use super::names::inexact;
 use super::trigram::{STALE_SEARCH_SLACK, diff_grams, search_grams, update_postings};
 use super::warm::Warm;
 
@@ -420,6 +421,20 @@ impl<'a> Draft<'a> {
             || (!self.reset && !self.st.building.is_empty())
             || !self.st.passes.is_empty()
             || self.ent.watched.load().is_some()
+    }
+
+    pub(crate) fn follow_generation(&mut self, rec: &Record) {
+        if rec.r#gen == self.r.gen_ && rec.kind != journal::KIND_ENTITY_RESET {
+            return;
+        }
+        if rec.lsn <= self.r.version || !inexact(&rec.entity) {
+            return;
+        }
+        self.r.gen_ = if rec.kind == journal::KIND_ENTITY_RESET {
+            rec.r#gen.saturating_sub(1)
+        } else {
+            rec.r#gen
+        };
     }
 
     pub(crate) fn put(&mut self, rec: &Record, prepared: Prepared, replay: bool) {

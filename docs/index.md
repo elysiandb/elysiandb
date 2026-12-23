@@ -422,6 +422,10 @@ The `_elysiandb_core_*` entity types (users with their password hashes, ACLs, ho
 
 The same applies to nested objects: a create, update, migration or transactional write whose payload contains `"@entity": "_elysiandb_core_..."` at any depth is rejected with `403`, and `includes` never resolve a link to a core entity.
 
+### Names and Keys
+
+Entity names and KV keys must be valid UTF-8. `POST /api/<entity>`, `POST /api/<entity>/create`, transactional creates, `PUT /api/acl/{user_name}/{entity}` (with or without `/default`) and `POST /api/hook/{entity}` answer `400 {"error":"invalid entity name: it must be valid UTF-8"}` to another name, and so do the other writes when no entity has that name. `PUT /kv/{key}` answers `400 {"error":"invalid key: it must be valid UTF-8"}` to a new key of this kind. An entity or a key that already has such a name can still be read, updated and deleted, and the ACLs of such an entity can still be read. The router does not decode `%XX` in an entity name: `/api/a%FF` addresses the entity named `a%FF`.
+
 ### Partial Updates
 
 `PUT /api/<entity>/<id>` and `PUT /api/<entity>` merge the body into the stored document: fields absent from the body keep their stored value. To unset a field, send it with `null`; the field is then stored as `null`, which filters treat like a missing field.
@@ -678,13 +682,20 @@ A document stored as `null` is not one of them: it counts as absent, the backup 
 
 A backup also saves the documents of an entity that is missing from the list of entity types, and names it in a `WARN`; a restore adds the entity to the list.
 
-A backup also fails when an entity name is not valid UTF-8, and `--skip-unreadable` leaves that entity out. An entity with such a name, no documents and a manual schema does not make it fail: the backup leaves it out, names it in a `WARN` and stays complete. It fails when `users.key` is missing or empty while accounts exist: no new key is created.
+A backup also fails when an entity name is not valid UTF-8, and `--skip-unreadable` leaves that entity out. An entity with such a name, no documents and a schema does not make it fail: the backup leaves it out, names it in a `WARN` and stays complete. When the server could not read the exact name of an entity at the start, its documents are saved under a name that ends with `-unreadable-<n>`, without its schema. Send a manual schema again with `PUT /api/<entity>/schema`. A backup also fails when `users.key` is missing or empty while accounts exist: no new key is created.
 
-The log shows such a name with its bytes escaped, for example `"a\xffb"`. `DELETE /api/<entity>` removes the entity and all its documents; the name must be sent as raw bytes, not percent-encoded. `elysiandb backup` prints the command for each name. On a running server, with `\377` standing for the byte `ff`:
+The backup is refused before anything is written: `GET /api/backup` answers `500` `{"error":"unable to create the backup"}`, the command and the scheduled backup write no archive, and no earlier backup is removed. The log shows such a name with its bytes escaped, for example `"a\xffb"`, and in the `octal` attribute as `printf` takes it.
+
+To get out of this, stop the server and copy the data folder, start it again, then stop the writes to the entity, copy its documents to an entity with a new name, then delete the old entity. Use an account that may read the entity: an admin who lost this right would see no document and still delete them all. The name must be sent as raw bytes, not percent-encoded. `elysiandb backup` prints the commands that use the old name, for the first ten names. A nested document with `@entity` and other fields is merged into the linked document, as in any `POST`: if the linked document must not change, first replace the nested document in `page.json` with a link that holds only `@entity` and `id`. On a running server, with `\377` standing for the byte `ff`:
 
 ```bash
+curl -b cookies -o page.json --request-target "/api/$(printf 'a\377b')?limit=1000&offset=0" "http://localhost:8089"
+curl -b cookies -X POST -H "Content-Type: application/json" --data-binary @page.json "http://localhost:8089/api/new-name"
+curl -b cookies --request-target "/api/$(printf 'a\377b')/count" "http://localhost:8089"
 curl -b cookies -X DELETE --request-target "/api/$(printf 'a\377b')" "http://localhost:8089"
 ```
+
+Read the pages until the answer is `[]`, adding 1000 to `offset` each time, and send each page, except the empty one, to the new name. If the answer is `request body too large`, lower `limit` and add the same number to `offset`. A document that cannot be read, or stored as `null`, stops the copy of its page: repair or delete it first. Delete only once both counts are equal to the number of documents given by the `WARN` at the start of the server. The copies belong to the user who sends them. The manual schema, the access rules and the hooks of the old entity are not copied. A name that holds `/`, `?`, `#` or a control character cannot be sent this way: only `--skip-unreadable` writes an archive, without this entity.
 
 Delete the document with `DELETE /api/<entity>/<id>`, or replace it with a complete `POST /api/<entity>` with the same id. The document then belongs to the user who sent the request. Delete all the documents that cannot be read of an entity one after the other, preferably in a single transaction: each deletion can make the indexes of the entity rebuild. For the internal entities: delete the user and create it again (for `admin`, see [Missing or damaged admin account](#missing-or-damaged-admin-account)): its permissions go back to the defaults of its role, so set them before you give out its password; write the rights again with `PUT /api/acl/<user_name>/<entity>`; delete the hook; or send the schema again with `PUT /api/<entity>/schema`, which makes it manual. If a data page is damaged and the write is answered `500`, restore a backup.
 

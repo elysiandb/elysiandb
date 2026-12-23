@@ -1,0 +1,75 @@
+{
+  "format": 2,
+  "kv": "kv-0000000000000011.ckpt",
+  "lsn": 11,
+  "segment": 1,
+  "offset": 993,
+  "created_at": "2026-12-23T12:30:10Z",
+  "types": [
+    "_elysiandb_core_user",
+    "_elysiandb_core_schema",
+    "d\ufffds",
+    "d\ufffds"
+  ],
+  "entities": [
+    {
+      "name": "_elysiandb_core_schema",
+      "gen": 0,
+      "next_seq": 1,
+      "version": 2,
+      "slots": {
+        "id": 4294967296,
+        "size": 34
+      },
+      "ids": {
+        "id": 4294967338,
+        "size": 28
+      }
+    },
+    {
+      "name": "_elysiandb_core_user",
+      "gen": 0,
+      "next_seq": 1,
+      "version": 4,
+      "slots": {
+        "id": 4294967374,
+        "size": 18
+      },
+      "ids": {
+        "id": 4294967400,
+        "size": 13
+      }
+    },
+    {
+      "name": "d\ufffds",
+      "gen": 0,
+      "next_seq": 2,
+      "version": 11,
+      "slots": {
+        "id": 4294967421,
+        "size": 26
+      },
+      "ids": {
+        "id": 4294967455,
+        "size": 16
+      }
+    },
+    {
+      "name": "d\ufffds",
+      "gen": 0,
+      "next_seq": 3,
+      "version": 8,
+      "slots": {
+        "id": 4294967479,
+        "size": 38
+      },
+      "ids": {
+        "id": 4294967525,
+        "size": 23
+      }
+    }
+  ],
+  "live": {
+    "1": 559
+  }
+}

@@ -5,6 +5,7 @@ mod periodic;
 mod restore;
 mod status;
 
+pub(crate) use archive::octal_name;
 pub use archive::{
     AdminMissingError, ArchiveError, BackupRefusedError, EntityManifest, FILE_NAME_EXTENSION,
     FORMAT, FORMAT_VERSION, INCOMPLETE_FORMAT_VERSION, IncompleteRestoreError, KEY_PATH,

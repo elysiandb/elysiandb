@@ -145,6 +145,9 @@ fn prepare_skipping(
         s.point = Some(e.point_in_time());
         s.add_schemas()?;
         s.add_entities();
+        if !s.findings.skip_unreadable && !s.findings.entity_names().is_empty() {
+            return Err(unreadable_documents(&s.findings));
+        }
         s.add_keys();
         Ok(())
     }));
@@ -164,6 +167,14 @@ fn prepare_skipping(
 
 fn stopped(payload: &(dyn Any + Send)) -> BoxError {
     errors::new(format!("the backup stopped: {}", panic_message(payload)))
+}
+
+fn unreadable_documents(findings: &Findings) -> BoxError {
+    Box::new(UnreadableDocumentsError {
+        entities: findings.unreadable(),
+        entity_names: findings.entity_names().to_vec(),
+        raw_entity_names: findings.raw_entity_names().to_vec(),
+    })
 }
 
 const UNLISTED_ENTITY: &str = "an entity missing from the list of entity types still has documents: they are kept in the archive, and a restore adds the entity to the list. Check these documents, and delete the entity only if you do not need them";
@@ -266,7 +277,7 @@ impl Source {
                     .snapshots
                     .get(stored.as_ref())
                     .is_none_or(|s| s.is_empty());
-                if empty && data.contains_key("_manual") {
+                if empty {
                     self.findings.leave_out_empty_entity(&stored);
                     return true;
                 }
@@ -445,12 +456,8 @@ impl Source {
 
         let unreadable = findings.unreadable();
         if !findings.skip_unreadable {
-            if !unreadable.is_empty() || !findings.entity_names().is_empty() {
-                return Err(Box::new(UnreadableDocumentsError {
-                    entities: unreadable,
-                    entity_names: findings.entity_names().to_vec(),
-                    raw_entity_names: findings.raw_entity_names().to_vec(),
-                }));
+            if !unreadable.is_empty() {
+                return Err(unreadable_documents(findings));
             }
         } else {
             if !findings.keys.is_empty() {
