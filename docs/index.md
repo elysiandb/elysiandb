@@ -1836,6 +1836,8 @@ Sessions are stored in `sessions.json` in the store folder, which only holds a h
 * when its account is deleted, or its role changes;
 * when the password of its account changes. When users change their own password, the session they used for it stays open and their other sessions end.
 
+When the disk is completely full, `POST /api/security/login` answers `500`: free some space on the server first.
+
 ### Reverse proxy
 
 When ElysianDB runs behind a reverse proxy, every request comes from the proxy address. List the proxies in `server.http.trustedProxies` (addresses or CIDR ranges):
