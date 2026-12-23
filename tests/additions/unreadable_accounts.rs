@@ -130,7 +130,9 @@ fn unreadable_with_leftovers(name: &str) -> (Store, String) {
 }
 
 fn has_rights(name: &str) -> bool {
-    acl::get_acl_entity_for_username(b"book", name.as_bytes()).is_some()
+    acl::get_acl_entity_for_username(b"book", name.as_bytes())
+        .unwrap()
+        .is_some()
 }
 
 fn assert_gone_with_its_leftovers(name: &str) {

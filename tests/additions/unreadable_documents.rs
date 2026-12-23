@@ -14,7 +14,7 @@ use elysiandb::globals;
 use elysiandb::gocompat::json::{Map, Value};
 use elysiandb::gocompat::time::Time;
 use elysiandb::httpd::{
-    Request, RequestCtx, STATUS_FORBIDDEN, STATUS_NO_CONTENT, STATUS_NOT_FOUND,
+    Request, RequestCtx, STATUS_INTERNAL_SERVER_ERROR, STATUS_NO_CONTENT, STATUS_NOT_FOUND,
 };
 use elysiandb::journal;
 use elysiandb::log;
@@ -500,7 +500,7 @@ fn test_only_the_delete_permission_removes_an_unreadable_document() {
     damage_log(&data, br#""v":"needle""#);
     start_with(&data, user_mode);
 
-    assert_eq!(delete_as("owner", "d1"), STATUS_FORBIDDEN);
+    assert_eq!(delete_as("owner", "d1"), STATUS_INTERNAL_SERVER_ERROR);
     assert_eq!(delete_as("keeper", "missing"), STATUS_NOT_FOUND);
     assert_eq!(delete_as("keeper", "d1"), STATUS_NO_CONTENT);
     assert_eq!(delete_as("keeper", "d1"), STATUS_NOT_FOUND);

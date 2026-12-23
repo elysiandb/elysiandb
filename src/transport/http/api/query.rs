@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::acl::{self, ReadMode};
-use crate::api;
+use crate::api::{self, GuardError};
 use crate::cache;
 use crate::crypto::sha256;
 use crate::engine;
@@ -12,7 +12,7 @@ use crate::gocompat::json::{
 use crate::gocompat::strconv;
 use crate::gocompat::utf8;
 use crate::hook::Request;
-use crate::httpd::{RequestCtx, STATUS_BAD_REQUEST, STATUS_INTERNAL_SERVER_ERROR, STATUS_OK};
+use crate::httpd::{RequestCtx, STATUS_BAD_REQUEST, STATUS_OK};
 use crate::json_struct;
 use crate::query::{FilterNode, Filters, Ops, Query};
 use crate::security;
@@ -22,6 +22,7 @@ use super::core_entity::send_core_entity_forbidden;
 use super::guard::{
     admission_refused, execute_query, guard_stopped, request_guard, send_guard_error,
 };
+use super::list::send_processing_error;
 use super::list::{
     entity_has_hooks, entity_has_post_read_hooks, entity_has_pre_read_hooks, hook_entity,
     hook_request, hooks_enabled,
@@ -277,17 +278,27 @@ pub fn query_controller(ctx: &mut RequestCtx) {
 
     let filter_after_hooks = pre_read_hooks && !api::query_filter_is_empty(&q.filter);
     let fields = api::parse_fields_param(payload.fields.as_bytes());
+    let Ok(mode) = acl::read_mode_for(&current_user, &entity) else {
+        return send_guard_error(ctx, GuardError::Unreadable);
+    };
 
     if !filter_after_hooks {
-        let mode = acl::read_mode_for(&current_user, &entity);
         if payload.count_only {
+            if mode == ReadMode::ReadNone {
+                write_count(ctx, 0, &entity, hash, &stamp);
+                return;
+            }
+
             let res = api::plan_query_guarded(&q, mode != ReadMode::ReadOwned, Some(&guard));
             if let Some(err) = res.err {
                 send_guard_error(ctx, err);
                 return;
             }
             let paged = q.offset > 0 || q.limit > 0 || !q.ordered_sorts().is_empty();
-            let count = count_planned(&res, paged, mode, &current_user);
+            let count = match count_planned(&res, paged, mode, &current_user) {
+                Ok(count) => count,
+                Err(err) => return send_guard_error(ctx, err),
+            };
             write_count(ctx, count, &entity, hash, &stamp);
             return;
         }
@@ -301,7 +312,7 @@ pub fn query_controller(ctx: &mut RequestCtx) {
 
             if let Err(err) = write_documents(ctx, &res.docs, &entity, hash, false, &stamp) {
                 observe::set_error(ctx, &err);
-                ctx.set_status_code(STATUS_INTERNAL_SERVER_ERROR);
+                send_processing_error(ctx);
             }
 
             return;
@@ -334,7 +345,7 @@ pub fn query_controller(ctx: &mut RequestCtx) {
             b"",
             &stored,
             candidates.as_ref(),
-            acl::read_mode_for(&current_user, &entity),
+            mode,
             &current_user,
             &matches,
             payload.offset,
@@ -355,17 +366,23 @@ pub fn query_controller(ctx: &mut RequestCtx) {
         return;
     }
 
-    let (data, err) = execute_query(&guard, &q);
+    let (data, err) = if mode == ReadMode::ReadNone {
+        (Vec::new(), None)
+    } else {
+        execute_query(&guard, &q)
+    };
     if let Some(err) = err {
         if guard_stopped(ctx, &guard) {
             return;
         }
         observe::set_error(ctx, &err);
-        ctx.set_status_code(STATUS_INTERNAL_SERVER_ERROR);
+        send_processing_error(ctx);
         return;
     }
 
-    let data = acl::filter_list_of_entities(&current_user, &entity, data);
+    let Ok(data) = acl::filter_list_of_entities(&current_user, &entity, data) else {
+        return send_guard_error(ctx, GuardError::Unreadable);
+    };
 
     let mut data = Documents::Plain(data);
     if pre_read_hooks && !payload.count_only {
@@ -426,7 +443,7 @@ fn finish_query(
         Ok(encoded) => encoded,
         Err(err) => {
             observe::set_error(ctx, &err);
-            ctx.set_status_code(STATUS_INTERNAL_SERVER_ERROR);
+            send_processing_error(ctx);
             return;
         }
     };
@@ -435,7 +452,7 @@ fn finish_query(
         ctx.set_status_code(STATUS_OK);
         if let Err(err) = encoded.send(ctx) {
             observe::set_error(ctx, &err);
-            ctx.set_status_code(STATUS_INTERNAL_SERVER_ERROR);
+            send_processing_error(ctx);
         }
         return;
     };

@@ -1,14 +1,15 @@
 use crate::acl;
-use crate::api::ByteFields;
-use crate::engine;
+use crate::api::{self, ByteFields};
 use crate::globals;
 use crate::gocompat::json::{self, Map};
-use crate::httpd::{RequestCtx, STATUS_BAD_REQUEST, STATUS_FORBIDDEN, STATUS_OK};
+use crate::httpd::{RequestCtx, STATUS_BAD_REQUEST, STATUS_OK};
 use crate::schema;
 use crate::security;
 use crate::transaction::{self, TxOperation};
 
 use super::super::core_entity::reject_core_entity_references;
+use super::super::create::send_forbidden;
+use super::super::guard::{refuse_unreadable_write, write_allowed};
 use super::{error_body, tx_id};
 
 pub fn update_transaction_controller(ctx: &mut RequestCtx) {
@@ -31,20 +32,31 @@ pub fn update_transaction_controller(ctx: &mut RequestCtx) {
         return;
     }
 
-    let Some(existing) = engine::read_entity_by_id(&entity, &id) else {
-        ctx.set_status_code(STATUS_BAD_REQUEST);
-        ctx.set_body_string(r#"{"error":"entity not found"}"#);
+    let existing = match api::read_document(&entity, &id) {
+        Ok(Some(existing)) => existing,
+        Ok(None) => {
+            ctx.set_status_code(STATUS_BAD_REQUEST);
+            ctx.set_body_string(r#"{"error":"entity not found"}"#);
 
-        return;
+            return;
+        }
+        Err(document) => {
+            let username = security::get_current_username(ctx);
+            let allowed =
+                acl::can_update_entity(&username, &entity, &id, &payload).and_then(|allowed| {
+                    Ok(allowed && acl::can_write_nested_entities(&username, &payload)?)
+                });
+            if write_allowed(ctx, allowed, send_forbidden) {
+                refuse_unreadable_write(ctx, document);
+            }
+            return;
+        }
     };
 
     let username = security::get_current_username(ctx);
-    if !acl::can_update_entity(&username, &entity, &id, &payload)
-        || !acl::can_write_nested_entities(&username, &payload)
-    {
-        ctx.set_status_code(STATUS_FORBIDDEN);
-        ctx.set_body_string(r#"{"error":"forbidden"}"#);
-
+    let allowed = acl::can_update_entity(&username, &entity, &id, &payload)
+        .and_then(|allowed| Ok(allowed && acl::can_write_nested_entities(&username, &payload)?));
+    if !write_allowed(ctx, allowed, send_forbidden) {
         return;
     }
 

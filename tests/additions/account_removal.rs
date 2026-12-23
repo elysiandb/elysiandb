@@ -8,8 +8,8 @@ use elysiandb::storage;
 use elysiandb::transport::http::api::security as http_security;
 
 use crate::together::{
-    Answer, Captured, add_account, answer, capture_log, give_rights, has_rights, request, role_of,
-    setup,
+    Answer, Captured, accepts, add_account, answer, capture_log, give_rights, has_rights,
+    open_session, request, role_of, serve, setup,
 };
 
 const NAME: &str = "bob";
@@ -155,7 +155,9 @@ fn test_an_account_created_again_has_none_of_the_earlier_rights() {
 const ALL: acl::Permissions = [true; 8];
 
 fn rights_of(name: &str, entity: &str) -> Option<acl::Permissions> {
-    acl::get_acl_entity_for_username(entity.as_bytes(), name.as_bytes()).map(|a| a.permissions)
+    acl::get_acl_entity_for_username(entity.as_bytes(), name.as_bytes())
+        .unwrap()
+        .map(|a| a.permissions)
 }
 
 fn grant_everything(name: &str, entity: &str) {
@@ -357,6 +359,57 @@ fn test_a_right_that_the_disk_cannot_read_keeps_the_account_and_the_name() {
     });
 
     assert!(created.is_err(), "{created:?}");
+    store.reads.restore_reads();
+    assert_eq!(role_of(NAME), None);
+    assert_eq!(rights_of(NAME, RIGHTS), Some(ALL));
+}
+
+#[test]
+fn test_a_deletion_over_a_right_that_the_disk_cannot_read_is_answered_503() {
+    let _s = crate::serial();
+    let store = setup();
+    add_account(NAME, PASSWORD, Role::user());
+    grant_everything(NAME, RIGHTS);
+    let admin = open_session("admin", Role::admin());
+    store.reads.fail_reads_of(b"bob::items");
+
+    let got = delete_by_route(&admin);
+
+    assert_eq!(got.status, 503, "{}", got.body);
+    assert_eq!(
+        got.body,
+        r#"{"error":"the account could not be read: nothing was deleted, check the disk and try again, or restore a backup"}"#
+    );
+    assert_eq!(role_of(NAME).as_deref(), Some("user"));
+    assert!(accepts(NAME, PASSWORD));
+    store.reads.restore_reads();
+    assert_eq!(rights_of(NAME, RIGHTS), Some(ALL));
+
+    let again = delete_by_route(&admin);
+
+    assert_eq!(again.status, 200, "{}", again.body);
+    assert_eq!(role_of(NAME), None);
+    assert!(!has_rights(NAME, RIGHTS), "the right is still there");
+}
+
+#[test]
+fn test_a_creation_over_a_right_that_the_disk_cannot_read_is_answered_as_before() {
+    let _s = crate::serial();
+    let store = setup();
+    add_account(NAME, PASSWORD, Role::user());
+    grant_everything(NAME, RIGHTS);
+    api::delete_entity_by_id(security::USER_ENTITY.as_bytes(), NAME.as_bytes());
+    let admin = open_session("admin", Role::admin());
+    let body = format!(r#"{{"username":"{NAME}","password":"{PASSWORD}","role":"user"}}"#);
+    store.reads.fail_reads_of(b"bob::items");
+
+    let got = serve("POST", "/api/security/user", &body, &admin);
+
+    assert_eq!(got.status, 404, "{}", got.body);
+    assert_eq!(
+        got.body,
+        r#"{"error":"invalid access rights in user data"}"#
+    );
     store.reads.restore_reads();
     assert_eq!(role_of(NAME), None);
     assert_eq!(rights_of(NAME, RIGHTS), Some(ALL));

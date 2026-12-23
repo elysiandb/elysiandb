@@ -99,7 +99,10 @@ fn can_create_entity_default_deny() {
 
     write_acl("u", "doc", perms(&[]));
 
-    assert!(!acl::can_create_entity(b"u", b"doc"), "expected false");
+    assert!(
+        !acl::can_create_entity(b"u", b"doc").unwrap(),
+        "expected false"
+    );
 }
 
 #[test]
@@ -108,7 +111,10 @@ fn can_create_entity_with_permission() {
 
     write_acl("u", "doc", perms(&[Permission::Create]));
 
-    assert!(acl::can_create_entity(b"u", b"doc"), "expected true");
+    assert!(
+        acl::can_create_entity(b"u", b"doc").unwrap(),
+        "expected true"
+    );
 }
 
 #[test]
@@ -118,17 +124,17 @@ fn can_create_entity_new_entity_type_uses_role_defaults() {
     write_user("u", Role::user());
 
     assert!(
-        acl::can_create_entity(b"boss", b"fresh"),
+        acl::can_create_entity(b"boss", b"fresh").unwrap(),
         "expected admin to create a new entity type"
     );
 
     assert!(
-        !acl::can_create_entity(b"u", b"fresh"),
+        !acl::can_create_entity(b"u", b"fresh").unwrap(),
         "expected regular user to be denied"
     );
 
     assert!(
-        !acl::can_create_entity(b"ghost", b"fresh"),
+        !acl::can_create_entity(b"ghost", b"fresh").unwrap(),
         "expected unknown user to be denied"
     );
 }
@@ -141,18 +147,22 @@ fn can_create_entity_existing_entity_type_without_acl_gets_the_default_acls() {
     write_doc("doc", "1", "x");
 
     assert!(
-        acl::can_create_entity(b"boss", b"doc"),
+        acl::can_create_entity(b"boss", b"doc").unwrap(),
         "expected admin to create once the default ACLs are written"
     );
 
     assert!(
-        !acl::can_create_entity(b"u", b"doc"),
+        !acl::can_create_entity(b"u", b"doc").unwrap(),
         "expected regular user to be denied"
     );
 
     assert!(
-        acl::get_acl_entity_for_username(b"doc", b"boss").is_some()
-            && acl::get_acl_entity_for_username(b"doc", b"u").is_some(),
+        acl::get_acl_entity_for_username(b"doc", b"boss")
+            .unwrap()
+            .is_some()
+            && acl::get_acl_entity_for_username(b"doc", b"u")
+                .unwrap()
+                .is_some(),
         "expected the default ACLs of the entity type to be written"
     );
 }
@@ -171,7 +181,7 @@ fn can_create_entity_concurrent_first_writes_of_a_new_entity_type() {
                 let entity = entity.clone();
                 let denied = denied.clone();
                 std::thread::spawn(move || {
-                    if !acl::can_create_entity(b"boss", entity.as_bytes()) {
+                    if !acl::can_create_entity(b"boss", entity.as_bytes()).unwrap() {
                         denied.fetch_add(1, Ordering::SeqCst);
                         return;
                     }
@@ -201,12 +211,12 @@ fn can_create_entity_core_entity_type() {
     write_user("boss", Role::admin());
 
     assert!(
-        !acl::can_create_entity(b"boss", acl::ACL_ENTITY.as_bytes()),
+        !acl::can_create_entity(b"boss", acl::ACL_ENTITY.as_bytes()).unwrap(),
         "expected false for an existing core entity"
     );
 
     assert!(
-        !acl::can_create_entity(b"boss", b"_elysiandb_core_fresh"),
+        !acl::can_create_entity(b"boss", b"_elysiandb_core_fresh").unwrap(),
         "expected false for a new core entity"
     );
 }
@@ -218,7 +228,7 @@ fn can_write_entity_requires_create() {
     write_acl("u", "doc", perms(&[Permission::OwningUpdate]));
 
     assert!(
-        !acl::can_write_entity(b"u", b"doc", &with_a()),
+        !acl::can_write_entity(b"u", b"doc", &with_a()).unwrap(),
         "expected false"
     );
 }
@@ -230,12 +240,12 @@ fn can_write_entity_new_document() {
     write_acl("u", "doc", perms(&[Permission::Create]));
 
     assert!(
-        acl::can_write_entity(b"u", b"doc", &with_a()),
+        acl::can_write_entity(b"u", b"doc", &with_a()).unwrap(),
         "expected true without id"
     );
 
     assert!(
-        acl::can_write_entity(b"u", b"doc", &with_id("missing")),
+        acl::can_write_entity(b"u", b"doc", &with_id("missing")).unwrap(),
         "expected true for an unused id"
     );
 }
@@ -253,12 +263,12 @@ fn can_write_entity_existing_id_requires_ownership() {
     write_doc("doc", "other", "x");
 
     assert!(
-        acl::can_write_entity(b"u", b"doc", &with_id("mine")),
+        acl::can_write_entity(b"u", b"doc", &with_id("mine")).unwrap(),
         "expected true for own document"
     );
 
     assert!(
-        !acl::can_write_entity(b"u", b"doc", &with_id("other")),
+        !acl::can_write_entity(b"u", b"doc", &with_id("other")).unwrap(),
         "expected false for another user's document"
     );
 }
@@ -271,7 +281,7 @@ fn can_write_entity_existing_id_with_global_update() {
     write_doc("doc", "other", "x");
 
     assert!(
-        acl::can_write_entity(b"u", b"doc", &with_id("other")),
+        acl::can_write_entity(b"u", b"doc", &with_id("other")).unwrap(),
         "expected true"
     );
 }
@@ -288,10 +298,10 @@ fn can_write_list_of_entities_existing_ids() {
     write_doc("doc", "mine", "u");
     write_doc("doc", "other", "x");
 
-    let ok = acl::can_write_list_of_entities(b"u", b"doc", &[with_a(), with_id("mine")]);
+    let ok = acl::can_write_list_of_entities(b"u", b"doc", &[with_a(), with_id("mine")]).unwrap();
     assert!(ok, "expected true");
 
-    let ok = acl::can_write_list_of_entities(b"u", b"doc", &[with_a(), with_id("other")]);
+    let ok = acl::can_write_list_of_entities(b"u", b"doc", &[with_a(), with_id("other")]).unwrap();
     assert!(!ok, "expected false");
 }
 
@@ -302,7 +312,7 @@ fn can_read_entity_global() {
     write_acl("u", "doc", perms(&[Permission::Read]));
 
     assert!(
-        acl::can_read_entity(b"u", b"doc", &owned("x")),
+        acl::can_read_entity(b"u", b"doc", &owned("x")).unwrap(),
         "expected true"
     );
 }
@@ -314,12 +324,12 @@ fn can_read_entity_owning() {
     write_acl("u", "doc", perms(&[Permission::OwningRead]));
 
     assert!(
-        acl::can_read_entity(b"u", b"doc", &owned("u")),
+        acl::can_read_entity(b"u", b"doc", &owned("u")).unwrap(),
         "expected true"
     );
 
     assert!(
-        !acl::can_read_entity(b"u", b"doc", &owned("x")),
+        !acl::can_read_entity(b"u", b"doc", &owned("x")).unwrap(),
         "expected false"
     );
 }
@@ -332,12 +342,12 @@ fn can_update_entity_global() {
     write_doc("doc", "1", "x");
 
     assert!(
-        acl::can_update_entity(b"u", b"doc", b"1", &with_a()),
+        acl::can_update_entity(b"u", b"doc", b"1", &with_a()).unwrap(),
         "expected true"
     );
 
     assert!(
-        acl::can_update_entity(b"u", b"doc", b"1", &owned("u")),
+        acl::can_update_entity(b"u", b"doc", b"1", &owned("u")).unwrap(),
         "expected true"
     );
 }
@@ -351,17 +361,17 @@ fn can_update_entity_owning() {
     write_doc("doc", "other", "x");
 
     assert!(
-        acl::can_update_entity(b"u", b"doc", b"mine", &with_a()),
+        acl::can_update_entity(b"u", b"doc", b"mine", &with_a()).unwrap(),
         "expected true"
     );
 
     assert!(
-        acl::can_update_entity(b"u", b"doc", b"mine", &owned("u")),
+        acl::can_update_entity(b"u", b"doc", b"mine", &owned("u")).unwrap(),
         "expected true"
     );
 
     assert!(
-        !acl::can_update_entity(b"u", b"doc", b"other", &with_a()),
+        !acl::can_update_entity(b"u", b"doc", b"other", &with_a()).unwrap(),
         "expected false"
     );
 }
@@ -374,7 +384,7 @@ fn can_update_entity_owning_uses_stored_owner() {
     write_doc("doc", "other", "x");
 
     assert!(
-        !acl::can_update_entity(b"u", b"doc", b"other", &owned("u")),
+        !acl::can_update_entity(b"u", b"doc", b"other", &owned("u")).unwrap(),
         "expected false"
     );
 }
@@ -387,7 +397,7 @@ fn can_update_entity_owning_cannot_change_owner() {
     write_doc("doc", "mine", "u");
 
     assert!(
-        !acl::can_update_entity(b"u", b"doc", b"mine", &owned("x")),
+        !acl::can_update_entity(b"u", b"doc", b"mine", &owned("x")).unwrap(),
         "expected false"
     );
 
@@ -397,7 +407,8 @@ fn can_update_entity_owning_cannot_change_owner() {
             b"doc",
             b"mine",
             &object(vec![(acl::USERNAME_FIELD, Value::Null)])
-        ),
+        )
+        .unwrap(),
         "expected false"
     );
 }
@@ -409,7 +420,7 @@ fn can_update_entity_owning_missing_entity() {
     write_acl("u", "doc", perms(&[Permission::OwningUpdate]));
 
     assert!(
-        !acl::can_update_entity(b"u", b"doc", b"missing", &owned("u")),
+        !acl::can_update_entity(b"u", b"doc", b"missing", &owned("u")).unwrap(),
         "expected false"
     );
 }
@@ -421,7 +432,7 @@ fn can_delete_entity_global() {
     write_acl("u", "doc", perms(&[Permission::Delete]));
 
     assert!(
-        acl::can_delete_entity(b"u", b"doc", &owned("x")),
+        acl::can_delete_entity(b"u", b"doc", &owned("x")).unwrap(),
         "expected true"
     );
 }
@@ -433,12 +444,12 @@ fn can_delete_entity_owning() {
     write_acl("u", "doc", perms(&[Permission::OwningDelete]));
 
     assert!(
-        acl::can_delete_entity(b"u", b"doc", &owned("u")),
+        acl::can_delete_entity(b"u", b"doc", &owned("u")).unwrap(),
         "expected true"
     );
 
     assert!(
-        !acl::can_delete_entity(b"u", b"doc", &owned("x")),
+        !acl::can_delete_entity(b"u", b"doc", &owned("x")).unwrap(),
         "expected false"
     );
 }
@@ -458,7 +469,8 @@ fn can_update_list_of_entities_global() {
             object(vec![("id", s("1")), ("a", Value::Int(1))]),
             object(vec![("id", s("2")), ("a", Value::Int(2))]),
         ],
-    );
+    )
+    .unwrap();
     assert!(ok, "expected true");
 }
 
@@ -478,7 +490,8 @@ fn can_update_list_of_entities_owning() {
             object(vec![("id", s("1")), ("a", Value::Int(1))]),
             object(vec![("id", s("2")), (acl::USERNAME_FIELD, s("u"))]),
         ],
-    );
+    )
+    .unwrap();
     assert!(ok, "expected true");
 
     let ok = acl::can_update_list_of_entities(
@@ -488,7 +501,8 @@ fn can_update_list_of_entities_owning() {
             object(vec![("id", s("1")), ("a", Value::Int(1))]),
             object(vec![("id", s("3")), ("a", Value::Int(1))]),
         ],
-    );
+    )
+    .unwrap();
     assert!(!ok, "expected false");
 }
 
@@ -507,7 +521,8 @@ fn can_update_list_of_entities_owning_uses_stored_owner() {
             object(vec![("id", s("1")), (acl::USERNAME_FIELD, s("u"))]),
             object(vec![("id", s("2")), (acl::USERNAME_FIELD, s("u"))]),
         ],
-    );
+    )
+    .unwrap();
     assert!(!ok, "expected false");
 }
 
@@ -522,7 +537,8 @@ fn can_update_list_of_entities_owning_cannot_change_owner() {
         b"u",
         b"doc",
         &[object(vec![("id", s("1")), (acl::USERNAME_FIELD, s("x"))])],
-    );
+    )
+    .unwrap();
     assert!(!ok, "expected false");
 }
 
@@ -532,7 +548,7 @@ fn can_update_list_of_entities_owning_requires_id() {
 
     write_acl("u", "doc", perms(&[Permission::OwningUpdate]));
 
-    let ok = acl::can_update_list_of_entities(b"u", b"doc", &[owned("u")]);
+    let ok = acl::can_update_list_of_entities(b"u", b"doc", &[owned("u")]).unwrap();
     assert!(!ok, "expected false");
 }
 
@@ -542,7 +558,7 @@ fn filter_list_of_entities_global_read() {
 
     write_acl("u", "doc", perms(&[Permission::Read]));
 
-    let out = acl::filter_list_of_entities(b"u", b"doc", vec![owned("u"), owned("x")]);
+    let out = acl::filter_list_of_entities(b"u", b"doc", vec![owned("u"), owned("x")]).unwrap();
     assert_eq!(out.len(), 2, "expected 2");
 }
 
@@ -552,7 +568,7 @@ fn filter_list_of_entities_owning() {
 
     write_acl("u", "doc", perms(&[Permission::OwningRead]));
 
-    let out = acl::filter_list_of_entities(b"u", b"doc", vec![owned("u"), owned("x")]);
+    let out = acl::filter_list_of_entities(b"u", b"doc", vec![owned("u"), owned("x")]).unwrap();
     assert_eq!(out.len(), 1, "expected 1");
 }
 
@@ -562,7 +578,7 @@ fn filter_list_of_entities_no_permission() {
 
     write_acl("u", "doc", perms(&[]));
 
-    let out = acl::filter_list_of_entities(b"u", b"doc", vec![owned("u")]);
+    let out = acl::filter_list_of_entities(b"u", b"doc", vec![owned("u")]).unwrap();
     assert!(out.is_empty(), "expected empty");
 }
 
@@ -570,25 +586,25 @@ fn filter_list_of_entities_no_permission() {
 fn all_allowed_when_auth_disabled() {
     let _store = setup(false);
 
-    assert!(acl::can_create_entity(b"u", b"x"), "expected true");
+    assert!(acl::can_create_entity(b"u", b"x").unwrap(), "expected true");
     assert!(
-        acl::can_read_entity(b"u", b"x", &Map::new()),
+        acl::can_read_entity(b"u", b"x", &Map::new()).unwrap(),
         "expected true"
     );
     assert!(
-        acl::can_update_entity(b"u", b"x", b"1", &Map::new()),
+        acl::can_update_entity(b"u", b"x", b"1", &Map::new()).unwrap(),
         "expected true"
     );
     assert!(
-        acl::can_delete_entity(b"u", b"x", &Map::new()),
+        acl::can_delete_entity(b"u", b"x", &Map::new()).unwrap(),
         "expected true"
     );
     assert!(
-        acl::can_write_entity(b"u", b"x", &with_id("1")),
+        acl::can_write_entity(b"u", b"x", &with_id("1")).unwrap(),
         "expected true"
     );
 
-    let out = acl::filter_list_of_entities(b"u", b"x", vec![with_a()]);
+    let out = acl::filter_list_of_entities(b"u", b"x", vec![with_a()]).unwrap();
     assert_eq!(out.len(), 1, "expected passthrough");
 }
 
@@ -640,7 +656,9 @@ fn init_acl_replaces_an_inferred_schema() {
     );
 
     assert!(
-        acl::get_acl_entity_for_username(b"book", b"admin").is_some(),
+        acl::get_acl_entity_for_username(b"book", b"admin")
+            .unwrap()
+            .is_some(),
         "expected an ACL for the new entity type"
     );
 

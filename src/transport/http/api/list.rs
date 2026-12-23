@@ -1,5 +1,5 @@
 use crate::acl::{self, ReadMode};
-use crate::api::{self, ListQuery};
+use crate::api::{self, GuardError, ListQuery};
 use crate::cache;
 use crate::globals;
 use crate::gocompat::strings;
@@ -40,7 +40,10 @@ pub(crate) fn hook_request(username: &[u8]) -> hook::Request {
     hook::Request::new(&utf8::decode_string(username))
 }
 
-fn send_processing_error(ctx: &mut RequestCtx) {
+pub(super) fn send_processing_error(ctx: &mut RequestCtx) {
+    ctx.response
+        .header
+        .set("Content-Type", "text/plain; charset=utf-8");
     ctx.set_status_code(STATUS_INTERNAL_SERVER_ERROR);
     ctx.response.header.set("X-Elysian-Cache", "MISS");
     ctx.set_body_string("Error processing request");
@@ -108,13 +111,20 @@ pub fn list_controller(ctx: &mut RequestCtx) {
     }
     let guard = request_guard(ctx);
     let hooks = hook_request(&current_user).with_guard(guard.clone());
+    let Ok(mode) = acl::read_mode_for(&current_user, &entity) else {
+        return send_guard_error(ctx, GuardError::Unreadable);
+    };
 
     if !paginate_after_hooks {
         let includes = api::merge_includes(&includes_param, &api::extract_auto_includes(&filters));
         let fields = api::parse_fields_param(&fields_param);
-        let mode = acl::read_mode_for(&current_user, &entity);
 
         if count_only_param {
+            if mode == ReadMode::ReadNone {
+                write_count(ctx, 0, &entity, hash, &stamp);
+                return;
+            }
+
             let res = api::plan(ListQuery {
                 entity: &entity,
                 limit,
@@ -132,12 +142,16 @@ pub fn list_controller(ctx: &mut RequestCtx) {
                 send_guard_error(ctx, err);
                 return;
             }
-            let count = count_planned(
+            let counted = count_planned(
                 &res,
                 limit > 0 || offset > 0 || !sort_field.is_empty(),
                 mode,
                 &current_user,
             );
+            let count = match counted {
+                Ok(count) => count,
+                Err(err) => return send_guard_error(ctx, err),
+            };
             write_count(ctx, count, &entity, hash, &stamp);
             return;
         }
@@ -202,12 +216,14 @@ pub fn list_controller(ctx: &mut RequestCtx) {
             &includes,
             &stored,
             candidates.as_ref(),
-            acl::read_mode_for(&current_user, &entity),
+            mode,
             &current_user,
             &matches,
             offset,
             limit,
         ))
+    } else if mode == ReadMode::ReadNone {
+        Documents::Plain(Vec::new())
     } else {
         Documents::Plain(list_entities(
             &guard,
@@ -223,7 +239,10 @@ pub fn list_controller(ctx: &mut RequestCtx) {
     };
 
     if !paginate_after_hooks && let Documents::Plain(plain) = data {
-        data = Documents::Plain(acl::filter_list_of_entities(&current_user, &entity, plain));
+        let Ok(readable) = acl::filter_list_of_entities(&current_user, &entity, plain) else {
+            return send_guard_error(ctx, GuardError::Unreadable);
+        };
+        data = Documents::Plain(readable);
     }
 
     if pre_read_hooks {

@@ -3,8 +3,8 @@ mod acl;
 mod init;
 
 pub use acl::{
-    ReadMode, can_create_entity, can_delete_entity, can_read_entity, can_update_entity,
-    can_update_list_of_entities, can_write_entity, can_write_list_of_entities,
+    ReadMode, can_create_entity, can_delete_entity, can_delete_unreadable, can_read_entity,
+    can_update_entity, can_update_list_of_entities, can_write_entity, can_write_list_of_entities,
     can_write_nested_entities, can_write_nested_entities_of_list, filter_list_of_entities,
     owned_by, read_mode_for,
 };

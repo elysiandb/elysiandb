@@ -5,7 +5,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::acl::{self, ReadMode};
 use crate::api::{self, Guard, GuardError, ListQuery};
-use crate::ariane::{Doc, Engine, Snapshot, decode_map};
+use crate::ariane::{Doc, Engine, Snapshot, Unreadable};
 use crate::globals;
 use crate::gocompat::json::Map;
 use crate::log::{self, Throttle};
@@ -528,7 +528,10 @@ pub(crate) fn build_result(
     let mode = if bypass_acl {
         ReadMode::ReadAll
     } else {
-        acl::read_mode_for(owner.as_bytes(), target.as_bytes())
+        match acl::read_mode_for(owner.as_bytes(), target.as_bytes()) {
+            Ok(mode) => mode,
+            Err(_) => return Err(api::guard::unreadable(guard)),
+        }
     };
 
     let mut res = QueryResult {
@@ -635,17 +638,14 @@ fn advance(
             continue;
         };
 
-        let raw = d.bytes().ok()?;
-
-        let doc = match decode_map(&raw) {
-            Ok(Some(doc)) => doc,
-            _ => continue,
+        let Some((doc, len)) = stored_row(&d).ok()? else {
+            continue;
         };
         if !api::filters_match_entity(&doc, filters) || !keep(&doc) {
             continue;
         }
 
-        let built = b.build(&doc, seq, d.lsn(), raw.len());
+        let built = b.build(&doc, seq, d.lsn(), len);
         updates.insert(seq, Some(built));
     }
 
@@ -736,6 +736,14 @@ fn advance(
 const PARALLEL_BUILD_ROWS: usize = 8192;
 const BUILD_CHECK_EVERY: usize = 1024;
 
+fn stored_row(d: &Doc) -> Result<Option<(Map, usize)>, Unreadable> {
+    let Some(raw) = api::stored_bytes(d)? else {
+        return Ok(None);
+    };
+
+    Ok(api::decode_bytes(d, &raw)?.map(|doc| (doc, raw.len())))
+}
+
 fn build_rows(
     docs: &[Doc],
     prev: Option<&QueryResult>,
@@ -748,6 +756,7 @@ fn build_rows(
 
     let total = AtomicI64::new(0);
     let refused = AtomicBool::new(false);
+    let unreadable = AtomicBool::new(false);
     let per = docs.len().div_ceil(workers);
 
     let work = |w: usize, lo: usize, hi: usize| -> (Vec<Row>, i64) {
@@ -755,17 +764,18 @@ fn build_rows(
         let mut size: i64 = 0;
         let mut out: Vec<Row> = Vec::with_capacity(hi - lo);
         let mut i = lo;
-        while i < hi && !refused.load(Ordering::SeqCst) {
+        while i < hi && !refused.load(Ordering::SeqCst) && !unreadable.load(Ordering::SeqCst) {
             let d = &docs[i];
             let (seq, lsn) = (d.seq(), d.lsn());
             if let Some(r) = prev.and_then(|p| p.reusable(seq, lsn)) {
                 b.bytes += r.size as i64;
                 out.push(r);
-            } else if let Ok(raw) = d.bytes()
-                && let Ok(Some(doc)) = decode_map(&raw)
-                && keep(&doc)
-            {
-                out.push(b.build(&doc, seq, lsn, raw.len()));
+            } else {
+                match stored_row(d) {
+                    Ok(Some((doc, len))) if keep(&doc) => out.push(b.build(&doc, seq, lsn, len)),
+                    Ok(_) => {}
+                    Err(_) => unreadable.store(true, Ordering::SeqCst),
+                }
             }
 
             if (i - lo) % BUILD_CHECK_EVERY == BUILD_CHECK_EVERY - 1 {
@@ -814,6 +824,10 @@ fn build_rows(
     if refused.load(Ordering::SeqCst) {
         memory::HOOK_RESULTS.refuse();
         return Err(GuardError::Busy);
+    }
+
+    if unreadable.load(Ordering::SeqCst) {
+        return Err(GuardError::Unreadable);
     }
 
     let n: usize = parts.iter().map(|p| p.0.len()).sum();

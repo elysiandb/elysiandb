@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::acl::{self, ReadMode};
-use crate::api::{self, ListResult};
+use crate::api::{self, GuardError, ListResult};
 use crate::ariane::Doc;
 use crate::cache;
 use crate::crypto::rand;
@@ -30,28 +30,32 @@ pub fn send_deadline_exceeded(ctx: &mut RequestCtx) {
     ctx.set_body_string(r#"{"error":"request deadline exceeded"}"#);
 }
 
-pub fn count_planned(res: &ListResult<'_>, paged: bool, mode: ReadMode, username: &[u8]) -> usize {
+pub fn count_planned(
+    res: &ListResult<'_>,
+    paged: bool,
+    mode: ReadMode,
+    username: &[u8],
+) -> Result<usize, GuardError> {
     match mode {
-        ReadMode::ReadNone => return 0,
+        ReadMode::ReadNone => return Ok(0),
         ReadMode::ReadOwned => {
             let mut n = 0;
             for d in &res.docs {
-                if let Ok(doc) = d.decode()
-                    && acl::owned_by(&doc, username)
-                {
+                let doc = api::decode_stored(d).map_err(|_| GuardError::Unreadable)?;
+                if doc.is_some_and(|doc| acl::owned_by(&doc, username)) {
                     n += 1;
                 }
             }
-            return n;
+            return Ok(n);
         }
         ReadMode::ReadAll => {}
     }
 
     if paged {
-        return res.docs.len();
+        return Ok(res.docs.len());
     }
 
-    res.total
+    Ok(res.total)
 }
 
 pub fn cache_deps(entity: &[u8], includes: &[u8]) -> Vec<Vec<u8>> {
@@ -104,7 +108,12 @@ fn document_bytes(docs: &[Doc]) -> Result<DocumentParts, BoxError> {
     let mut parts = Vec::with_capacity(docs.len());
     let mut size = 2;
     for d in docs {
-        let b = d.bytes()?;
+        let Some(b) = api::stored_bytes(d)? else {
+            continue;
+        };
+        if b.is_empty() && d.id().is_empty() {
+            continue;
+        }
         size += b.len() + 1;
         parts.push(b);
     }

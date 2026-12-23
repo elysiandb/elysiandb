@@ -441,7 +441,11 @@ fn with_rights_on_books() {
     globals::set_config(Some(Arc::new(cfg)));
     elysiandb::api::storage::create_entity_type(b"book").expect("type");
     acl::init_acl().expect("rights");
-    assert!(acl::get_acl_entity_for_username(b"book", b"bob").is_some());
+    assert!(
+        acl::get_acl_entity_for_username(b"book", b"bob")
+            .unwrap()
+            .is_some()
+    );
 }
 
 fn with_rights_left_behind() {
@@ -520,7 +524,11 @@ fn the_account_and_rights_are_kept() {
 }
 
 fn the_rights_are_kept() {
-    assert!(acl::get_acl_entity_for_username(b"book", b"bob").is_some());
+    assert!(
+        acl::get_acl_entity_for_username(b"book", b"bob")
+            .unwrap()
+            .is_some()
+    );
 }
 
 fn delete_then_end_the_process() {
@@ -541,7 +549,11 @@ fn delete_again_in_a_new_process() {
         security::USER_ENTITY.as_bytes(),
         b"bob"
     ));
-    assert!(acl::get_acl_entity_for_username(b"book", b"bob").is_none());
+    assert!(
+        acl::get_acl_entity_for_username(b"book", b"bob")
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]

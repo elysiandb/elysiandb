@@ -1,34 +1,28 @@
 use crate::acl;
 use crate::api;
-use crate::ariane;
 use crate::cache;
 use crate::engine;
-use crate::gocompat::json::Map;
 use crate::httpd::{RequestCtx, STATUS_FORBIDDEN, STATUS_NO_CONTENT, STATUS_NOT_FOUND};
 use crate::security;
 
+use super::guard::write_allowed;
 use super::response::cache_enabled;
 
 pub fn delete_by_id_controller(ctx: &mut RequestCtx) {
     let entity = ctx.param("entity").to_vec();
     let id = ctx.param("id").to_vec();
 
-    let data = match engine::read_entity_by_id(&entity, &id) {
-        Some(data) => data,
-        None if engine::entity_exists(&entity, &id)
-            && api::read_entity_bytes_by_id(&entity, &id)
-                .is_none_or(|raw| !ariane::is_stored_null(&raw)) =>
-        {
-            Map::new()
-        }
-        None => {
+    let username = security::get_current_username(ctx);
+    let allowed = match api::read_document(&entity, &id) {
+        Ok(Some(data)) => acl::can_delete_entity(&username, &entity, &data),
+        Ok(None) => {
             ctx.set_status_code(STATUS_NOT_FOUND);
             return;
         }
+        Err(document) => acl::can_delete_unreadable(&username, &entity, document),
     };
 
-    if !acl::can_delete_entity(&security::get_current_username(ctx), &entity, &data) {
-        ctx.set_status_code(STATUS_FORBIDDEN);
+    if !write_allowed(ctx, allowed, |ctx| ctx.set_status_code(STATUS_FORBIDDEN)) {
         return;
     }
 

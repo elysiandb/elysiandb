@@ -1,13 +1,16 @@
 use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::ariane::{Unreadable, shown_name};
+use crate::ariane::{Doc, Unreadable, decode_map, is_stored_null, shown_name};
 use crate::crypto::sha256;
+use crate::gocompat::json::Map;
 use crate::kv;
 use crate::log;
 use crate::sync::Mutex;
 
-use super::storage::API_LOG;
+use super::storage::{API_LOG, db};
 
 const WINDOW: Duration = Duration::from_secs(60);
 const TRACKED: usize = 1000;
@@ -113,5 +116,48 @@ pub fn report_unreadable(document: &Unreadable) {
                 "suppressed" => suppressed,
             ],
         ),
+    }
+}
+
+pub fn read_document(entity: &[u8], id: &[u8]) -> Result<Option<Map>, Unreadable> {
+    let Some(e) = db() else {
+        return Ok(None);
+    };
+    let Some(doc) = e.snapshot(entity).get(id) else {
+        return Ok(None);
+    };
+
+    decode_stored(&doc)
+}
+
+fn reported(doc: &Doc, cause: &dyn fmt::Display) -> Unreadable {
+    let unreadable = Unreadable::new(doc.snapshot().name(), &doc.id(), cause);
+    report_unreadable(&unreadable);
+
+    unreadable
+}
+
+pub(crate) fn stored_bytes(doc: &Doc) -> Result<Option<Arc<[u8]>>, Unreadable> {
+    match doc.bytes() {
+        Ok(bytes) if is_stored_null(&bytes) => Ok(None),
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(_) if doc.id().is_empty() => Ok(None),
+        Err(err) => Err(reported(doc, &err)),
+    }
+}
+
+pub(crate) fn decode_bytes(doc: &Doc, bytes: &[u8]) -> Result<Option<Map>, Unreadable> {
+    match decode_map(bytes) {
+        Ok(Some(map)) => Ok(Some(map)),
+        _ if doc.id().is_empty() => Ok(None),
+        Ok(None) => Err(reported(doc, &"not a JSON object")),
+        Err(err) => Err(reported(doc, &err)),
+    }
+}
+
+pub(crate) fn decode_stored(doc: &Doc) -> Result<Option<Map>, Unreadable> {
+    match stored_bytes(doc)? {
+        Some(bytes) => decode_bytes(doc, &bytes),
+        None => Ok(None),
     }
 }
