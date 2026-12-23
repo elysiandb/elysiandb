@@ -78,7 +78,7 @@ pub fn with_limit_keys(go: &str) -> String {
         "\"HTTP\":{",
         "\"WriteTimeoutSeconds\":",
         "}",
-        ",\"MaxRequestBodyMB\":0,\"MaxHeaderKB\":0,\"QueueTimeoutMs\":0,\"AllowedHosts\":null",
+        ",\"MaxRequestBodyMB\":0,\"MaxHeaderKB\":0,\"QueueTimeoutMs\":0,\"AllowedHosts\":null,\"Workers\":0",
     );
     let out = insert_after(
         &out,

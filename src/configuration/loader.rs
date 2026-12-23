@@ -3,7 +3,7 @@ use crate::durable::FsError;
 use crate::gocompat::json::{self, Encode, EncodeState, quote_text};
 use crate::gocompat::strings::{to_lower, trim_space};
 use crate::log::{self, Attr, ToValue, Value};
-use crate::yaml::{self, HostList, StringList};
+use crate::yaml::{self, HostList, StringList, WorkerCount};
 use std::fmt;
 use std::io::Read;
 use std::net::IpAddr;
@@ -53,6 +53,7 @@ pub struct ServerConfig {
     max_header_kb: i64 = "maxHeaderKB",
     queue_timeout_ms: i64 = "queueTimeoutMs",
     allowed_hosts: HostList = "allowedHosts",
+    workers: WorkerCount = "workers",
 }
 pub struct TcpServerConfig {
     enabled: bool = "enabled",
@@ -210,6 +211,7 @@ go_field_names! {
         max_header_kb => "MaxHeaderKB",
         queue_timeout_ms => "QueueTimeoutMs",
         allowed_hosts => "AllowedHosts",
+        workers => "Workers",
     }
     TcpServerConfig {
         enabled => "Enabled",
@@ -613,6 +615,19 @@ fn check_crash_recovery(c: &CrashRecoveryConfig) -> Result<(), LoadError> {
     ))
 }
 
+pub const MIN_HTTP_WORKERS: i64 = 16;
+pub const MAX_HTTP_WORKERS: i64 = 64;
+
+fn check_http_workers(workers: WorkerCount) -> Result<(), LoadError> {
+    let given = workers.0;
+    if given == 0 || (MIN_HTTP_WORKERS..=MAX_HTTP_WORKERS).contains(&given) {
+        return Ok(());
+    }
+    invalid(format!(
+        "server.http.workers is {given}: set it to a number from {MIN_HTTP_WORKERS} to {MAX_HTTP_WORKERS}, or to auto for the default"
+    ))
+}
+
 fn check_allowed_hosts(list: &HostList) -> Result<(), LoadError> {
     if *list == HostList::Blank {
         return invalid(
@@ -723,6 +738,7 @@ pub fn validate(cfg: &mut Config) -> Result<(), LoadError> {
 
     check_crash_recovery(&cfg.store.crash_recovery)?;
     check_allowed_hosts(&cfg.server.http.allowed_hosts)?;
+    check_http_workers(cfg.server.http.workers)?;
 
     for (name, v) in [
         ("api.query.maxQueued", cfg.api.query.max_queued),

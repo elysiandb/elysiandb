@@ -239,6 +239,7 @@ pub fn new_http_server() -> Server {
         classify: http_api::admission_route,
         permits: http_api::admission_permits,
     });
+    sc.workers = cfg.server.http.workers.fixed();
     sc.queue_timeout = queue_timeout(cfg.server.http.queue_timeout_ms);
     sc.refused = Some(metrics::request_refused);
     sc.cut_labels = Some(observe::cut_labels);
@@ -292,6 +293,13 @@ pub fn start_http() {
     };
 
     *HTTP_SERVER.lock() = Some(srv.clone());
+    let fixed = cfg.server.http.workers.fixed() > 0;
+    let mode = if fixed { "fixed" } else { "auto" };
+    let (workers, reserve) = srv.worker_counts();
+    HTTP_LOG.info(
+        "http workers started",
+        kv!["mode" => mode, "workers" => workers, "reserve" => reserve],
+    );
     HTTP_LOG.info("http listening", kv!["addr" => addr]);
 
     if let Err(err) = srv.serve(ln)

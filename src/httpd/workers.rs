@@ -4,6 +4,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::globals::procs;
+use crate::kv;
 use crate::log::{self, Logger, Throttle};
 use crate::sync::{Condvar, Mutex, MutexGuard, panic_message};
 
@@ -175,6 +176,14 @@ impl Pool {
         workers: usize,
         reserve: usize,
     ) -> Pool {
+        Pool::start(workers, reserve, |s, i| spawn(name, stack_size, s, i))
+    }
+
+    fn start(
+        workers: usize,
+        reserve: usize,
+        mut spawn: impl FnMut(&Arc<Shared>, Option<usize>) -> bool,
+    ) -> Pool {
         let workers = workers.max(1);
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
@@ -198,7 +207,7 @@ impl Pool {
         let mut started_ordinary = false;
         for slot in slots {
             loop {
-                if spawn(name, stack_size, &shared, slot) {
+                if spawn(&shared, slot) {
                     threads += 1;
                     ordinary += usize::from(slot.is_some());
                     started_ordinary |= slot.is_some();
@@ -211,6 +220,12 @@ impl Pool {
                 delay = (delay * 2).min(SPAWN_RETRY_MAX);
             }
         }
+        if threads < workers + reserve {
+            POOL_LOG.warn(
+                "fewer workers started than requested",
+                kv!["requested" => workers + reserve, "started" => threads],
+            );
+        }
         Pool {
             shared,
             threads,
@@ -220,6 +235,10 @@ impl Pool {
 
     pub(crate) fn threads(&self) -> usize {
         self.threads
+    }
+
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        (self.ordinary, self.threads.saturating_sub(self.ordinary))
     }
 
     pub(crate) fn view(&self) -> PoolView {
@@ -435,6 +454,43 @@ mod shedding_tests {
     fn offer(pool: &Pool, at: Instant) -> Result<(), Option<Overload>> {
         let expires = Some(at + Duration::from_secs(60));
         pool.submit_http((), at, expires, noop).map_err(|(_, o)| o)
+    }
+
+    #[test]
+    fn test_workers_that_could_not_be_started_are_reported_with_the_number_asked() {
+        if !log::buffer_enabled() {
+            log::configure(&log::Options {
+                level: "info".to_string(),
+                format: "text".to_string(),
+                buffer_lines: 10_000,
+            })
+            .expect("log configured");
+        }
+        let reports = || -> Vec<Option<log::AttrValue>> {
+            log::logs(&log::Query {
+                text: b"fewer workers started than requested".to_vec(),
+                limit: log::MAX_QUERY_LIMIT,
+                ..log::Query::default()
+            })
+            .entries
+            .iter()
+            .filter(|e| {
+                e.level == "WARN"
+                    && e.component == b"workers"
+                    && matches!(e.attrs.get("requested"), Some(log::AttrValue::Uint(9)))
+            })
+            .map(|e| e.attrs.get("started").cloned())
+            .collect()
+        };
+        let mut left = 9;
+        let pool = Pool::start(7, 2, |_, _| true);
+        assert_eq!((pool.threads(), reports()), (9, Vec::new()));
+        let pool = Pool::start(7, 2, |_, _| {
+            left -= 1;
+            left >= 2
+        });
+        assert_eq!(pool.counts(), (7, 0));
+        assert_eq!(reports(), [Some(log::AttrValue::Uint(7))]);
     }
 
     #[test]

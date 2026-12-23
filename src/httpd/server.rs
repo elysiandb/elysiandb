@@ -52,6 +52,7 @@ const FEED_PASS: usize = 1 << 20;
 const REFUSAL_WRITE_WINDOW: Duration = Duration::from_secs(1);
 const STALL_WINDOW: Duration = Duration::from_secs(30);
 const TRANSFER_PLACES: usize = 3;
+const LONG_ANSWER_WORKERS: usize = 32;
 const PLACES_KEPT_FROM_LISTS: usize = 4;
 const CUT_LOG_INTERVAL: Duration = Duration::from_secs(60);
 const CUT_NOT_READING: &str = "the client stopped reading";
@@ -673,6 +674,10 @@ impl Server {
 
     pub fn worker_threads(&self) -> usize {
         self.inner.pool().threads()
+    }
+
+    pub fn worker_counts(&self) -> (usize, usize) {
+        self.inner.pool().counts()
     }
 
     pub fn long_exchanges(&self) -> (usize, usize) {
@@ -1350,9 +1355,7 @@ impl ServerInner {
     }
 
     fn admission_permits(&self, admission: Admission) -> usize {
-        let workers = self.pool().threads().saturating_sub(RESERVE_WORKERS).max(1);
-        let cap = (workers - workers / 4).max(1);
-        (admission.permits)().clamp(1, cap)
+        (admission.permits)().clamp(1, self.long_total().max(1))
     }
 
     fn admit(
@@ -1448,7 +1451,8 @@ impl ServerInner {
     }
 
     fn long_total(&self) -> usize {
-        let workers = self.pool().threads().saturating_sub(RESERVE_WORKERS).max(1);
+        let started = self.pool().threads().saturating_sub(RESERVE_WORKERS);
+        let workers = started.clamp(1, LONG_ANSWER_WORKERS);
         workers - workers / 4
     }
 
@@ -2915,6 +2919,24 @@ mod shed_tests {
 #[cfg(test)]
 mod long_place_tests {
     use super::*;
+
+    #[test]
+    fn test_more_than_32_workers_give_long_answers_the_places_of_32() {
+        let places = |workers| {
+            let mut cfg = ServerConfig::new(Arc::new(|_: &mut RequestCtx| {}));
+            cfg.workers = workers;
+            let server = Server::new(cfg);
+            let permits = server.inner.admission_permits(Admission {
+                classify: |_| true,
+                permits: || usize::MAX,
+            });
+            (server.worker_threads(), server.inner.long_total(), permits)
+        };
+        assert_eq!(places(3), (5, 3, 3));
+        assert_eq!(places(16), (18, 12, 12));
+        assert_eq!(places(32), (34, 24, 24));
+        assert_eq!(places(64), (66, 24, 24));
+    }
 
     #[test]
     fn test_long_answers_count_against_the_total_and_not_the_reading_limit() {
