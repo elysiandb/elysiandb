@@ -70,7 +70,7 @@ pub use pagecheck::{PageKind, PageRead};
 pub use pagesync::{
     DEFAULT_STOPPED_LOG_LIMIT, PAGE_SYNC_ATTEMPTS, PAGE_SYNC_RETRY_AFTER, stopped_limit,
 };
-pub use pointintime::{KvItem, PointInTime};
+pub use pointintime::{HeldFiles, KvItem, PointInTime};
 pub use trigram::{
     Bitset, POSTING_ARRAY_MAX, POSTING_CHUNK, POSTING_CHUNK_BITS, Posting, document_trigrams,
     pattern_trigrams, posting_add, posting_each, posting_key, posting_remove, search_grams,
