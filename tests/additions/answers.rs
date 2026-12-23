@@ -180,7 +180,7 @@ fn test_a_migration_counts_only_the_documents_it_wrote() {
         properties: Some(Map::from([("owner".to_string(), Value::Object(owner))])),
     };
     let (updated, result) = api::execute_migrations_count(&[query]);
-    assert_eq!((updated, result), (1, Ok(())));
+    assert_eq!((updated, result), (1, Err(api::MigrationError::Failed)));
     assert_eq!(api::take_write_failure(), Some(WriteFailure::EntityFull));
 
     let migrated = ["g1", "g2", "g3"]

@@ -4,6 +4,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use crate::api::{self, BatchOperation, ByteFields, WriteSimulation};
+use crate::ariane::decode_map;
 use crate::crypto::rand;
 use crate::engine;
 use crate::gocompat::errors::{self, BoxError};
@@ -52,6 +53,11 @@ pub trait BatchCommitter {
 
 pub struct RealStorage;
 
+fn is_unreadable(entity: &[u8], id: &[u8]) -> bool {
+    engine::entity_exists(entity, id)
+        && api::read_entity_bytes_by_id(entity, id).is_none_or(|bytes| decode_map(&bytes).is_err())
+}
+
 impl BatchCommitter for RealStorage {
     fn commit_batch(&self, ops: &[TxOperation]) -> (bool, Result<(), BoxError>) {
         let batch: Vec<BatchOperation> = ops
@@ -84,7 +90,9 @@ impl Preflighter for RealStorage {
                     }
                 }
                 "update" => {
-                    if !simulation.update(&op.entity, &op.id, &op.data) {
+                    if !simulation.update(&op.entity, &op.id, &op.data)
+                        && !is_unreadable(&op.entity, &op.id)
+                    {
                         return Err(errors::new("update failed"));
                     }
                 }

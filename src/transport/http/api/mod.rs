@@ -54,7 +54,7 @@ pub use get_schema::get_schema_controller;
 pub use guard::{
     STATUS_CLIENT_CLOSED_REQUEST, admission_refused, guard_stopped, request_guard, send_guard_error,
 };
-pub use import::import_controller;
+pub use import::{PARTIAL_IMPORT_KEY, PARTIAL_IMPORT_MESSAGE, import_controller};
 pub use list::{list_controller, parse_filter_param, parse_sort_param};
 pub use migrate::migrate_controller;
 pub use put_schema::put_schema_controller;

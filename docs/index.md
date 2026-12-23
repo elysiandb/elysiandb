@@ -397,13 +397,23 @@ Core entity types (`_elysiandb_core_*`, which hold users, ACLs, hooks and schema
 
 The `_elysiandb_core_*` entity types (users with their password hashes, ACLs, hooks and schemas) are managed by ElysianDB itself. They cannot be read or written through the generic routes (`/api/<entity>...`, `POST /api/query` and the transaction routes), whatever the authentication mode: these requests return `403`. Use the dedicated endpoints instead (User Management, ACL and Hooks APIs).
 
-The same applies to nested objects: a create, update or transactional write whose payload contains `"@entity": "_elysiandb_core_..."` at any depth is rejected with `403`, and `includes` never resolve a link to a core entity.
+The same applies to nested objects: a create, update, migration or transactional write whose payload contains `"@entity": "_elysiandb_core_..."` at any depth is rejected with `403`, and `includes` never resolve a link to a core entity.
 
 ### Partial Updates
 
 `PUT /api/<entity>/<id>` and `PUT /api/<entity>` merge the body into the stored document: fields absent from the body keep their stored value. To unset a field, send it with `null`; the field is then stored as `null`, which filters treat like a missing field.
 
 Only top-level fields are merged: a nested object in the body replaces the stored one. With `{"address": {"city": "Paris", "zip": "75001"}}` stored, sending `{"address": {"city": "Lyon"}}` leaves `{"address": {"city": "Lyon"}}`.
+
+A field sent with the value already stored is not written again, and neither are the nested documents it holds. Access rights and the schema of the updated document are still checked on the whole body. A document can hold a full copy of a linked document, for example inside a list. The next update of this document replaces the copy with a link when the linked document can be read, even when the copy holds other values: the linked document is the reference. The other values of the copy are not kept. The copy is kept as it is when it has no `id`, when its linked document cannot be read, or when this is true of a copy inside it. To compare them first, make a backup before you update ElysianDB, and read these documents without `includes`. A plain link (`@entity` and `id` only) inside a copy holds no data and does not keep it. To remove a kept copy, replace the field with a plain link or with `null`; for a list, send the whole list with plain links. Plain links are the recommended form.
+
+When one element of a list changes, the whole list is written again, including the nested documents it holds, with the values you send. The same can happen when the same full document is sent twice, for example by an automatic retry. A `POST` with an existing `id` always writes them. To avoid this, send only the fields you change, and plain links (`@entity` and `id`) inside lists.
+
+For example, `PUT /api/team/t1` with this body sets the members of a team and writes none of the linked documents:
+
+```json
+{ "members": [{ "@entity": "person", "id": "p1" }, { "@entity": "person", "id": "p2" }] }
+```
 
 An update never creates a document. The target is checked before schema validation and ACLs:
 
@@ -418,6 +428,8 @@ An update never creates a document. The target is checked before schema validati
 [[], [{ "Field": "a", "Message": "expected type string but got number" }]]
 ```
 
+A POST with the id of an existing document replaces the whole document. A nested document with `@entity` is merged into the stored one instead.
+
 The write errors below apply to a list as a whole: none of its items is written or, in the case described under the table, all of them are applied.
 
 ### Write errors
@@ -428,6 +440,7 @@ A document write (`POST`, `PUT` or `DELETE` under `/api/<entity>`, or `POST /api
 | ------ | ---- | ---- | --------------- |
 | `503` | `{"error":"server shutting down"}`, with `Retry-After: 1` | The server shuts down | Nothing of the request, except as said below |
 | `500` | `{"error":"cannot encode the document"}` | A document of the request cannot be encoded | Nothing of the request |
+| `500` | `{"error":"Error processing request"}` | A stored document or schema needed by the write cannot be read; the log names it | Nothing of the request. An import checks the schemas and the nested documents it updates before it erases anything, so one that cannot be read then changes nothing; a read that starts failing during the import can leave it partial |
 | `507` | `{"error":"entity cannot hold more documents"}`, without `Retry-After` | A document is created in an entity that has no sequence numbers left | Nothing of the request. Updates of the existing documents of that entity still work |
 | `503` | `{"error":"storage write failed"}`, with `Retry-After: 30` | Checkpoints are stopped and one of their bounds is reached (see Stopped checkpoints), or a disk error on the log lasts (see Degraded cases). Deletions are refused as well | Nothing of the request, except as said below |
 
@@ -435,7 +448,9 @@ A document write (`POST`, `PUT` or `DELETE` under `/api/<entity>`, or `POST /api
 
 An import replaces the documents of each collection it contains. If it fails, or if the server stops before it ends, the previous documents of a collection may be lost: make a backup first.
 
-An import is not all or nothing: each entity of the dump is emptied, then written in batches of 1,000 documents, each batch on its own. An import refused with one of these answers can leave entities replaced, partly replaced or emptied, and the answer gives the first error met. When the disk is full, a write fails, or the storage is closed for the shutdown, the import stops: the entities written before stay replaced, the entity in progress can be left emptied or partly written, and the next ones are left as they were. Any other refusal skips its batch, and the import goes on with the other batches and entities. Each erase and each batch is a write of its own, so one that failed with `503`, or with `507` `disk full`, may already have been applied. Run the import again once the cause is gone.
+An import is not all or nothing: each entity of the dump is written in batches of 1,000 documents, each batch on its own. The previous documents of an entity are deleted by the same write as the first batch that has a document to write. If that write is refused before being applied, nothing of the entity is replaced: it keeps its previous documents. If it fails with `503`, or with `507` `disk full`, it may still have been applied (see Write errors): the entity then holds the first batch only. Once it is written, the previous documents are gone: if a later batch is refused, or if the server stops before the end, the entity holds only the batches already written, and nothing marks it as incomplete. If no document of an entity is valid, the entity keeps its previous documents and all of its documents are rejected. An entity with an empty list in the dump is emptied.
+
+An import refused with one of these answers can leave entities replaced or partly replaced, and the answer gives the first error met. When the disk is full, a write fails, or the storage is closed for the shutdown, the import stops: the entities written before stay replaced, the entity in progress can be left partly written, and the next ones are left as they were. Any other refusal skips its batch, or its whole entity when it is the first batch, and the import goes on with the other batches and entities. When part of the dump may already have been written, the answer also holds `"warning": "the import may be partial"`. Each batch is a write of its own, and so is the erase of an entity with an empty list: one that failed with `503`, or with `507` `disk full`, may already have been applied. Run the import again once the cause is gone.
 
 A full disk and a failing log disk refuse writes as well (see Degraded cases). Deletions are served while free space is under `store.minFreeDiskMB`, and refused during a disk error on the log. Stopped checkpoints that reach one of their bounds refuse both writes and deletions: `DELETE` under `/api/` and `/kv/` gets the same `503` as a write, and TCP answers `ERR` to `SET`, `DEL` and `RESET` (see Stopped checkpoints).
 
@@ -483,6 +498,30 @@ The other entities of the dump are imported as usual. Every document is checked 
 `index` is the position of the document in its list. Inferred schemas do not reject documents, so a dump keeps documents whose fields have different types.
 
 A `null` document in the list of an entity rejects the whole import with `400` `{"error":"cannot write a null document"}`, and nothing is written.
+
+The whole import is also rejected with `400`, and nothing is written, when an entity name is empty or is not valid Unicode, when an entity appears twice in the dump, or when an entity is `null` instead of a list: send `[]` to empty an entity. It is rejected in the same way as for a manual schema, with the documents listed in `rejected`, when an entity lists the same `id` twice. An entity whose name is empty or is not valid Unicode has to be removed from the file before it is imported.
+
+When a document is both listed and nested in the same dump, the listed document is kept as is and the nested copy becomes a link to it. The values of the copy are not imported, even for a field that the listed document does not have. The copy is kept instead when it holds, at any depth, a nested document that is missing from the list of its entity while the dump holds that entity, or one placed in a list inside a list and missing from the dump. It is also kept when it nests more than 32 documents one inside another. A kept copy stays as it is, so that no data is lost, it is listed in `kept_copies`, and nothing inside it is created. A document nested in a copy that becomes a link is still imported when the dump does not hold its entity. When the dump does not hold the entity of a nested document, that document is created or updated. When the dump does not hold the entity of a nested document and the document appears several times with different values, only one value is kept for each field. To choose it, list the document in its own entity, with every other document of that entity that must be kept: the import replaces the documents of an entity that the dump holds. When only one value is kept, `kept_copies` can still list a copy that a later value replaced.
+
+When the dump contains the entity of a nested document but not the document itself, the nested document is not created: it is kept as it is, inside the document that holds it, and listed in `kept_copies`:
+
+```json
+{
+  "status": "import completed",
+  "kept_copies": [
+    { "entity": "book", "id": "b1", "field": "authors.2", "target": { "entity": "author", "id": "a9" } }
+  ],
+  "kept_copies_total": 1
+}
+```
+
+A kept document that is missing from its entity can be read only through the document that holds it: `GET /api/author/a9` answers `404`. Each entry gives the document that holds the copy (`entity`, `id`), the place of the copy in it (`field`, where `authors.2` is the third item of the list `authors`) and `target`, the entity of the nested document with its `id` when it has one. When `target` is in the list of its entity, the copy was kept because of the documents nested inside it. `kept_copies` holds 100 entries at most, `kept_copies_total` gives the number of all kept copies, and the texts of the entries are cut at 200 characters. Both are absent when nothing was kept. An import that stops on an error can answer without them.
+
+A plain link elsewhere in the dump to a document that only stayed inside a kept copy leads nowhere, unless that document is already stored and the dump does not hold its entity.
+
+To create such a document, add it to the list of its own entity. Nothing nested inside a kept document is created either. A later update of another field leaves it as it is, or, when it has an `id`, replaces it with a link under the same conditions as any update. A document that was deleted stays visible where a copy of it remains: to remove it, replace the field with plain links or with `null`. The import does create such documents when their whole entity was destroyed before the export, since the dump no longer contains it.
+
+A nested document that the import creates or updates is checked against the manual schema of its entity. If it does not match, the whole import is rejected with `400` and nothing is written: `rejected` gives the document of the dump that holds it, `Field` the place of the value, and `Message` names the entity of the nested document.
 
 Then, for each entity present in the dump:
 
@@ -1260,6 +1299,8 @@ Each write **extends** the inferred schema; it never replaces it:
 * Writes that are not checked against an inferred schema update the type of the fields they write: partial updates (`PUT`), migrations, sub-entities written through nested `@entity` objects, and imports. The schema always describes the last value written to each field.
 * `null` is accepted for any field and does not set its type. A field first seen with `null` takes the type of the first non-null value written later.
 * `DELETE /api/<entity>` also removes the inferred schema of the entity. A manual schema is kept.
+* When the stored schema of an entity cannot be read, every request that creates or updates a document of that entity answers `500` and writes nothing. `PUT /api/<entity>/schema` writes a new schema and lets writes through again. `DELETE /api/<entity>` still works when the content of the schema is damaged: it removes the type and that schema, even a manual one. On any other read error, it answers `500` and removes nothing.
+* A schema that would be stored deeper than 10000 levels is refused with `400`, by `PUT /api/<entity>/schema` and by the creation of a type. A document too deep for its inferred schema is accepted and leaves the schema unchanged.
 
 This applies whatever the value of `api.schema.strict`. Strict mode (rejecting unknown fields and reporting missing `required` fields) only applies to **manual** schemas: with `strict = true`, inferred fields are recorded as `required = true`, but this flag is only enforced once the schema becomes manual, for example after `PUT /api/<entity>/schema`.
 
@@ -1427,6 +1468,8 @@ The **Migration API** allows you to apply **global data updates** declaratively 
 POST /api/<entity>/migrate
 ```
 
+Give access to this route to administrators only. Make a backup before you run a migration.
+
 ### Supported Actions
 
 | Action | Description                                       |
@@ -1456,6 +1499,23 @@ curl -X POST http://localhost:8089/api/accounts/migrate \
 ```
 
 ElysianDB automatically traverses the JSON hierarchy, creating intermediate maps if needed, and updates nested fields like `profile.city` for every record.
+
+### Links in a migration
+
+A path can go through a link: `{ "set": [{ "author.name": "X" }] }` changes the `name` of the linked author and keeps its other fields. The document that holds the link is not changed. A document that has no `author` gets an ordinary object with that field. A path that goes through a list, a `null` or another plain value fails the request with `500`.
+
+* When the linked document does not exist, nothing is written for that path. The migration still answers `200` and logs one `WARN` with the entity and the number of paths skipped.
+* To change a link, replace it as a whole: `{ "set": [{ "author": { "@entity": "author", "id": "p2" } }] }`. The linked document is not read or changed, and does not have to exist. Other fields in the object are written to the linked document, as in a nested write.
+* `id`, any `@entity` segment, and `id` or `@id` on a link are refused with `400`. A field named `id` in an ordinary object, such as `meta.id`, can be set. A value that turns its own path into a link is refused with `400`.
+* The owner of a linked document cannot be changed: `_elysiandb_core_username` through a link, or in an object with `@entity`, is refused with `400`.
+* A value or a link that targets a core entity is refused with `403`.
+* A value that does not match the manual schema of a linked document is refused with `400`. The document that is migrated is not checked against its own manual schema.
+
+### What a migration guarantees
+
+A migration is not all or nothing. Each document is migrated in its own transaction, and writes made by other requests during the migration are kept. An object in `set` is one operation, even with several fields; a list of objects holds one operation per object, and two `set` entries in the request body are two operations. With several operations, each one is applied to every document before the next one starts: if one fails, the changes already made by the earlier ones stay. The whole body is checked on every document before anything is written. The check looks at each document on its own. A request that replaces a field and also writes inside that field through a link can still fail with `500` after some documents are updated. Check the documents before you send anything again, then send the two changes in two separate requests: if the second one cannot be applied, it is refused before anything is written. A path and its value that would make a document deeper than 10000 levels are refused with `400`. If a migration fails or is interrupted, some documents may already be updated: read the next paragraph before you send it again. Documents created while an operation runs may not be migrated. A document deleted and created again during the migration may be migrated. The migration stops at the first write that the database refuses.
+
+Running the same request again once the cause of a failure is fixed is safe, with two exceptions. A value that creates a nested document without an `id` creates another one each time. A request that replaces a link and also sets a field through that link can change the newly linked document: check the documents before you run it again.
 
 ### Expected Response
 
@@ -1529,6 +1589,8 @@ ElysianDB automatically assigns IDs when missing and replaces nested objects wit
 ```
 
 This mechanism also works recursively and supports **arrays of sub-entities**, allowing a document to include multiple nested or shared linked entities.
+
+An update only writes the nested documents that its body contains. A body read with `includes` and sent back contains the linked documents, so it writes them too: send only the fields to change.
 
 ### Query Parameters
 
