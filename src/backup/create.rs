@@ -3,7 +3,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::io::IntoRawFd;
@@ -11,10 +11,11 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::acl::ACL_ENTITY;
 use crate::api;
 use crate::archive::gzip::{self, BEST_SPEED};
 use crate::archive::tar::{self, Header, TYPE_REG};
-use crate::ariane::{PointInTime, Snapshot, decode_map};
+use crate::ariane::{Doc, KvUnreadable, PointInTime, Snapshot, decode_map, unlisted_entities};
 use crate::crypto::{rand, sha256::Digest};
 use crate::durable::{self, Fs, FsError, filepath};
 use crate::engine;
@@ -24,15 +25,19 @@ use crate::gocompat::errors::{self, BoxError};
 use crate::gocompat::json::{self, Map, Value};
 use crate::gocompat::time::{self as gotime, RFC3339, Time};
 use crate::gocompat::utf8;
+use crate::log::{self, Value as LogValue};
 use crate::schema::SCHEMA_ENTITY;
 use crate::security::{self, ByteString};
 use crate::storage;
 
 use super::archive::{
-    EntityManifest, FORMAT, FORMAT_VERSION, KEY_PATH, KV_ENCODING_BASE64, KV_PATH, KvEntry,
-    MANIFEST_PATH, Manifest, encode_line, entity_path, file_name, hex, schema_path,
+    ArchiveError, EntityManifest, FORMAT, FORMAT_VERSION, INCOMPLETE_FORMAT_VERSION, KEY_PATH,
+    KV_ENCODING_BASE64, KV_PATH, KvEntry, MANIFEST_PATH, Manifest, UnreadableDocumentsError,
+    encode_line, entity_path, file_name, hex, incomplete_file_name, schema_path,
 };
-use super::status::begin;
+use super::findings::{Findings, Watcher};
+use super::restore::verify_written;
+use super::status::{BACKUP_LOG, begin, note_failure};
 
 const BEAT_EVERY: Duration = Duration::from_secs(1);
 const MAX_READ_PAUSE: Duration = Duration::from_millis(100);
@@ -84,9 +89,18 @@ pub struct Source {
     point: Option<PointInTime>,
     spool: Option<PathBuf>,
     closed: bool,
+    findings: Findings,
 }
 
 pub fn prepare(now: Time) -> Result<Source, BoxError> {
+    prepare_skipping(now, false, None).inspect_err(note_failure)
+}
+
+fn prepare_skipping(
+    now: Time,
+    skip_unreadable: bool,
+    watcher: Option<Watcher>,
+) -> Result<Source, BoxError> {
     let manifest = Manifest {
         format: FORMAT.to_string(),
         format_version: FORMAT_VERSION,
@@ -96,9 +110,12 @@ pub fn prepare(now: Time) -> Result<Source, BoxError> {
         entities: Vec::new(),
         schemas: Vec::new(),
         kv_keys: 0,
+        skipped: Vec::new(),
+        skipped_kv_keys: 0,
         files: BTreeMap::new(),
     };
 
+    check_users_key()?;
     let key = security::create_key_file_or_get_key()?;
 
     let mut s = Source {
@@ -108,7 +125,9 @@ pub fn prepare(now: Time) -> Result<Source, BoxError> {
         point: None,
         spool: None,
         closed: false,
+        findings: Findings::new(skip_unreadable),
     };
+    s.findings.watcher = watcher;
 
     let Some(e) = storage::engine() else {
         if let Err(err) = s.spool() {
@@ -119,17 +138,70 @@ pub fn prepare(now: Time) -> Result<Source, BoxError> {
         return Ok(s);
     };
 
-    s.point = Some(e.point_in_time());
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        s.point = Some(e.point_in_time());
+        s.add_schemas()?;
+        s.add_entities();
+        s.add_keys();
+        Ok(())
+    }));
 
-    if let Err(err) = s.add_schemas() {
-        s.close();
-        return Err(err);
+    match outcome {
+        Ok(Ok(())) => Ok(s),
+        Ok(Err(err)) => {
+            s.close();
+            Err(err)
+        }
+        Err(payload) => {
+            s.close();
+            Err(stopped(payload.as_ref()))
+        }
+    }
+}
+
+fn stopped(payload: &(dyn Any + Send)) -> BoxError {
+    errors::new(format!("the backup stopped: {}", panic_message(payload)))
+}
+
+const UNLISTED_ENTITY: &str = "an entity missing from the list of entity types still has documents: they are kept in the archive, and a restore adds the entity to the list. Check these documents, and delete the entity only if you do not need them";
+const UNLISTED_INTERNAL: &str = "an internal collection missing from the list of entity types still has documents: they are kept in the archive";
+
+fn warn_unlisted(name: &[u8], documents: i64) {
+    let message = if api::is_core_entity_type(name) {
+        UNLISTED_INTERNAL
+    } else {
+        UNLISTED_ENTITY
+    };
+    BACKUP_LOG.warn(
+        message,
+        &[
+            ("entity", LogValue::Str(name)),
+            ("documents", LogValue::Int(documents)),
+        ],
+    );
+}
+
+fn check_users_key() -> Result<(), BoxError> {
+    let has_accounts = catch_unwind(AssertUnwindSafe(|| {
+        storage::engine().is_some_and(|e| !e.snapshot(security::USER_ENTITY.as_bytes()).is_empty())
+    }))
+    .map_err(|payload| stopped(payload.as_ref()))?;
+    let Some(cfg) = globals::config() else {
+        return Ok(());
+    };
+    let path = filepath::join(Path::new(&cfg.store.folder), security::KEY_FILENAME);
+    let present = match fs::metadata(&path) {
+        Ok(meta) => meta.len() > 0,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(err) => return Err(Box::new(FsError::new("stat", &path, err))),
+    };
+    if has_accounts && !present {
+        return Err(errors::new(
+            "users.key is missing or empty, and the accounts of the data folder need it. No key was created: put the file back, then run the backup again.",
+        ));
     }
 
-    s.add_entities();
-    s.add_keys();
-
-    Ok(s)
+    Ok(())
 }
 
 impl Source {
@@ -161,18 +233,56 @@ impl Source {
             return Ok(());
         };
 
-        let manifest = &mut self.manifest;
-        let entries = &mut self.entries;
-        api::iterate_snapshot(&snap, &mut |data: Map| {
-            let Some(entity) = string_id(&data).map(<[u8]>::to_vec) else {
-                return Ok(());
+        let mut failed = None;
+        snap.ascend(0, |d: Doc| {
+            let stored = d.id();
+            let raw = match d.bytes().or_else(|err| self.findings.read_again(&d, err)) {
+                Ok(raw) => raw,
+                Err(err) => {
+                    return match self
+                        .findings
+                        .unread(SCHEMA_ENTITY.as_bytes(), &stored, err, true)
+                    {
+                        Ok(()) => true,
+                        Err(err) => {
+                            failed = Some(err);
+                            false
+                        }
+                    };
+                }
             };
 
-            manifest.schemas.push(ByteString(entity.clone()));
-            entries.push(Entry::new(schema_path(&entity), Body::Schema(data)));
+            let Some(data) = self
+                .findings
+                .schema(SCHEMA_ENTITY.as_bytes(), &stored, &raw)
+            else {
+                return true;
+            };
+            if !utf8::valid(&stored) {
+                let empty = point
+                    .snapshots
+                    .get(stored.as_ref())
+                    .is_none_or(|s| s.is_empty());
+                if empty && data.contains_key("_manual") {
+                    self.findings.leave_out_empty_entity(&stored);
+                    return true;
+                }
+                self.findings.schema_of_unwritable_entity(&stored);
+                return true;
+            }
+            let Some(entity) = schema_entity_of(&data) else {
+                return true;
+            };
 
-            Ok(())
-        })
+            self.manifest.schemas.push(ByteString(entity.clone()));
+            self.entries
+                .push(Entry::new(schema_path(&entity), Body::Schema(data)));
+
+            true
+        });
+        self.findings.flush();
+
+        failed.map_or(Ok(()), Err)
     }
 
     fn add_entities(&mut self) {
@@ -180,18 +290,41 @@ impl Source {
             return;
         };
 
+        let unlisted = unlisted_entities(&point.types, &point.snapshots);
         let mut seen: HashSet<&[u8]> = HashSet::new();
-        for name in &point.types {
+        for name in point.types.iter().chain(&unlisted) {
             if name.as_slice() == SCHEMA_ENTITY.as_bytes() || !seen.insert(name.as_slice()) {
                 continue;
+            }
+
+            if self.findings.is_left_out(name) {
+                continue;
+            }
+
+            if !utf8::valid(name) {
+                let documents = point.snapshots.get(name).map_or(0, |s| s.len() as i64);
+                self.findings.entity_name(name, documents);
+                if self.findings.skip_unreadable
+                    && let Some(snap) = point.snapshots.get(name)
+                {
+                    snap.ascend(0, |d: Doc| {
+                        self.findings.id_of_unwritable_entity(name, &d.id())
+                    });
+                }
+                continue;
+            }
+
+            let snap = point.snapshots.get(name).cloned();
+            if unlisted.contains(name) {
+                warn_unlisted(name, snap.as_ref().map_or(0, |s| s.len() as i64));
             }
 
             self.manifest.entities.push(EntityManifest {
                 name: ByteString(name.clone()),
                 documents: 0,
+                ..EntityManifest::default()
             });
             let slot = self.manifest.entities.len() - 1;
-            let snap = point.snapshots.get(name).cloned();
 
             self.entries
                 .push(Entry::new(entity_path(name), Body::Entity { slot, snap }));
@@ -203,8 +336,21 @@ impl Source {
             .push(Entry::new(KV_PATH.to_string(), Body::Keys));
     }
 
-    pub fn write_archive<W: Write>(&mut self, w: W, mut opts: Options<'_>) -> Result<(), BoxError> {
+    pub fn write_archive<W: Write>(&mut self, w: W, opts: Options<'_>) -> Result<(), BoxError> {
         let done = begin();
+
+        let (result, bytes) = self.write_unrecorded(w, opts);
+
+        done(&self.manifest, bytes, result.as_ref().err());
+
+        result
+    }
+
+    fn write_unrecorded<W: Write>(
+        &mut self,
+        w: W,
+        mut opts: Options<'_>,
+    ) -> (Result<(), BoxError>, i64) {
         let counted = Cell::new(0i64);
 
         let outcome = catch_unwind(AssertUnwindSafe(|| {
@@ -219,9 +365,7 @@ impl Source {
             ))),
         };
 
-        done(&self.manifest, counted.get(), result.as_ref().err());
-
-        result
+        (result, counted.get())
     }
 
     fn write_counted<W: Write>(
@@ -236,6 +380,8 @@ impl Source {
             manifest,
             entries,
             point,
+            findings,
+            spool,
             ..
         } = self;
         let point = point.as_ref();
@@ -266,10 +412,62 @@ impl Source {
                 beat.call();
             };
 
-            let (sum, size) = run(&e.body, point, manifest, None, &mut beats, pace)?;
+            let spooled = match (&spool, &e.body) {
+                (Some(folder), Body::Entity { .. }) if findings.skip_unreadable => {
+                    Some(create_temp(folder, "entry-")?)
+                }
+                _ => None,
+            };
+            let (sum, size) = match spooled {
+                Some((mut file, path)) => {
+                    let written = run(
+                        &e.body,
+                        point,
+                        manifest,
+                        findings,
+                        Some((&mut file as &mut dyn Write, true)),
+                        &mut beats,
+                        pace,
+                    )?;
+                    close_file(file, &path)?;
+                    e.body = Body::Spooled(path);
+                    written
+                }
+                None => run(&e.body, point, manifest, findings, None, &mut beats, pace)?,
+            };
 
             e.size = size;
             manifest.files.insert(e.name.clone(), sum);
+        }
+
+        let unreadable = findings.unreadable();
+        if !findings.skip_unreadable {
+            if !unreadable.is_empty() || !findings.entity_names().is_empty() {
+                return Err(Box::new(UnreadableDocumentsError {
+                    entities: unreadable,
+                    entity_names: findings.entity_names().to_vec(),
+                    raw_entity_names: findings.raw_entity_names().to_vec(),
+                }));
+            }
+        } else {
+            if !findings.keys.is_empty() {
+                BACKUP_LOG.error(
+                    "KV keys are left out of the archive",
+                    crate::kv!["err" => log::display(&findings.keys)],
+                );
+            }
+            manifest.skipped = unreadable;
+            manifest.skipped_kv_keys = findings.keys.count() as i64;
+            if manifest.is_incomplete() {
+                manifest.format_version = INCOMPLETE_FORMAT_VERSION;
+            }
+        }
+
+        if !findings.skip_unreadable && !findings.keys.is_empty() {
+            return Err(Box::new(std::mem::take(&mut findings.keys)));
+        }
+        if findings.non_text_keys.count > 0 {
+            return Err(Box::new(std::mem::take(&mut findings.non_text_keys)));
         }
 
         let mut tw = tar::Writer::new(gz);
@@ -300,10 +498,16 @@ impl Source {
                 &e.body,
                 point,
                 manifest,
-                Some(&mut tw as &mut dyn Write),
+                findings,
+                Some((&mut tw as &mut dyn Write, false)),
                 &mut beats,
                 pace,
             )?;
+            if findings.skip_unreadable
+                && let Body::Spooled(path) = &e.body
+            {
+                fs::remove_file(path).map_err(|e| FsError::new("remove", path, e))?;
+            }
 
             if manifest.files.get(&e.name).map(String::as_str) != Some(sum.as_str()) {
                 return Err(errors::new(format!(
@@ -348,8 +552,8 @@ impl Source {
         let types = engine::list_entity_types();
 
         engine::iterate_entities(SCHEMA_ENTITY.as_bytes(), &mut |data: Map| {
-            let Some(entity) = string_id(&data).map(<[u8]>::to_vec) else {
-                return Ok(());
+            let Some(entity) = schema_entity_of(&data) else {
+                return Err(errors::new("a schema has no entity name"));
             };
 
             manifest.schemas.push(ByteString(entity.clone()));
@@ -391,10 +595,12 @@ impl Source {
             manifest.entities.push(EntityManifest {
                 name: ByteString(entity.clone()),
                 documents: count,
+                ..EntityManifest::default()
             });
         }
 
         let mut kv_keys = 0i64;
+        let findings = &mut self.findings;
         let result = spool_entry(
             &folder,
             KV_PATH.to_string(),
@@ -406,9 +612,20 @@ impl Source {
                         continue;
                     }
 
-                    let Ok(value) = storage::get_by_key(&key) else {
-                        continue;
+                    let value = match storage::get_by_key(&key) {
+                        Ok(value) => value,
+                        Err(err) => {
+                            if let Some(err) = err.downcast_ref::<KvUnreadable>() {
+                                findings.unreadable_key(*err);
+                            }
+                            continue;
+                        }
                     };
+
+                    if !utf8::valid(&key) {
+                        findings.non_text_keys.add(&key);
+                        continue;
+                    }
 
                     let mut kv = new_kv_entry(&key, &value);
                     if let Some(expires_at) = storage::get_key_expiration(&key) {
@@ -425,7 +642,12 @@ impl Source {
         );
         manifest.kv_keys += kv_keys;
 
-        result
+        result?;
+        if !findings.skip_unreadable && !findings.keys.is_empty() {
+            return Err(Box::new(std::mem::take(&mut findings.keys)));
+        }
+
+        Ok(())
     }
 }
 
@@ -449,35 +671,107 @@ pub fn write_file(folder: &Path, now: Time) -> Result<(PathBuf, Manifest), BoxEr
     write_file_with(folder, now, Options::default())
 }
 
+pub fn write_file_skipping_unreadable(
+    folder: &Path,
+    now: Time,
+) -> Result<(PathBuf, Manifest), BoxError> {
+    write_file_skipping(folder, now, Options::default(), true, None)
+}
+
+pub fn write_file_skipping_unreadable_watched(
+    folder: &Path,
+    now: Time,
+    watcher: Watcher,
+) -> Result<(PathBuf, Manifest), BoxError> {
+    write_file_skipping(folder, now, Options::default(), true, Some(watcher))
+}
+
 pub(super) fn write_file_with(
     folder: &Path,
     now: Time,
     opts: Options<'_>,
 ) -> Result<(PathBuf, Manifest), BoxError> {
+    write_file_skipping(folder, now, opts, false, None)
+}
+
+fn write_file_skipping(
+    folder: &Path,
+    now: Time,
+    opts: Options<'_>,
+    skip_unreadable: bool,
+    watcher: Option<Watcher>,
+) -> Result<(PathBuf, Manifest), BoxError> {
+    let mut draft = draft_file(folder, now, skip_unreadable, watcher).inspect_err(note_failure)?;
+    let done = begin();
+
+    let (result, bytes) = draft.src.write_unrecorded(&mut draft.tmp, opts);
+    let manifest = draft.src.manifest.clone();
+    let result = result.and_then(|()| publish_file(folder, draft));
+
+    done(&manifest, bytes, result.as_ref().err());
+
+    Ok((result?, manifest))
+}
+
+struct Draft {
+    src: Source,
+    tmp: fs::File,
+    tmp_path: PathBuf,
+    path: PathBuf,
+    incomplete_path: PathBuf,
+    _cleanup: RemoveOnDrop,
+}
+
+fn draft_file(
+    folder: &Path,
+    now: Time,
+    skip_unreadable: bool,
+    watcher: Option<Watcher>,
+) -> Result<Draft, BoxError> {
     let name = file_name(&now);
     let path = filepath::join(folder, &name);
-    if fs::metadata(&path).is_ok() {
-        return Err(errors::new(format!("{} already exists", path_text(&path))));
+    let incomplete_path = filepath::join(folder, incomplete_file_name(&now));
+    let mut targets = vec![&path];
+    if skip_unreadable {
+        targets.push(&incomplete_path);
     }
-
-    let (mut tmp, tmp_path) = create_temp(folder, &format!(".{name}."))?;
-    let _cleanup = RemoveOnDrop(tmp_path.clone());
-
-    let mut src = match prepare(now) {
-        Ok(src) => src,
-        Err(err) => {
-            drop(tmp);
-            return Err(err);
+    for target in targets {
+        if fs::metadata(target).is_ok() {
+            return Err(errors::new(format!("{} already exists", path_text(target))));
         }
-    };
-
-    let mut err = src.write_archive(&mut tmp, opts).err();
-    if err.is_none() {
-        err = tmp
-            .sync_all()
-            .map_err(|e| Box::new(FsError::new("sync", &tmp_path, e)) as BoxError)
-            .err();
     }
+
+    let (tmp, tmp_path) = create_temp(folder, &format!(".{name}."))?;
+    let _cleanup = RemoveOnDrop(tmp_path.clone());
+    let mut src = prepare_skipping(now, skip_unreadable, watcher)?;
+    if skip_unreadable && src.spool.is_none() {
+        src.spool = Some(mkdir_temp(folder, ".elysiandb-backup-parts-")?);
+    }
+
+    Ok(Draft {
+        src,
+        tmp,
+        tmp_path,
+        path,
+        incomplete_path,
+        _cleanup,
+    })
+}
+
+fn publish_file(folder: &Path, draft: Draft) -> Result<PathBuf, BoxError> {
+    let Draft {
+        mut src,
+        tmp,
+        tmp_path,
+        path,
+        incomplete_path,
+        _cleanup,
+    } = draft;
+
+    let mut err = tmp
+        .sync_all()
+        .map_err(|e| Box::new(FsError::new("sync", &tmp_path, e)) as BoxError)
+        .err();
 
     if let Err(close_err) = close_file(tmp, &tmp_path)
         && err.is_none()
@@ -489,14 +783,48 @@ pub(super) fn write_file_with(
         return Err(err);
     }
 
-    fs::rename(&tmp_path, &path).map_err(|e| FsError::link("rename", &tmp_path, &path, e))?;
-
-    durable::OS.sync_dir(folder)?;
-
-    let manifest = src.manifest.clone();
     src.close();
 
-    Ok((path, manifest))
+    let path = if !src.manifest.is_incomplete() {
+        path
+    } else {
+        incomplete_path
+    };
+    publish_read_back(folder, &tmp_path, &path)?;
+
+    Ok(path)
+}
+
+fn publish_read_back(folder: &Path, tmp_path: &Path, path: &Path) -> Result<(), BoxError> {
+    read_back(tmp_path)?;
+    fs::rename(tmp_path, path).map_err(|e| FsError::link("rename", tmp_path, path, e))?;
+    durable::OS.sync_dir(folder)?;
+
+    Ok(())
+}
+
+fn read_back(path: &Path) -> Result<(), BoxError> {
+    let file = fs::File::open(path).map_err(|e| FsError::new("open", path, e))?;
+
+    verify_written(BufReader::new(file)).map_err(|e| {
+        let over = e
+            .downcast_ref::<ArchiveError>()
+            .is_some_and(|found| found.over_reference_limits);
+        if over {
+            e
+        } else {
+            errors::new(format!("the archive written cannot be read back: {e}"))
+        }
+    })?;
+
+    Ok(())
+}
+
+fn schema_entity_of(data: &Map) -> Option<Vec<u8>> {
+    match data.get("id") {
+        Some(Value::String(s)) => Some(s.as_bytes().to_vec()),
+        _ => None,
+    }
 }
 
 fn string_id(data: &Map) -> Option<&[u8]> {
@@ -563,10 +891,15 @@ fn run(
     body: &Body,
     point: Option<&PointInTime>,
     manifest: &mut Manifest,
-    out: Option<&mut dyn Write>,
+    findings: &mut Findings,
+    out: Option<(&mut dyn Write, bool)>,
     beats: &mut dyn FnMut(),
     pace: bool,
 ) -> Result<(String, i64), BoxError> {
+    let (out, measuring) = match out {
+        Some((out, first_pass)) => (Some(out), first_pass),
+        None => (None, true),
+    };
     let mut sum = SumWriter {
         hash: Digest::new(),
         out,
@@ -576,7 +909,15 @@ fn run(
 
     {
         let mut buffered = GoBuffer::new(&mut sum, ENTRY_BUFFER);
-        write_body(body, point, manifest, &mut buffered, pace)?;
+        write_body(
+            body,
+            point,
+            manifest,
+            findings,
+            &mut buffered,
+            measuring,
+            pace,
+        )?;
         buffered.flush_buffer()?;
     }
 
@@ -587,7 +928,9 @@ fn write_body(
     body: &Body,
     point: Option<&PointInTime>,
     manifest: &mut Manifest,
+    findings: &mut Findings,
     w: &mut dyn Write,
+    measuring: bool,
     pace: bool,
 ) -> Result<(), BoxError> {
     match body {
@@ -601,13 +944,14 @@ fn write_body(
                 return Ok(());
             };
 
-            let (count, result) = write_documents(w, snap, pace);
+            let entity = manifest.entities[*slot].name.as_bytes();
+            let (count, result) = write_documents(w, entity, findings, measuring, snap, pace);
             manifest.entities[*slot].documents = count;
 
             result
         }
         Body::Keys => match point {
-            Some(point) => write_keys(w, point, manifest),
+            Some(point) => write_keys(w, point, manifest, findings, measuring),
             None => Ok(()),
         },
         Body::Spooled(path) => copy_file(path, w),
@@ -618,6 +962,8 @@ fn write_keys(
     w: &mut dyn Write,
     point: &PointInTime,
     manifest: &mut Manifest,
+    findings: &mut Findings,
+    measuring: bool,
 ) -> Result<(), BoxError> {
     let now = point.at.unix();
     let mut count = 0i64;
@@ -626,7 +972,22 @@ fn write_keys(
             continue;
         }
 
-        let mut kv = new_kv_entry(&item.key, item.value.as_deref().unwrap_or(&[]));
+        let value = match &item.value {
+            Ok(value) => value.as_deref().unwrap_or(&[]),
+            Err(err) => {
+                if measuring {
+                    findings.unreadable_key(*err);
+                }
+                continue;
+            }
+        };
+        if !utf8::valid(&item.key) {
+            if measuring {
+                findings.non_text_keys.add(&item.key);
+            }
+            continue;
+        }
+        let mut kv = new_kv_entry(&item.key, value);
         if item.expires_at > 0 {
             kv.expires_at = item.expires_at;
         }
@@ -655,9 +1016,24 @@ fn copy_file(path: &Path, w: &mut dyn Write) -> Result<(), BoxError> {
     }
 }
 
+fn is_acl_of_unwritable_entity(entity: &[u8], stored_id: &[u8]) -> bool {
+    entity == ACL_ENTITY.as_bytes()
+        && stored_id
+            .windows(2)
+            .position(|w| w == b"::")
+            .is_some_and(|at| !utf8::valid(&stored_id[at + 2..]))
+}
+
 const ESCAPED_BY_THE_STORE: &[u8] = b"\\u";
 
-fn write_documents(w: &mut dyn Write, snap: &Snapshot, pace: bool) -> (i64, Result<(), BoxError>) {
+fn write_documents(
+    w: &mut dyn Write,
+    entity: &[u8],
+    findings: &mut Findings,
+    measuring: bool,
+    snap: &Snapshot,
+    pace: bool,
+) -> (i64, Result<(), BoxError>) {
     let mut count = 0i64;
     let mut failed: Option<BoxError> = None;
 
@@ -667,56 +1043,107 @@ fn write_documents(w: &mut dyn Write, snap: &Snapshot, pace: bool) -> (i64, Resu
         }
     });
 
-    snap.scan_values_paced(Some(pause), |_, raw| {
+    snap.scan_values_paced(Some(pause), |d, raw| {
+        if is_acl_of_unwritable_entity(entity, &d.id()) {
+            return true;
+        }
+
+        let recovered;
         let raw = match raw {
             Ok(raw) => raw,
-            Err(err) => {
-                failed = Some(err);
-                return false;
-            }
+            Err(err) => match findings.read_again(d, err) {
+                Ok(bytes) => {
+                    recovered = bytes;
+                    &recovered[..]
+                }
+                Err(err) => {
+                    return match findings.unread(entity, &d.id(), err, measuring) {
+                        Ok(()) => true,
+                        Err(err) => {
+                            failed = Some(err);
+                            false
+                        }
+                    };
+                }
+            },
         };
 
-        if !json::valid(raw) {
-            return true;
-        }
-
-        if let Some(id) = simple_document_id(raw)
-            && !id.is_empty()
-            && !contains(raw, ESCAPED_BY_THE_STORE)
-        {
-            count += 1;
-            if let Err(err) = w.write_all(raw) {
-                failed = Some(Box::new(err));
-                return false;
-            }
-
-            if let Err(err) = w.write_all(b"\n") {
-                failed = Some(Box::new(err));
-                return false;
-            }
-
-            return true;
-        }
-
-        let data = match decode_map(raw) {
-            Ok(Some(data)) => data,
-            _ => return true,
+        let line = if measuring {
+            findings.document(entity, &d.id(), raw)
+        } else {
+            document_line(&d.id(), raw)
         };
 
-        if string_id(&data).is_none() {
-            return true;
-        }
+        let written = match line {
+            None => return true,
+            Some(Line::Stored) => w.write_all(raw).and_then(|()| w.write_all(b"\n")),
+            Some(Line::Encoded(data)) => {
+                count += 1;
+                if let Err(err) = encode_line(w, &data) {
+                    failed = Some(err);
+                    return false;
+                }
+
+                return true;
+            }
+        };
 
         count += 1;
-        if let Err(err) = encode_line(w, &data) {
-            failed = Some(err);
+        if let Err(err) = written {
+            failed = Some(Box::new(err));
             return false;
         }
 
         true
     });
+    findings.flush();
 
     (count, failed.map_or(Ok(()), Err))
+}
+
+pub(super) enum Line {
+    Stored,
+    Encoded(Map),
+}
+
+pub(super) fn document_line(stored_id: &[u8], raw: &[u8]) -> Option<Line> {
+    if !json::valid(raw) {
+        return None;
+    }
+
+    let simple =
+        simple_document_id(raw).filter(|id| !id.is_empty() && !contains(raw, ESCAPED_BY_THE_STORE));
+    if let Some(id) = simple
+        && (stored_id.is_empty() || id == stored_id)
+    {
+        return Some(Line::Stored);
+    }
+
+    let mut data = match decode_map(raw) {
+        Ok(Some(data)) => data,
+        _ => return None,
+    };
+
+    if stored_id.is_empty() {
+        string_id(&data)?;
+    } else if shifted_id(stored_id, &data) {
+        data.insert(
+            "id".to_string(),
+            Value::String(utf8::decode_string(stored_id)),
+        );
+        return Some(Line::Encoded(data));
+    }
+
+    if simple.is_some() {
+        return Some(Line::Stored);
+    }
+
+    Some(Line::Encoded(data))
+}
+
+pub(super) fn shifted_id(stored_id: &[u8], data: &Map) -> bool {
+    !stored_id.is_empty()
+        && !matches!(data.get("id"), Some(Value::String(id)) if *id == utf8::decode_string(stored_id))
 }
 
 pub(super) fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -1187,5 +1614,29 @@ fn mkdir_temp(dir: &Path, prefix: &str) -> Result<PathBuf, FsError> {
                 return Err(FsError::new("mkdir", name, e));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_a_file_that_cannot_be_read_back_is_not_published() {
+        let folder = mkdir_temp(&std::env::temp_dir(), "elysiandb-read-back-")
+            .unwrap_or_else(|err| panic!("cannot create a folder: {err}"));
+        let tmp_path = folder.join(".archive.tmp");
+        let path = folder.join("archive.tar.gz");
+        fs::write(&tmp_path, b"not an archive").unwrap_or_else(|err| panic!("cannot write: {err}"));
+
+        let result = publish_read_back(&folder, &tmp_path, &path);
+
+        let text = result.err().map(|err| err.to_string()).unwrap_or_default();
+        assert!(
+            text.starts_with("the archive written cannot be read back: "),
+            "{text}"
+        );
+        assert!(!path.exists());
+        let _ = fs::remove_dir_all(&folder);
     }
 }

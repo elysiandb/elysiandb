@@ -33,6 +33,7 @@ type Reply = Box<dyn Fn(usize, &Seen) -> Vec<u8> + Send + Sync>;
 struct Fake {
     port: u16,
     seen: Arc<Mutex<Vec<Seen>>>,
+    types: Arc<Mutex<Vec<Seen>>>,
     thread: Option<JoinHandle<()>>,
     listener: TcpListener,
 }
@@ -78,6 +79,8 @@ impl Fake {
         let port = listener.local_addr().expect("address").port();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();
+        let types = Arc::new(Mutex::new(Vec::new()));
+        let types_log = types.clone();
         let accept = listener.try_clone().expect("listener copy");
         let thread = std::thread::spawn(move || {
             let mut n = 0;
@@ -91,6 +94,14 @@ impl Fake {
                 if req.method == "STOP" {
                     return;
                 }
+                if req.target.ends_with("/api/entity/types/name") {
+                    types_log
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(req);
+                    let _ = stream.write_all(&response("404 Not Found", &[], b""));
+                    continue;
+                }
                 let answer = reply(n, &req);
                 log.lock().unwrap_or_else(|e| e.into_inner()).push(req);
                 let _ = stream.write_all(&answer);
@@ -100,6 +111,7 @@ impl Fake {
         Fake {
             port,
             seen,
+            types,
             thread: Some(thread),
             listener,
         }
@@ -107,6 +119,10 @@ impl Fake {
 
     fn url(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn type_requests(&self) -> Vec<Seen> {
+        self.types.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn requests(&self) -> Vec<Seen> {
@@ -222,6 +238,14 @@ fn backup_url_reads_chunked_bodies_and_the_file_name() {
         ("GET", "/api/backup")
     );
     assert_eq!(reqs[0].header("Authorization"), Some("Bearer t"));
+    let types = fake.type_requests();
+    assert_eq!(types.len(), 1);
+    for req in &types {
+        assert_eq!(
+            (req.method.as_str(), req.header("Authorization")),
+            ("GET", Some("Bearer t"))
+        );
+    }
 }
 
 #[test]
@@ -245,7 +269,7 @@ fn backup_url_reports_a_truncated_body() {
         assert_eq!(exit, 1, "{out}");
         failure(
             &out,
-            "the backup was interrupted: unexpected end of the response body",
+            "the backup was interrupted: unexpected end of the response body; the server log gives the reason",
         );
         assert!(files(&dir).is_empty(), "{:?}", files(&dir));
     }
@@ -417,11 +441,13 @@ fn backup_url_goes_through_the_proxy_of_the_environment() {
         "request to https://backup.test/api/backup failed: unexpected status 403",
     );
     let reqs = refusing.requests();
-    assert_eq!(reqs.len(), 1);
-    assert_eq!(
-        (reqs[0].method.as_str(), reqs[0].target.as_str()),
-        ("CONNECT", "backup.test:443")
-    );
+    assert_eq!(reqs.len(), 2);
+    for req in &reqs {
+        assert_eq!(
+            (req.method.as_str(), req.target.as_str()),
+            ("CONNECT", "backup.test:443")
+        );
+    }
 }
 
 fn failure_prefix(out: &str, prefix: &str) {
@@ -434,7 +460,10 @@ fn backup_url_reports_tls_errors() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("plain server");
     let port = listener.local_addr().expect("address").port();
     let server = std::thread::spawn(move || {
-        if let Ok((mut stream, _)) = listener.accept() {
+        for _ in 0..2 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
             let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(300)));
             let mut buf = [0u8; 4096];
             while matches!(stream.read(&mut buf), Ok(n) if n > 0) {}

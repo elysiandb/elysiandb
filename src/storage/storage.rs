@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwapOption;
 
-use crate::ariane::{self, Engine, has_expired};
+use crate::ariane::{self, Engine, KvUnreadable, has_expired};
 use crate::configuration::{Config, normalized};
 use crate::globals;
 use crate::gocompat::errors::{self, BoxError};
@@ -458,7 +458,8 @@ pub fn get_by_key(key: &[u8]) -> Result<Vec<u8>, BoxError> {
     }
 
     match e.kv_get(key) {
-        Some((v, _)) => Ok(v.unwrap_or_default()),
+        Some((Ok(v), _)) => Ok(v.unwrap_or_default()),
+        Some((Err(unreadable), _)) => Err(Box::new(unreadable)),
         None => Err(key_not_found(key)),
     }
 }
@@ -469,14 +470,18 @@ fn api_key_value(e: &Engine, key: &[u8]) -> Option<Vec<u8>> {
     resolver(e, key)
 }
 
-pub fn get_by_wildcard_key_with_limit(pattern: &[u8], limit: i64) -> BTreeMap<Vec<u8>, Vec<u8>> {
+pub fn get_by_wildcard_key_with_limit(
+    pattern: &[u8],
+    limit: i64,
+) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, KvUnreadable> {
     let mut out = BTreeMap::new();
     let Some(e) = CURRENT.load_full() else {
-        return out;
+        return Ok(out);
     };
 
     let now = Time::now().unix();
     let mut expired: Vec<(Vec<u8>, i64)> = Vec::new();
+    let mut unreadable = None;
     e.kv_match(pattern, limit, |key| {
         let Some((value, exp)) = e.kv_get(key) else {
             return true;
@@ -487,19 +492,29 @@ pub fn get_by_wildcard_key_with_limit(pattern: &[u8], limit: i64) -> BTreeMap<Ve
             return true;
         }
 
-        out.insert(key.to_vec(), value.unwrap_or_default());
-
-        true
+        match value {
+            Ok(value) => {
+                out.insert(key.to_vec(), value.unwrap_or_default());
+                true
+            }
+            Err(err) => {
+                unreadable = Some(err);
+                false
+            }
+        }
     });
 
     for (key, exp) in &expired {
         delete_expired_key(&e, key, *exp);
     }
 
-    out
+    match unreadable {
+        Some(err) => Err(err),
+        None => Ok(out),
+    }
 }
 
-pub fn get_by_wildcard_key(pattern: &[u8]) -> BTreeMap<Vec<u8>, Vec<u8>> {
+pub fn get_by_wildcard_key(pattern: &[u8]) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, KvUnreadable> {
     get_by_wildcard_key_with_limit(pattern, -1)
 }
 

@@ -16,8 +16,13 @@ use crate::gocompat::json::{
 };
 use crate::gocompat::{unicode, utf8};
 use crate::httpd::{HEADER_AUTHORIZATION, RequestCtx};
+use crate::kv;
+use crate::log;
+use crate::storage;
 use crate::sync::RwLock;
 
+use super::admin_account::{AdminAccount, check_admin_account};
+use super::authentication::{basic_authentication_is_enabled, user_authentication_is_enabled};
 use super::login::authenticate_user_from;
 use super::login_source::login_source_from_request;
 use super::session::{credentials_fingerprint, delete_user_sessions, delete_user_sessions_except};
@@ -46,6 +51,12 @@ pub enum SecurityError {
     UserAlreadyExists,
     InvalidUsername,
     PasswordTooShort,
+    AdminMissing { others: usize },
+    AdminNotWritten(Option<String>),
+    AdminDamaged(String),
+    AdminUnreadable(String),
+    AdminNotChanged(String),
+    AdminKeyMissing(String),
     InvalidUserData(&'static str),
     Validation(String),
     KeyGeneration(io::Error),
@@ -89,6 +100,30 @@ impl fmt::Display for SecurityError {
             SecurityError::UserAlreadyExists => f.write_str("user already exists"),
             SecurityError::InvalidUsername => f.write_str(
                 "invalid username: 1 to 128 characters, without spaces, control characters or '/'",
+            ),
+            SecurityError::AdminMissing { others: 0 } => {
+                f.write_str("the admin account is empty and there is no other account")
+            }
+            SecurityError::AdminMissing { .. } => {
+                f.write_str("the admin account is missing but other accounts exist")
+            }
+            SecurityError::AdminNotWritten(None) => {
+                f.write_str("the admin account could not be written")
+            }
+            SecurityError::AdminNotWritten(Some(cause)) => f.write_str(cause),
+            SecurityError::AdminDamaged(cause) => {
+                write!(f, "the admin account is damaged: {cause}")
+            }
+            SecurityError::AdminUnreadable(cause) => {
+                write!(f, "cannot read the accounts: {cause}")
+            }
+            SecurityError::AdminNotChanged(cause) => write!(
+                f,
+                "cannot read the accounts, admin was not changed: {cause}. Copy the data folder, check its disk and its permissions and try again. If it still fails, restore a backup with `elysiandb restore <file>`"
+            ),
+            SecurityError::AdminKeyMissing(path) => write!(
+                f,
+                "{path} is missing or empty, the admin account was not changed: restore a backup with `elysiandb restore <file>`"
             ),
             SecurityError::PasswordTooShort => write!(
                 f,
@@ -224,7 +259,7 @@ fn digest(password: &[u8], key: &[u8]) -> [u8; 32] {
     sha256::sum256(&input)
 }
 
-fn hash_password(password: &[u8], key: &[u8]) -> Result<String, SecurityError> {
+pub(super) fn hash_password(password: &[u8], key: &[u8]) -> Result<String, SecurityError> {
     let hashed = bcrypt::generate_from_password(&digest(password, key), bcrypt::DEFAULT_COST)
         .map_err(SecurityError::Hash)?;
     Ok(String::from_utf8_lossy(&hashed).into_owned())
@@ -302,24 +337,74 @@ impl BasicHashedUser {
 }
 
 pub fn init_admin_user_if_not_exists() -> Result<(), SecurityError> {
-    if engine::read_entity_by_id(USER_ENTITY.as_bytes(), DEFAULT_ADMIN_USERNAME.as_bytes())
-        .is_some()
-    {
+    let stored = check_admin_account()?;
+    if stored == AdminAccount::Readable {
         return Ok(());
     }
 
     let mut password = std::env::var_os(ADMIN_PASSWORD_ENV_VAR)
         .map(|v| v.as_bytes().to_vec())
         .unwrap_or_default();
+    let accounts = engine::count_entities(USER_ENTITY.as_bytes());
+    let others = accounts
+        - usize::from(engine::entity_exists(
+            USER_ENTITY.as_bytes(),
+            DEFAULT_ADMIN_USERNAME.as_bytes(),
+        ));
+    if accounts > 0
+        && !((basic_authentication_is_enabled() || user_authentication_is_enabled())
+            && validate_password(&password).is_ok())
+    {
+        return Err(SecurityError::AdminMissing { others });
+    }
     if password.is_empty() {
         password = DEFAULT_ADMIN_PASSWORD.as_bytes().to_vec();
     }
 
-    create_basic_user(&BasicUser {
+    let refused = storage::refused_writes();
+    let account = BasicUser {
         username: DEFAULT_ADMIN_USERNAME.as_bytes().to_vec(),
         password,
         role: Role::admin(),
-    })
+    };
+    let created = if stored == AdminAccount::Null {
+        replace_null_admin(&account)
+    } else {
+        create_basic_user(&account)
+    };
+    if accounts == 0 {
+        return created;
+    }
+    match created {
+        Ok(()) => {}
+        Err(SecurityError::Storage(_)) => return Err(SecurityError::AdminNotWritten(None)),
+        Err(err) => return Err(SecurityError::AdminNotWritten(Some(err.to_string()))),
+    }
+    if storage::engine().is_none_or(|e| e.flush_log().is_err())
+        || storage::refused_writes() != refused
+        || engine::read_entity_by_id(USER_ENTITY.as_bytes(), DEFAULT_ADMIN_USERNAME.as_bytes())
+            .is_none()
+    {
+        return Err(SecurityError::AdminNotWritten(None));
+    }
+
+    log::warn(
+        "the admin account was missing, it is created again",
+        kv![
+            "component" => "security",
+            "user" => DEFAULT_ADMIN_USERNAME,
+            "accounts" => others,
+            "hint" => "its password is the one in ELYSIANDB_ADMIN_PASSWORD, remove the variable now",
+        ],
+    );
+
+    Ok(())
+}
+
+fn replace_null_admin(account: &BasicUser) -> Result<(), SecurityError> {
+    init_basic_users_storage()?;
+
+    account.to_hased_user()?.save()
 }
 
 fn required_string() -> Value {

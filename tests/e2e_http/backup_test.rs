@@ -515,7 +515,63 @@ fn restore_refuses_invalid_archives_and_keeps_the_data() {
     wrong_order.extend_from_slice(&entries[3..]);
     let doubled = format!("{}{}", book_lines[0], book_lines[0]);
 
+    let format = r#""format_version": 1"#;
+    let cut = r#", "ids_truncated": true"#;
+    let skipped = |version: i64, documents: i64, ids: &str| {
+        mutate_archive(
+            &archive,
+            replace_in(
+                "manifest.json",
+                format,
+                &format!(
+                    r#""format_version": {version}, "skipped": [{{"name": "book", "documents": {documents}{ids}}}]"#
+                ),
+            ),
+        )
+    };
     let cases: Vec<(&str, Vec<u8>, &str)> = vec![
+        (
+            "format 1 with skipped documents",
+            skipped(1, 1, cut),
+            "format version 1 cannot list skipped documents",
+        ),
+        (
+            "incomplete archive",
+            skipped(2, 1, cut),
+            "the archive is incomplete, 1 documents are missing (\"book\": 1)",
+        ),
+        (
+            "skipped entry that hides ids",
+            skipped(2, 1, ""),
+            "invalid skipped entry",
+        ),
+        (
+            "skipped entry with more ids than documents",
+            skipped(2, 1, r#", "ids": ["a", "b"]"#),
+            "invalid skipped entry",
+        ),
+        (
+            "invalid skipped entry",
+            skipped(2, 0, cut),
+            "invalid skipped entry",
+        ),
+        (
+            "format 3",
+            skipped(3, 1, cut),
+            "format version 3 is newer than the version 2",
+        ),
+        (
+            "number out of range",
+            rewrite_archive(
+                &archive,
+                replace_in(
+                    "entities/book.jsonl",
+                    r#""id":"b2""#,
+                    r#""id":"b2","n":1e400"#,
+                ),
+            ),
+            "entities/book.jsonl, document 1",
+        ),
         (
             "bad checksum",
             mutate_archive(&archive, replace_in("entities/book.jsonl", "Dune", "Dunx")),

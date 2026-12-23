@@ -7,14 +7,16 @@ use std::time::{Duration, Instant};
 
 use crate::durable::find_errno;
 use crate::gocompat::errors::BoxError;
-use crate::gocompat::json::{self, Map, SyntaxReason, Value};
+use crate::gocompat::json::{self, Map, Value};
 use crate::journal::{self, Kind, Record, Ticket};
 use crate::log;
 use crate::schema::SCHEMA_ENTITY;
 use crate::sync::MutexGuard;
 
 use super::engine::{ENGINE_LOG, Engine, Error, WRITE_FAILURES};
-use super::entity::{DocRef, Entity, EntityState, Prepared, decode_doc, decode_map};
+use super::entity::{
+    DocRef, Entity, EntityState, Prepared, decode_doc, decode_map, is_too_deep_inferred_schema,
+};
 use super::indexkey::{RefPath, limited_document_refs, unique_document_refs};
 use super::unreadable::Unreadable;
 use super::warm::{Warm, WarmDoc};
@@ -62,15 +64,6 @@ impl Drop for Writing<'_> {
     fn drop(&mut self) {
         self.0.writers.done();
     }
-}
-
-const INFERRED_SCHEMA_START: &[u8] = br#"{"fields":{"#;
-
-pub fn is_too_deep_inferred_schema(value: &[u8], err: &json::Error) -> bool {
-    value.starts_with(INFERRED_SCHEMA_START)
-        && err
-            .syntax()
-            .is_some_and(|err| matches!(err.reason, SyntaxReason::NestingTooDeep))
 }
 
 fn doc_key(entity: &[u8], id: &[u8]) -> Vec<u8> {

@@ -51,7 +51,10 @@ pub use engine::{
     Options, ReplayEvent, ReplayHook, ReplayStep, SmoothingCounters, Snapshot, StopToken, is_error,
     open, prefix_end,
 };
-pub use entity::{Slot, decode_doc, decode_map, decode_slot_value, encode_slot};
+pub use entity::{
+    Slot, decode_doc, decode_map, decode_slot_value, encode_slot, is_stored_null,
+    is_too_deep_inferred_schema,
+};
 pub use indexkey::{
     BATCH_REFERENCE_KEYS, INDEX_BITMAP, INDEX_COMPOSITE, INDEX_FILTER, INDEX_REFS, INDEX_SEARCH,
     INDEX_SORT, IndexKind, IndexSpec, KEY_BOOL, KEY_DATE, KEY_ELEMENT, KEY_LOWER, KEY_NUMBER,
@@ -65,18 +68,18 @@ pub use indexkey::{
 };
 pub use indexmeta::{IndexState, ORIGIN_ADVISOR, ORIGIN_HOOK, ORIGIN_QUERY, index_kind_name};
 pub(crate) use kv::has_expired;
-pub use kv::lower_key;
+pub use kv::{KvFault, KvUnreadable, KvValue, UnreadableKeys, lower_key};
 pub use migrate::{LEGACY_FOLDER, MigrationReport};
 pub use pagecheck::{PageKind, PageRead};
 pub use pagesync::{
     DEFAULT_STOPPED_LOG_LIMIT, PAGE_SYNC_ATTEMPTS, PAGE_SYNC_RETRY_AFTER, stopped_limit,
 };
-pub use pointintime::{HeldFiles, KvItem, PointInTime};
+pub use pointintime::{HeldFiles, KvItem, PointInTime, unlisted_entities};
 pub use trigram::{
     Bitset, POSTING_ARRAY_MAX, POSTING_CHUNK, POSTING_CHUNK_BITS, Posting, document_trigrams,
     pattern_trigrams, posting_add, posting_each, posting_key, posting_remove, search_grams,
     search_spec,
 };
-pub use tx::{Tx, TxBytes, is_too_deep_inferred_schema};
+pub use tx::{Tx, TxBytes};
 pub use unreadable::Unreadable;
 pub(crate) use unreadable::shown_name;

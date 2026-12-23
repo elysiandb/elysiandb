@@ -29,20 +29,20 @@ const STAYS_UP: Duration = Duration::from_millis(500);
 const STOPS: &str = "The server stops at the start because of these pages.";
 const CAN_STOP: &str = "The server can stop at the start because of these pages.";
 const STARTS: &str = "The server starts, but requests that read these pages are answered `500`.";
-const REBUILD: &str = "Every document page can be read. Keep a copy of the data folder first. Make a backup with `elysiandb backup`. Before restoring it, check that each entity has as many documents in the backup as in the database. Restoring it rebuilds the damaged pages.";
+const REBUILD: &str = "Every document page can be read. Keep a copy of the data folder first. Make a backup with `elysiandb backup`: it fails and names the documents if one of them cannot be read. Restoring it rebuilds the damaged pages.";
 const OLD_BACKUP: &str =
     "Keep a copy of the data folder first. Restore a backup made before the damage.";
 const WARNING: &str = "Skipping the batch does not repair these pages. The server starts, but requests that read them are answered `500`.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Level {
+pub(crate) enum Level {
     Root,
     Inner,
     Leaf,
 }
 
 #[derive(Clone, Debug)]
-struct Live {
+pub(crate) struct Live {
     entity: String,
     kind: &'static str,
     level: Level,
@@ -112,7 +112,7 @@ fn live_pages(dir: &Path) -> Vec<Live> {
     out
 }
 
-fn pages_of(dir: &Path, entity: &str, kind: &str, level: Level) -> Vec<Live> {
+pub(crate) fn pages_of(dir: &Path, entity: &str, kind: &str, level: Level) -> Vec<Live> {
     let found: Vec<Live> = live_pages(dir)
         .into_iter()
         .filter(|p| p.entity == entity && p.kind == kind && p.level == level)
@@ -121,7 +121,7 @@ fn pages_of(dir: &Path, entity: &str, kind: &str, level: Level) -> Vec<Live> {
     found
 }
 
-fn damage(dir: &Path, page: &Live) {
+pub(crate) fn damage(dir: &Path, page: &Live) {
     let path = page_path(dir, page.segment);
     let mut data = read_file(&path);
     data[page.offset as usize + PAGE_HEADER_SIZE as usize + page.size as usize / 2] ^= 0xff;
@@ -138,7 +138,7 @@ fn line_of(page: &Live) -> String {
     )
 }
 
-fn copy_folder(from: &Path, to: &Path) {
+pub(crate) fn copy_folder(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap_or_else(|err| panic!("{}: {err}", to.display()));
     let entries = std::fs::read_dir(from).unwrap_or_else(|err| panic!("{}: {err}", from.display()));
     for entry in entries.flatten() {
@@ -976,4 +976,46 @@ fn test_a_backup_of_damaged_documents_leaves_no_archive() {
     assert!(text.contains("page checksum mismatch"), "{text}");
     let left = archives_in(&output);
     assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
+fn test_a_write_on_a_damaged_page_is_answered_500_and_logs_nothing() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let folder = dir.path().join("data");
+    fill_through_the_server(dir.path(), &folder, 1);
+    damage(
+        &folder,
+        &pages_of(&folder, ITEMS, "documents", Level::Leaf)[0],
+    );
+    let config = write_config(dir.path(), "damaged", &folder, 256);
+    let s = start(&config, &folder);
+    let id = (0..400)
+        .map(id_of)
+        .find(|id| fetch(&s, "GET", &format!("/api/items/{id}"), "").0 == 500)
+        .expect("no document answers 500");
+
+    for (method, path, body) in [
+        ("DELETE", format!("/api/items/{id}"), String::new()),
+        (
+            "POST",
+            "/api/items".to_string(),
+            format!(r#"{{"id":"{id}"}}"#),
+        ),
+        (
+            "PUT",
+            format!("/api/items/{id}"),
+            r#"{"rank":1}"#.to_string(),
+        ),
+    ] {
+        assert_eq!(fetch(&s, method, &path, &body).0, 500, "{method}");
+    }
+
+    s.kill();
+    assert!(!server_stops(&config.0));
+    let (_, text) = run(&config.0, &["repair-log", "--check"]);
+    assert!(
+        text.contains("The log replays cleanly: 0 batches, 0 records"),
+        "{text}"
+    );
 }

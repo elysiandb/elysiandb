@@ -1320,37 +1320,60 @@ impl Engine {
     }
 
     pub fn snapshot_all(&self) -> BTreeMap<Vec<u8>, Snapshot> {
-        let ents = self.all_entities();
-        let guards: Vec<MutexGuard<'_, EntityState>> =
-            ents.iter().map(|ent| ent.apply.lock()).collect();
+        self.snapshot_with_types().0
+    }
 
-        let mut out = BTreeMap::new();
-        for ent in &ents {
-            out.insert(
-                ent.name.clone(),
-                Snapshot::new(
-                    self.arc(),
-                    Some(ent.clone()),
-                    ent.root.load_full(),
-                    &ent.name,
-                ),
-            );
+    pub fn snapshot_with_types(&self) -> (BTreeMap<Vec<u8>, Snapshot>, Vec<Vec<u8>>) {
+        loop {
+            let ents = self.all_entities();
+            let guards: Vec<MutexGuard<'_, EntityState>> =
+                ents.iter().map(|ent| ent.apply.lock()).collect();
+            let types_guard = self.types_mu.lock();
+
+            if self.all_entities().len() != ents.len() {
+                drop(types_guard);
+                for g in guards.into_iter().rev() {
+                    drop(g);
+                }
+                continue;
+            }
+
+            let types = self.types();
+            let mut out = BTreeMap::new();
+            for ent in &ents {
+                out.insert(
+                    ent.name.clone(),
+                    Snapshot::new(
+                        self.arc(),
+                        Some(ent.clone()),
+                        ent.root.load_full(),
+                        &ent.name,
+                    ),
+                );
+            }
+
+            drop(types_guard);
+            for g in guards.into_iter().rev() {
+                drop(g);
+            }
+
+            return (out, types);
         }
-
-        for g in guards.into_iter().rev() {
-            drop(g);
-        }
-
-        out
     }
 
     pub fn ensure_index(&self, name: &[u8], spec: &IndexSpec) -> bool {
         let key = spec.name();
         let ent = self.entity_or_create(name);
-        if let Some(idx) = ent.root.load().indexes.get(&key)
-            && !idx.dormant
         {
-            return idx.ready;
+            let root = ent.root.load();
+            if let Some(idx) = root.indexes.get(&key) {
+                if !idx.dormant {
+                    return idx.ready;
+                }
+                if !root.slots.is_empty() && ent.meta(&key).failed_recently() {
+                    return false;
+                }
+            }
         }
 
         let mut st = ent.apply.lock();
@@ -1359,6 +1382,13 @@ impl Engine {
             && !idx.dormant
         {
             return idx.ready;
+        }
+
+        if !r.slots.is_empty()
+            && r.indexes.get(&key).is_some_and(|idx| idx.dormant)
+            && ent.meta(&key).failed_recently()
+        {
+            return false;
         }
 
         ent.touch(&key);

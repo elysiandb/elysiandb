@@ -6,8 +6,9 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 
 use crate::gocompat::binary;
 use crate::gocompat::errors::BoxError;
-use crate::gocompat::json::{self, Map, Value};
+use crate::gocompat::json::{self, Map, SyntaxReason, Value};
 use crate::journal::{self, Location, Record};
+use crate::log;
 use crate::pagetree::{Token, Tree};
 use crate::sync::{Mutex, MutexGuard, RwLock};
 
@@ -15,7 +16,7 @@ use super::backlog::{IndexBacklog, IndexOp, change_ops};
 use super::bitmap::update_bitmap;
 use super::changes::{ChangeLog, FieldStamps, PendingStamp, Watched};
 use super::composite::apply_composite_change;
-use super::engine::Engine;
+use super::engine::{ENGINE_LOG, Engine};
 use super::indexkey::{
     INDEX_BITMAP, INDEX_COMPOSITE, INDEX_SEARCH, IndexSpec, RefPath, diff_sorted, extract_keys,
     seq_key, unique_document_refs, unique_keys,
@@ -432,6 +433,13 @@ impl<'a> Draft<'a> {
             }
             None => Arc::from(rec.value.as_slice()),
         };
+        let previous = match &old {
+            Some(o) if rec.kind != journal::KIND_DOC_MOVE && self.needs_decode() => {
+                Some(self.old_document(o, warm.as_ref()))
+            }
+            _ => None,
+        };
+
         self.e.cache.put(rec.lsn, bytes);
         add_live(&mut self.live, rec.loc.segment, i64::from(rec.loc.length));
 
@@ -478,14 +486,7 @@ impl<'a> Draft<'a> {
             return;
         }
 
-        let old_doc = match &old {
-            Some(o) => match self.e.warmed_doc(warm.as_ref(), o, self.r.gen_) {
-                Some(d) => d,
-                None => self.e.decode_old(o),
-            },
-            None => None,
-        };
-
+        let old_doc = self.usable_old(previous);
         let old_known = old.is_none() || old_doc.is_some();
         self.stamp_change(old_doc.as_deref(), doc.as_deref(), old_known);
         self.update_indexes(s.seq, old_doc, doc);
@@ -503,14 +504,9 @@ impl<'a> Draft<'a> {
             return;
         }
 
-        let old_doc = if self.needs_decode() {
-            match self.e.warmed_doc(warm.as_ref(), &old, self.r.gen_) {
-                Some(d) => d,
-                None => self.e.decode_old(&old),
-            }
-        } else {
-            None
-        };
+        let previous = self
+            .needs_decode()
+            .then(|| self.old_document(&old, warm.as_ref()));
 
         self.r.slots = self.r.slots.delete(&seq_key(old.seq)).0;
         self.r.ids = self.r.ids.delete(&old.id).0;
@@ -519,10 +515,27 @@ impl<'a> Draft<'a> {
         self.e.cache.drop_lsn(old.lsn);
         add_live(&mut self.live, old.loc.segment, -i64::from(old.loc.length));
 
+        let old_doc = self.usable_old(previous);
         let known = old_doc.is_some();
         self.stamp_change(old_doc.as_deref(), None, known);
-        if old_doc.is_some() {
-            self.update_indexes(old.seq, old_doc, None);
+        self.update_indexes(old.seq, old_doc, None);
+    }
+
+    fn old_document(&self, old: &Slot, warm: Option<&Warm>) -> Result<DocRef, BoxError> {
+        match self.e.warmed_doc(warm, old, self.r.gen_) {
+            Some(doc) => Ok(doc),
+            None => self.e.decode_old(old),
+        }
+    }
+
+    fn usable_old(&mut self, previous: Option<Result<DocRef, BoxError>>) -> DocRef {
+        match previous {
+            Some(Ok(doc)) => doc,
+            Some(Err(err)) => {
+                self.forget_indexes(&err);
+                None
+            }
+            None => None,
         }
     }
 
@@ -565,6 +578,40 @@ impl<'a> Draft<'a> {
         }
 
         self.ops.entry(name.to_vec()).or_default().extend(ops);
+    }
+
+    fn forget_indexes(&mut self, err: &BoxError) {
+        let names: Vec<Vec<u8>> = self
+            .indexes
+            .iter()
+            .filter(|(_, idx)| !idx.dormant)
+            .map(|(name, _)| name.clone())
+            .collect();
+        if names.is_empty() {
+            return;
+        }
+
+        ENGINE_LOG.warn(
+            "indexes released, a stored document cannot be read",
+            crate::kv![
+                "entity" => self.ent.name.as_slice(),
+                "indexes" => names.len(),
+                "err" => log::display(err),
+            ],
+        );
+
+        let indexes = self.mutable_indexes();
+        for name in &names {
+            if let Some(idx) = indexes.get_mut(name) {
+                *idx = Index::dormant(idx.spec.clone());
+            }
+        }
+
+        for name in names {
+            self.st.building.remove(&name);
+            self.ops.remove(&name);
+            self.forgotten.insert(name);
+        }
     }
 
     fn update_indexes(&mut self, seq: u32, old: DocRef, new: DocRef) {
@@ -682,6 +729,21 @@ pub fn decode_map(b: &[u8]) -> Result<Option<Map>, json::Error> {
     Ok(doc)
 }
 
+pub(crate) fn try_decode_doc(b: &[u8]) -> Result<DocRef, BoxError> {
+    Ok(decode_map(b)?.map(|m| Arc::new(Value::Object(m))))
+}
+
+pub fn is_stored_null(b: &[u8]) -> bool {
+    b == b"null"
+}
+
+pub fn is_too_deep_inferred_schema(value: &[u8], err: &json::Error) -> bool {
+    value.starts_with(br#"{"fields":{"#)
+        && err
+            .syntax()
+            .is_some_and(|syntax| syntax.reason == SyntaxReason::NestingTooDeep)
+}
+
 #[doc(hidden)]
 pub fn decode_doc(b: &[u8]) -> DocRef {
     match decode_map(b) {
@@ -702,21 +764,10 @@ impl Engine {
         Ok(b)
     }
 
-    pub(crate) fn decode_old(&self, s: &Slot) -> DocRef {
-        if let Some(b) = self.cache.get(s.lsn) {
-            return decode_doc(&b);
-        }
-
-        match self.journal().read_value(s.loc) {
-            Ok(b) => decode_doc(&b),
-            Err(_) => None,
-        }
-    }
-
-    pub(crate) fn decode_slot(&self, s: &Slot) -> DocRef {
-        match self.slot_bytes(s) {
-            Ok(b) => decode_doc(&b),
-            Err(_) => None,
+    pub(crate) fn decode_old(&self, s: &Slot) -> Result<DocRef, BoxError> {
+        match self.cache.get(s.lsn) {
+            Some(b) => try_decode_doc(&b),
+            None => try_decode_doc(&self.journal().read_value(s.loc)?),
         }
     }
 }

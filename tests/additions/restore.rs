@@ -5,8 +5,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, ThreadId};
 
+use elysiandb::acl;
 use elysiandb::api;
 use elysiandb::backup;
+use elysiandb::cmd;
 use elysiandb::configuration::Config;
 use elysiandb::globals;
 use elysiandb::gocompat::json::{Map, Value};
@@ -66,6 +68,12 @@ struct StoppingReader {
     inner: Cursor<Vec<u8>>,
     main: ThreadId,
     helped: Arc<AtomicBool>,
+}
+
+impl std::io::Seek for StoppingReader {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(to)
+    }
 }
 
 impl Read for StoppingReader {
@@ -157,14 +165,14 @@ fn test_a_restore_that_panics_ends_the_process() {
 const REFUSAL: &str = "a restore was interrupted, run `elysiandb restore` again before starting";
 const RUN_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
 
-fn free_port() -> u16 {
+pub(crate) fn free_port() -> u16 {
     match std::net::TcpListener::bind("127.0.0.1:0").and_then(|ln| ln.local_addr()) {
         Ok(addr) => addr.port(),
         Err(err) => panic!("no free port: {err}"),
     }
 }
 
-fn write_config(dir: &Path, folder: &Path, port: u16) -> PathBuf {
+pub(crate) fn write_config(dir: &Path, folder: &Path, port: u16) -> PathBuf {
     let config = format!(
         "store:
   folder: {}
@@ -185,20 +193,33 @@ log: {{ level: info, format: text }}
     path
 }
 
-fn run_binary(config: &Path, args: &[&str]) -> (Option<i32>, String) {
+pub(crate) fn run_binary(config: &Path, args: &[&str]) -> (Option<i32>, String) {
+    run_binary_with(config, args, "restore-test-password", "")
+}
+
+pub(crate) fn run_binary_with(
+    config: &Path,
+    args: &[&str],
+    password: &str,
+    input: &str,
+) -> (Option<i32>, String) {
     let spawned = std::process::Command::new(env!("CARGO_BIN_EXE_elysiandb"))
         .arg("--config")
         .arg(config)
         .args(args)
-        .stdin(std::process::Stdio::null())
+        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .env("ELYSIANDB_ADMIN_PASSWORD", "restore-test-password")
+        .env("ELYSIANDB_ADMIN_PASSWORD", password)
         .spawn();
     let mut child = match spawned {
         Ok(child) => child,
         Err(err) => panic!("cannot run the binary: {err}"),
     };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = std::io::Write::write_all(&mut stdin, input.as_bytes());
+    }
 
     let mut readers: Vec<thread::JoinHandle<Vec<u8>>> = Vec::new();
     if let Some(mut out) = child.stdout.take() {
@@ -947,6 +968,369 @@ fn test_a_synced_restore_of_large_keys_waits_for_the_log_every_8_mb() {
         storage::get_by_key(b"rk00039").unwrap_or_default().len(),
         1 << 20
     );
+}
+
+const NEW_PASSWORD: &str = "a-new-long-password";
+const MISSING_ADMIN: &str = "the admin account is missing from this archive. Set ELYSIANDB_ADMIN_PASSWORD to a new password of at least 8 characters, then restore it again. The data was not changed.";
+
+fn open_with_accounts(folder: &Path) {
+    let _ = storage::close();
+    let mut cfg = Config::default();
+    cfg.store.folder = folder.to_string_lossy().into_owned();
+    cfg.store.shards = 4;
+    cfg.store.durability = "write".to_string();
+    cfg.security.authentication.enabled = true;
+    cfg.security.authentication.mode = "user".to_string();
+    globals::set_config(Some(Arc::new(cfg)));
+    storage::load_db();
+    storage::load_json_db();
+}
+
+fn add_account_item(id: &str) {
+    let mut d = Map::from([("id".to_string(), Value::String(id.to_string()))]);
+    assert!(api::write_entity(b"items", &mut d).is_empty());
+}
+
+fn account_item_exists(id: &str) -> bool {
+    api::read_entity_by_id(b"items", id.as_bytes()).is_some()
+}
+
+fn accounts_and_items(folder: &Path) {
+    open_with_accounts(folder);
+    security::init_admin_user_if_not_exists()
+        .unwrap_or_else(|err| panic!("cannot create the default admin: {err}"));
+    security::create_basic_user(&security::BasicUser {
+        username: b"bob".to_vec(),
+        password: b"bob-password".to_vec(),
+        role: security::Role::user(),
+    })
+    .unwrap_or_else(|err| panic!("cannot create a user: {err}"));
+    add_account_item("d1");
+    acl::init_acl().unwrap_or_else(|err| panic!("cannot create the ACLs: {err}"));
+}
+
+fn damage_document(entity: &str, id: &str) {
+    let e = storage::engine().expect("the storage engine is not open");
+    e.update(|tx| tx.put_bytes(entity.as_bytes(), id.as_bytes(), b"{broken".to_vec(), None))
+        .unwrap_or_else(|err| panic!("the write failed: {err}"));
+}
+
+fn incomplete_archive(dir: &Path) -> PathBuf {
+    backup::write_file_skipping_unreadable(dir, elysiandb::gocompat::time::Time::now())
+        .unwrap_or_else(|err| panic!("the backup failed: {err}"))
+        .0
+}
+
+fn permissions(user: &str) -> Option<acl::Permissions> {
+    acl::get_acl_entity_for_username(b"items", user.as_bytes()).map(|a| a.permissions)
+}
+
+#[test]
+fn test_a_missing_acl_gives_no_access_after_an_incomplete_restore() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let data = dir.path().join("data");
+    accounts_and_items(&data);
+    damage_document(acl::ACL_ENTITY, "bob::items");
+    let path = incomplete_archive(dir.path());
+    let file = path.to_string_lossy().into_owned();
+
+    let report = cmd::run_restore(&[file.as_str()], &mut &b"incomplete\n"[..])
+        .unwrap_or_else(|err| panic!("{err}"));
+
+    assert_eq!(
+        report.no_access,
+        vec![("bob".to_string(), "items".to_string())]
+    );
+    assert_eq!(permissions("bob"), Some(acl::new_permissions()));
+    assert_eq!(permissions("admin"), Some([true; 8]));
+    open_with_accounts(&data);
+    acl::init_acl().unwrap_or_else(|err| panic!("cannot create the ACLs: {err}"));
+    assert_eq!(permissions("bob"), Some(acl::new_permissions()));
+    assert!(!marker(&data).exists());
+}
+
+#[test]
+fn test_an_acl_refused_by_the_disk_keeps_the_marker() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let data = dir.path().join("data");
+    let fs = LogSyncFs {
+        inner: Arc::new(elysiandb::durable::OsFs),
+        st: LogSyncState::default(),
+    };
+    let before = storage::hooks();
+    let mut hooks = before.clone();
+    hooks.fs = Some(Arc::new(fs.clone()));
+    let _kept = KeptHooks(Some(before));
+    let _ = storage::close();
+    storage::set_hooks(hooks);
+    accounts_and_items(&data);
+    damage_document(acl::ACL_ENTITY, "bob::items");
+    let archive = std::fs::read(incomplete_archive(dir.path()))
+        .unwrap_or_else(|err| panic!("cannot read the archive: {err}"));
+    let manifest = backup::verify_restore(archive.as_slice())
+        .unwrap_or_else(|err| panic!("the archive is refused: {err}"));
+    *fs.st.fail_after.lock() = Some(b"bob::items".to_vec());
+
+    assert!(backup::apply(Cursor::new(archive), &manifest).is_err());
+
+    assert!(fs.st.failing.load(Ordering::SeqCst), "no write was refused");
+    assert!(marker(&data).exists());
+}
+
+#[test]
+fn test_an_incomplete_restore_without_the_admin_account_needs_a_password() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let data = dir.path().join("data");
+    accounts_and_items(&data);
+    damage_document(security::USER_ENTITY, security::DEFAULT_ADMIN_USERNAME);
+    storage::close().unwrap_or_else(|err| panic!("cannot close: {err}"));
+    let config = write_config(dir.path(), &data, free_port());
+    let out = dir.path().to_string_lossy().into_owned();
+
+    let (code, text) = run_binary(&config, &["backup", "--output", &out, "--skip-unreadable"]);
+    assert_eq!(code, Some(3), "{text}");
+    assert!(text.contains("documents cannot be read"), "{text}");
+    assert!(text.contains(security::USER_ENTITY), "{text}");
+    let path = std::fs::read_dir(dir.path())
+        .unwrap_or_else(|err| panic!("cannot read the folder: {err}"))
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.to_string_lossy().ends_with("-incomplete.tar.gz"))
+        .expect("no archive was written");
+    let file = path.to_string_lossy().into_owned();
+    open_with_accounts(&data);
+    add_account_item("later");
+    storage::close().unwrap_or_else(|err| panic!("cannot close: {err}"));
+
+    for password in ["", "short12"] {
+        let (code, text) = run_binary_with(&config, &["restore", &file], password, "incomplete\n");
+        assert_eq!(code, Some(1), "{text}");
+        assert!(text.contains(MISSING_ADMIN), "{text}");
+        assert!(!text.contains("short12"), "{text}");
+    }
+    open_with_accounts(&data);
+    assert!(account_item_exists("later"));
+    storage::close().unwrap_or_else(|err| panic!("cannot close: {err}"));
+
+    let (code, text) = run_binary_with(&config, &["restore", &file], NEW_PASSWORD, "incomplete\n");
+
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.contains("The admin account is missing: it will be created"),
+        "{text}"
+    );
+    assert!(!text.contains(NEW_PASSWORD), "{text}");
+    open_with_accounts(&data);
+    assert!(security::basic_user_exists(b"admin"));
+    assert!(!account_item_exists("later"));
+    assert!(account_item_exists("d1"));
+}
+
+#[test]
+fn test_a_damaged_admin_in_the_folder_does_not_block_a_restore() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let data = dir.path().join("data");
+    accounts_and_items(&data);
+    let (path, _) = backup::write_file(dir.path(), elysiandb::gocompat::time::Time::now())
+        .unwrap_or_else(|err| panic!("the backup failed: {err}"));
+    damage_document(security::USER_ENTITY, security::DEFAULT_ADMIN_USERNAME);
+    storage::close().unwrap_or_else(|err| panic!("cannot close: {err}"));
+    let config = write_config(dir.path(), &data, free_port());
+    let file = path.to_string_lossy().into_owned();
+
+    let (code, text) = run_binary_with(&config, &["restore", &file], "", "yes\n");
+
+    assert_eq!(code, Some(0), "{text}");
+    open_with_accounts(&data);
+    assert!(security::basic_user_exists(b"admin"));
+    assert!(account_item_exists("d1"));
+}
+
+const MISSING_ADMIN_HTTP: &str = "the admin account is missing from this archive. Set ELYSIANDB_ADMIN_PASSWORD to a new password of at least 8 characters, restart the server, then restore it again. The data was not changed.";
+
+fn archive_without_accounts(dir: &Path) -> PathBuf {
+    let _ = storage::close();
+    let mut cfg = Config::default();
+    cfg.store.folder = dir.join("source").to_string_lossy().into_owned();
+    cfg.store.shards = 4;
+    globals::set_config(Some(Arc::new(cfg)));
+    storage::load_db();
+    storage::load_json_db();
+    add_account_item("d1");
+    backup::write_file(dir, elysiandb::gocompat::time::Time::now())
+        .unwrap_or_else(|err| panic!("the backup failed: {err}"))
+        .0
+}
+
+fn restore_over_http(archive: &Path) -> (u16, String) {
+    let data = std::fs::read(archive).unwrap_or_else(|err| panic!("cannot read: {err}"));
+    let mut req = elysiandb::httpd::Request::new();
+    req.set_request_uri("/api/restore");
+    req.header.set_method("POST");
+    req.header.set_content_type("application/gzip");
+    req.set_body(&data);
+    let mut ctx = elysiandb::httpd::RequestCtx::new();
+    ctx.init(&req, None);
+    elysiandb::transport::http::api::restore_controller(&mut ctx);
+    let body = String::from_utf8_lossy(ctx.response.body_bytes()).into_owned();
+    (ctx.response.status_code(), body)
+}
+
+#[test]
+fn test_a_command_refuses_an_archive_without_the_admin_account() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let archive = archive_without_accounts(dir.path());
+    let data = dir.path().join("data");
+    open_with_accounts(&data);
+    add_account_item("later");
+    storage::close().unwrap_or_else(|err| panic!("cannot close: {err}"));
+    let config = write_config(dir.path(), &data, free_port());
+    let file = archive.to_string_lossy().into_owned();
+
+    let (code, text) = run_binary_with(&config, &["restore", &file], "", "yes\n");
+
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains(MISSING_ADMIN), "{text}");
+    open_with_accounts(&data);
+    assert!(account_item_exists("later"));
+    assert!(!account_item_exists("d1"));
+    storage::close().unwrap_or_else(|err| panic!("cannot close: {err}"));
+
+    let (code, text) = run_binary_with(&config, &["restore", &file], NEW_PASSWORD, "yes\n");
+
+    assert_eq!(code, Some(0), "{text}");
+    assert!(!text.contains(NEW_PASSWORD), "{text}");
+    open_with_accounts(&data);
+    assert!(security::authenticate_user(b"admin", NEW_PASSWORD.as_bytes()).is_some());
+    assert!(security::authenticate_user(b"admin", b"admin").is_none());
+    assert!(account_item_exists("d1"));
+    let _ = storage::close();
+}
+
+#[test]
+fn test_an_archive_of_a_null_admin_account_needs_a_password() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let source = dir.path().join("source");
+    accounts_and_items(&source);
+    let e = storage::engine().expect("the storage engine is not open");
+    e.update(|tx| {
+        tx.put_bytes(
+            security::USER_ENTITY.as_bytes(),
+            security::DEFAULT_ADMIN_USERNAME.as_bytes(),
+            b"null".to_vec(),
+            None,
+        )
+    })
+    .unwrap_or_else(|err| panic!("the write failed: {err}"));
+    drop(e);
+    let (archive, _) = backup::write_file(dir.path(), elysiandb::gocompat::time::Time::now())
+        .unwrap_or_else(|err| panic!("the backup failed: {err}"));
+    storage::close().unwrap_or_else(|err| panic!("cannot close: {err}"));
+    let config = write_config(dir.path(), &dir.path().join("data"), free_port());
+    let file = archive.to_string_lossy().into_owned();
+
+    let (code, text) = run_binary_with(&config, &["restore", &file], "", "yes\n");
+
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains(MISSING_ADMIN), "{text}");
+}
+
+fn stored_accounts() -> Vec<(Vec<u8>, Vec<u8>)> {
+    let e = storage::engine().expect("the storage engine is not open");
+    let mut out = Vec::new();
+    e.snapshot(security::USER_ENTITY.as_bytes())
+        .scan_values(|d, raw| {
+            let raw = raw.unwrap_or_else(|err| panic!("cannot read an account: {err}"));
+            out.push((d.id().into_owned(), raw.to_vec()));
+            true
+        });
+    out
+}
+
+#[test]
+fn test_a_refused_archive_leaves_the_accounts_and_the_key_as_they_were() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let archive = archive_without_accounts(dir.path());
+    let file = archive.to_string_lossy().into_owned();
+
+    for name in ["absent", "unreadable"] {
+        let data = dir.path().join(name);
+        accounts_and_items(&data);
+        if name == "absent" {
+            api::delete_entity_by_id(
+                security::USER_ENTITY.as_bytes(),
+                security::DEFAULT_ADMIN_USERNAME.as_bytes(),
+            );
+        } else {
+            damage_document(security::USER_ENTITY, security::DEFAULT_ADMIN_USERNAME);
+        }
+        let accounts = stored_accounts();
+        let key = std::fs::read(data.join(security::KEY_FILENAME))
+            .unwrap_or_else(|err| panic!("cannot read the key: {err}"));
+        storage::close().unwrap_or_else(|err| panic!("cannot close: {err}"));
+        let config = write_config(dir.path(), &data, free_port());
+
+        let (code, text) = run_binary_with(&config, &["restore", &file], "", "yes\n");
+
+        assert_eq!(code, Some(1), "{name}: {text}");
+        assert!(text.contains(MISSING_ADMIN), "{name}: {text}");
+        assert!(!marker(&data).exists(), "{name}");
+        open_with_accounts(&data);
+        assert_eq!(stored_accounts(), accounts, "{name}");
+        assert!(account_item_exists("d1"), "{name}");
+        assert_eq!(
+            std::fs::read(data.join(security::KEY_FILENAME)).ok(),
+            Some(key),
+            "{name}"
+        );
+        let _ = storage::close();
+    }
+}
+
+#[test]
+fn test_the_api_refuses_an_archive_without_the_admin_account() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let archive = archive_without_accounts(dir.path());
+    let data = dir.path().join("data");
+    open_with_accounts(&data);
+    add_account_item("later");
+
+    let (status, body) = restore_over_http(&archive);
+
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains(MISSING_ADMIN_HTTP), "{body}");
+    assert!(account_item_exists("later"));
+    assert!(!marker(&data).exists());
+    let _ = storage::close();
+}
+
+#[test]
+fn test_without_passwords_an_archive_without_the_admin_account_creates_none() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let archive = archive_without_accounts(dir.path());
+    let _ = storage::close();
+    let mut cfg = Config::default();
+    cfg.store.folder = dir.path().join("data").to_string_lossy().into_owned();
+    cfg.store.shards = 4;
+    globals::set_config(Some(Arc::new(cfg)));
+    storage::load_db();
+    storage::load_json_db();
+
+    let (status, body) = restore_over_http(&archive);
+
+    assert_eq!(status, 200, "{body}");
+    assert!(account_item_exists("d1"));
+    assert!(!security::basic_user_exists(b"admin"));
+    let _ = storage::close();
 }
 
 const UNFINISHED: &str = "the restore did not finish, run it again: ";

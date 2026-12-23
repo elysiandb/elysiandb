@@ -373,6 +373,8 @@ For some requests, there is a `X-Elysian-Cache` header with values : `HIT` or `M
 | `PUT`    | `/api/acl/<user_name>/<entity>`           | Update ACL for username and entity type                     |
 | `PUT`    | `/api/acl/<user_name>/<entity>/default`   | restore default ACL for username and entity type            |
 
+A document that cannot be read has no known owner: only `delete` allows deleting it, `owning_delete` does not.
+
 `DELETE` requests are never redirected: the address must be exact. For example, `DELETE /api/<entity>/`, with a trailing slash, answers `404` and deletes nothing. If your base URL ends with `/`, remove it: `//api/<entity>/<id>` also answers `404`.
 
 When a document is created without an `id`, including a nested sub-entity, the server generates a UUID v7 (RFC 9562, 36 lowercase characters). It starts with its creation time, so generated ids sort roughly by creation date, but that order is not guaranteed, and in an entity that holds older UUID v4 ids, sorting by id interleaves old and new ids.
@@ -456,7 +458,7 @@ A full disk and a failing log disk refuse writes as well (see Degraded cases). D
 
 ### Export and Import
 
-`GET /api/export` returns the documents of every entity type as `{ "<entity>": [ <document>, ... ] }`, hooks (`_elysiandb_core_hook`) included. `POST /api/import` takes the same format. Its body is limited by `api.import.maxBodyMB`, by default the 4 MB of `server.http.maxRequestBodyMB`: a larger dump is answered `400` with the plain-text body `request body too large`, and nothing is written.
+`GET /api/export` returns the documents of every entity type as `{ "<entity>": [ <document>, ... ] }`, hooks (`_elysiandb_core_hook`) included. It also returns the documents of an entity that is missing from the list of entity types, and names it in a `WARN`; an import adds it to the list. `POST /api/import` takes the same format. Its body is limited by `api.import.maxBodyMB`, by default the 4 MB of `server.http.maxRequestBodyMB`: a larger dump is answered `400` with the plain-text body `request body too large`, and nothing is written.
 
 A document stored as `null` is left out of the export. An export started while a restore or an import is running can hold part of the data. Only import a file that was received in full.
 
@@ -554,7 +556,7 @@ From the command line, on a running server, through its address. The password co
 ELYSIANDB_PASSWORD=... elysiandb backup --url http://localhost:8089 --user admin --output /backups
 ```
 
-The command needs no configuration and no access to the data folder. It writes a temporary file in the folder, syncs it, checks it as a restore would (`--no-verify` skips this check), then gives it its final name, so that a file with the final name is always a whole archive.
+The command needs no configuration and no access to the data folder. It writes a temporary file in the folder, syncs it, checks it as a restore would (`--no-verify` skips this check), then gives it its final name, so that a file with the final name is always a whole archive. Before and after the download, the command reads `GET /api/entity/types/name` and warns about the entities that have documents in the archive but are in neither list. Internal collections (`_elysiandb_core_*`) are not checked. A server that does not answer this request can add up to 20 seconds; the command then says that the list was not checked.
 
 From the command line, while ElysianDB is stopped. A command cannot open a data folder that a running server holds:
 
@@ -563,9 +565,9 @@ elysiandb backup --output /backups
 elysiandb restore /backups/elysiandb-backup-20261101T091400Z.tar.gz
 ```
 
-`backup` writes `<folder>/elysiandb-backup-<date>.tar.gz` (the current folder without `--output`) and refuses to overwrite an existing file. `restore` checks the archive, then asks for a typed `yes`; `--force` skips the question. Both use the configuration given with `--config`, before the command: `elysiandb --config elysian.yaml backup`.
+`backup` writes `<folder>/elysiandb-backup-<date>.tar.gz` (the current folder without `--output`) and refuses to overwrite an existing file. `restore` checks the archive, then asks for a typed `yes`; `--force` skips the question. `--skip-unreadable` leaves out the documents that cannot be read (see Documents that cannot be read). `backup` exits with code `0` after a complete archive, `1` when it writes none and `3` after an incomplete one. Both use the configuration given with `--config`, before the command: `elysiandb --config elysian.yaml backup`.
 
-Periodic backups are off by default. With `store.backup.folder` and `store.backup.everyMinutes` set, a running server writes an archive to the folder at that period and keeps the last `store.backup.keep` ones.
+Periodic backups are off by default. With `store.backup.folder` and `store.backup.everyMinutes` set, a running server writes an archive to the folder at that period and keeps the last `store.backup.keep` ones. An archive dated after the one just written, left by a clock that went back, is kept and not counted: a `WARN` gives the number of these archives and the newest one, and you can delete them by hand.
 
 ### Hot backup
 
@@ -585,7 +587,7 @@ The reads go through the disk at a limited rate, at the lowest disk and CPU prio
 
 1. Back up without stopping anything, from another machine or a mounted folder, and check the exit code:
    `ELYSIANDB_PASSWORD=... elysiandb backup --url http://<host>:8089 --user admin --output /backups`
-2. Follow `backup_last_ok` and `backup_age_seconds` in the monitoring.
+2. Follow `backup_last_ok` and `backup_age_seconds` in the monitoring. Alert on `backup_last_ok`: `backup_age_seconds` also restarts after a failed backup.
 3. To restore: stop the clients that write, run `curl -b cookies --data-binary @<archive> http://<host>:8089/api/restore`, log in again with the accounts of the archive, then restart the clients. On a stopped instance, or for the fastest restore of a large archive, use `elysiandb restore <archive> --force`.
 4. Space for a restore: the compressed size of the archive in the data folder for `POST /api/restore`, plus the restored data. The replaced data is given back by compaction after the restore.
 
@@ -595,14 +597,15 @@ The date is UTC, in ISO 8601 basic format (`20261101T091400Z`), so names are val
 
 ```
 manifest.json            format, format version, ElysianDB version, created_at, engine,
-                         documents per entity, schemas, KV key count, SHA-256 of every file
+                         documents per entity, schemas, KV key count, SHA-256 of every file,
+                         and `skipped` in incomplete archives only
 security/users.key       the key that verifies password hashes
 schemas/<entity>.json    every schema, manual or inferred
 entities/<entity>.jsonl  one document per line, in list order
 kv/keys.jsonl            {"key", "value", "encoding", "expires_at"} for every KV key
 ```
 
-Entity names are escaped in paths: characters other than letters, digits, `_`, `-` and `.` become `%XX`. A KV value that is not valid UTF-8 is stored in base64, with `"encoding": "base64"`. `expires_at` is a Unix timestamp, absent for keys without TTL. Keys under `api:entity:`, which hold the REST API indexes, are rebuilt from the documents instead of being saved. Sessions are not saved.
+Entity names are escaped in paths: characters other than letters, digits, `_`, `-` and `.` become `%XX`. A KV value that is not valid UTF-8 is stored in base64, with `"encoding": "base64"`. A KV key that is not valid UTF-8 cannot be saved: the backup fails and gives their number, see [KV keys that block a backup](#kv-keys-that-block-a-backup). An archive that holds an empty KV key or an entity with an empty name needs ElysianDB 0.5.0 or later to be restored: an older version refuses it before it changes anything. Other archives are not affected by this. Update `elysiandb backup --url` together with the server, or it refuses such an archive. `expires_at` is a Unix timestamp, absent for keys without TTL. Keys under `api:entity:`, which hold the REST API indexes, are rebuilt from the documents instead of being saved. Sessions are not saved.
 
 Two backups of the same data hold the same files; only `created_at` in the manifest differs.
 
@@ -613,6 +616,8 @@ Two backups of the same data hold the same files; only `created_at` in the manif
 * The order is: `users.key`, then schemas, then documents, then KV keys. Keys that have already expired are skipped; the others keep their expiration date.
 * Documents are written as they are stored in the archive, without schema validation: the checksums guarantee that they are the documents of the backup.
 * Every session ends, the session that ran the restore included. Log in again with the accounts and passwords of the backup: the previous `admin` is replaced by the one in the archive.
+* After `POST /api/restore`, check that you can log in as `admin` before you restart ElysianDB. If you cannot, see [Missing or damaged admin account](#missing-or-damaged-admin-account).
+* In `basic` and `user` modes, an archive without an `admin` account is refused before anything is changed, unless `ELYSIANDB_ADMIN_PASSWORD` holds a password of at least 8 characters: the `admin` account is then created with it. `POST /api/restore` reads the variable of the running server, so restart the server after setting it. In the other modes, the restore creates no account.
 * The answer reports what was restored:
 
 ```json
@@ -622,6 +627,52 @@ Two backups of the same data hold the same files; only `created_at` in the manif
 If the data cannot be written once the restore has started (a full disk), the answer is `500` and the instance is left partly restored: run the restore again. If `users.key` cannot be written, no document is changed and the answer is `500`: remove the cause and run the restore again. If your login is then refused, stop the server and run `elysiandb restore <file>`. A restore stopped by a crash leaves a mark in the data folder, and a panic during a restore stops the process with the same mark. Until `elysiandb restore` completes, every command that opens the storage, the server included, refuses to run: it logs the `ERROR` `` a restore was interrupted, run `elysiandb restore` again before starting `` and exits with code 1. `elysiandb help` and `elysiandb backup --url` still run. A `POST /api/restore` that failed can be run again while the server runs; after a restart, only `elysiandb restore <file>` repairs the data, so keep the archive as a file.
 
 Stop the clients that write to ElysianDB during a restore: their writes would be lost or mixed with the restored data.
+
+### Documents that cannot be read
+
+A backup fails when a stored document cannot be read or is no longer a JSON object, and writes no archive. It names every such document in the log with its entity and its id, never its content, after reading everything. `GET /api/backup` closes the connection before any data of the archive is sent: `curl` reports an error and can leave a partial file, delete it. It can also answer `500` `{"error":"unable to create the backup"}` before anything is sent.
+
+An inferred schema nested too deep to be read does not fail the backup: it is left out with a `WARN`, and a later write builds it again. A manual schema in that state fails the backup.
+
+A document is also unreadable when its part of the log is cut or missing, or when the disk refuses to read it. Any other error, such as a denied permission, stops the backup. When the disk returns a read error, the backup stops at that document without reading further, unless `--skip-unreadable` is used.
+
+A document stored as `null` is not one of them: it counts as absent, the backup leaves it out, names it in a `WARN` and stays complete. To end the warning, send the complete document again with `POST /api/<entity>` and the same id. An access rule stored as `null` is the exception: it counts as a document that cannot be read, so that a restore never gives more rights than before.
+
+A backup also saves the documents of an entity that is missing from the list of entity types, and names it in a `WARN`; a restore adds the entity to the list.
+
+A backup also fails when an entity name is not valid UTF-8, and `--skip-unreadable` leaves that entity out. An entity with such a name, no documents and a manual schema does not make it fail: the backup leaves it out, names it in a `WARN` and stays complete. It fails when `users.key` is missing or empty while accounts exist: no new key is created.
+
+The log shows such a name with its bytes escaped, for example `"a\xffb"`. `DELETE /api/<entity>` removes the entity and all its documents; the name must be sent as raw bytes, not percent-encoded. `elysiandb backup` prints the command for each name. On a running server, with `\377` standing for the byte `ff`:
+
+```bash
+curl -b cookies -X DELETE --request-target "/api/$(printf 'a\377b')" "http://localhost:8089"
+```
+
+Delete the document with `DELETE /api/<entity>/<id>`, or replace it with a complete `POST /api/<entity>` with the same id. The document then belongs to the user who sent the request. Delete all the documents that cannot be read of an entity one after the other, preferably in a single transaction: each deletion can make the indexes of the entity rebuild. For the internal entities: create the user again, reset the ACL with `PUT /api/acl/<user_name>/<entity>/default`, delete the hook, or send the schema again with `PUT /api/<entity>/schema`, which makes it manual. If a data page is damaged and the write is answered `500`, restore a backup.
+
+A single unreadable document prevents any new index on its entity. Queries still work, but they read every document, until you delete or replace the unreadable one.
+
+`elysiandb backup --skip-unreadable`, on a stopped instance only, leaves these documents out. The archive is named `elysiandb-backup-<date>-incomplete.tar.gz`, has format version 2 and lists the number of documents missing per entity in `skipped`. The exit code is `3`. Older versions and `POST /api/restore` refuse it. `elysiandb restore` says what is missing, shows the first ids and asks to type `incomplete`; `--force` is refused. Restore an incomplete archive into a new data folder, and keep the old folder and the archive: what is left of the missing documents is only in the old folder. Incomplete archives are never removed automatically, and `store.backup.keep` does not count them.
+
+A skipped account has no access. If you create it again and its permissions were skipped too, it gets the default permissions of its role (an admin gets every permission), and it owns the documents stored under its name. Set its permissions before you give out its password.
+
+`--skip-unreadable` reads each document once, tries again twice after a disk error, and no longer does so after 20 errors. `skipped` lists up to 1,000 ids per entity, within 64 KB per entity and 8 MB in all; `ids_truncated` says that a list is cut, while `documents` stays exact. Ids that are not valid UTF-8 are in `ids_percent_encoded`. The output folder needs room for the uncompressed documents plus the archive. An interrupted command can leave a `.elysiandb-backup-parts-*` folder there, which holds your data: delete it.
+
+If the disk returns errors, first copy the data folder to a healthy disk with a recovery tool and run the command on the copy, because opening a data folder writes to it. Write the archive to another disk. When many documents are lost, restore the incomplete archive into a new data folder instead of deleting them one by one. When a nested document is lost, repair it before its parent.
+
+A document whose own id is missing or different is saved under the id it is stored with, and a `WARN` names it.
+
+### KV keys that block a backup
+
+A backup fails when a KV key is not valid UTF-8, and gives the number of such keys.
+
+1. List their names, on a stopped instance only: `elysiandb backup --show-keys`. It writes no archive: it prints the names of the KV keys that cannot be saved, encoded for an address, and exits with an error. These names can contain secrets: protect this output.
+2. Delete them. Start the server and send, with an administrator account, `DELETE /kv/` followed by the printed name. For a key printed as `%FFabc`, that is `DELETE /kv/%FFabc`. `GET` on the same path shows the value as text; to keep an exact copy, stop the server and copy the data folder. A name too long for the request line needs a larger `server.http.max_header_kb`.
+3. A name that holds `*` or `?` gets no address, because such a name is deleted by pattern. Never send `%2A` alone: `DELETE /kv/%2A` deletes every key. To delete such a key:
+    1. Stop ElysianDB, copy the data folder and start it again.
+    2. Write the name in its protected form: `%5C` before each `*` and each `\`, and `%XX` for every byte that is not a letter or a digit. The key made of `a*` and the byte `F6` is `a%5C%2A%F6`, and the key made of `a?` and the byte `F6` is `a%3F%F6`.
+    3. Send `GET /kv/<protected form>`: it shows the keys that will be deleted. The search by pattern ignores case and reads every byte that is not UTF-8 as the same character: the keys that differ from the name only in that way are deleted too, so expect them in this answer. Keep this answer: you need the other keys and their values in the next step.
+    4. If `GET` answers an error, or shows a key you did not expect, do not send `DELETE`. Without `%5C`, `DELETE /kv/a%2A%F6` can delete every key that starts with `a` and ends with such a byte, and `DELETE /kv/a%2A` deletes every key that starts with `a`. If the answer shows only the keys you expect, send `DELETE /kv/<protected form>`, for instance `DELETE /kv/a%5C%2A%F6` or `DELETE /kv/a%3F%F6`, then write these other keys again with `PUT /kv/<name>`. `PUT` takes the name as it is and does not decode `%XX`, so use a client that sends the name unencoded, such as `curl --globoff`. A name that holds `/`, `?`, `#`, a space or a control character, or a value that is not valid UTF-8, cannot be written again this way: keep the copy of the data folder. `GET` does not show an expiry: add `?ttl=<seconds>` for a key that must expire.
 
 ### Security
 
@@ -635,7 +686,7 @@ The manifest records the engine and the ElysianDB version. The format version le
 
 `GET /api/backup` and `POST /api/restore` have no size limit and do not follow the 4 MB (`server.http.maxRequestBodyMB`) and 3-second limits of the other routes. `POST /api/restore` stops when the client sends nothing for 5 minutes. It writes the archive received to a temporary file in the data folder, checks it, and only then replaces the data, so a bad archive leaves the data as it was; such files left by a crash are removed at the next start.
 
-Other routes keep their limits. On a stopped instance, `elysiandb backup` reads the data folder directly, and needs no temporary folder.
+Other routes keep their limits. On a stopped instance, `elysiandb backup` reads the data folder directly, and needs no temporary folder unless `--skip-unreadable` is used.
 
 `GET /api/backup` and `POST /api/restore` take precedence over the generic routes: an entity named `backup` cannot be listed, and documents cannot be created in an entity named `restore`, as with `export`, `import` and `query`.
 
@@ -653,7 +704,7 @@ At the first start on a 0.2.4 data folder (`elysiandb.json`, `elysiandbjson.json
 4. it reads the result back and compares every document, KV key and expiration date; any difference stops the start and leaves the folder untouched;
 5. it switches to the new files, moves the 0.2.4 files to `legacy-0.2.4/` (they are never deleted), and logs `storage migrated` with the counts.
 
-`users.key` and `sessions.json` keep their place and format. Backup archives keep format v1: archives of 0.2.4 restore on this version, and archives of this version restore on 0.2.4.
+`users.key` and `sessions.json` keep their place and format. Complete archives keep format v1: archives of 0.2.4 restore on this version, and archives of this version restore on 0.2.4, except one that holds an empty KV key or an entity with an empty name, which needs 0.5.0 or later.
 
 The first start announces the migration and its estimated duration in the logs, and refuses to start if the disk does not have the space the first step asks for. An interruption at any step leaves the 0.2.4 files in place, and the next start finishes the job.
 
@@ -805,7 +856,7 @@ Every batch of the log has a checksum and its position, every page has a checksu
 * a record of a type this version does not know stops the start with `unknown record type <n>`: nothing in the log is changed, start the version that wrote it, or restore a backup into an empty folder. `elysiandb repair-log` refuses it too, with exit code `1`. Only the part of the log that the start replays is checked;
 * a partly written page or an interrupted checkpoint is never read as valid: the start falls back on the previous complete checkpoint, or on the log.
 
-Limits to know: the documents in the log are checked at the replay, not at each read, so a disk that corrupts data at rest after the checkpoint is not noticed until the data is copied elsewhere. A corrupt page is detected when it is read: the request fails with `500` and an `ERROR` is logged, and only a restore repairs it. `fsync` relies on the disk honouring its flushes: a controller with a volatile write cache without battery can lose data whatever the software does.
+Limits to know: the documents in the log are checked at the replay, not at each read, so a disk that corrupts data at rest after the checkpoint is not noticed until the data is copied elsewhere. A corrupt page is detected when it is read: the request fails with `500` and an `ERROR` is logged, and only a restore repairs it. A backup notices a damaged document only when it is no longer a JSON object. `fsync` relies on the disk honouring its flushes: a controller with a volatile write cache without battery can lose data whatever the software does.
 
 These guarantees are tested by cutting the process and the power at every write, sync and rename of a mixed workload with a simulated file system that loses what was not synced, and by killing the real server under load.
 
@@ -900,7 +951,7 @@ Before it asks, the command replays the whole log without the batches to skip, a
 
 Once the log replays, both commands read every data page that the next start uses, without writing anything, which can take time on a large folder. A page that cannot be read is named by its entity, its kind (`documents`, `ids` or `index`) and its place in `pages/`, never by its content. `--check` then exits with code `1`. `--lsn` refuses with code `4` when the server would stop at the start anyway, on a damaged page of documents without `store.memory.limitMB`, and when the server can stop at the start, on any damaged page of the accounts, ACLs, hooks or schemas. Otherwise it warns before it asks: the server starts, and answers `500` to the requests that read the page, and the page cleaning of each checkpoint can fail with an `ERROR` `a background task failed, it will run again`, so the space of old pages is not given back. The documents themselves are in the log, and are not read by this check. An index that the replay cannot bring up to date is rebuilt from the documents when a request needs it, and its old pages are not checked.
 
-Skipping a batch does not repair a page. Keep a copy of the data folder first. When only pages of `ids` or `index` are damaged, outside the accounts, ACLs, hooks and schemas, no document is lost: make a backup with `elysiandb backup`, then restore it, which rebuilds these pages. Before restoring it, check that each entity has as many documents in the backup as in the database: the `documents` of each entity in the `manifest.json` of the archive, and `GET /api/<entity>/count` on the server started on the damaged folder. Count with an account that can read every document, and write nothing between the two counts. This does not cover the accounts and the ACLs, which have no count. Otherwise, restore a backup made before the damage. After the restore, every session ends, and the indexes are built again as requests use them, so the first requests can be slower.
+Skipping a batch does not repair a page. Keep a copy of the data folder first. When only pages of `ids` or `index` are damaged, outside the accounts, ACLs, hooks and schemas, no document is lost: make a backup with `elysiandb backup`, then restore it, which rebuilds these pages. The backup fails if a document cannot be read. Otherwise, restore a backup made before the damage. After the restore, every session ends, and the indexes are built again as requests use them, so the first requests can be slower.
 
 If the root page of a tree is damaged, the data folder cannot be opened: the server does not start, and `--check` and `--lsn` exit with code `1` without changing anything. Keep a copy of the data folder, and restore a backup made before the damage into an empty folder.
 
@@ -1690,7 +1741,7 @@ Using `includes=all` expands all linked entities recursively.
 ## Authentication
 
 ElysianDB supports optional authentication to protect all REST, KV and TCP endpoints. Three modes are available: `basic`, `user` and `token`.
-When you boot Elysiandb, a default user (username: "admin", password: "admin") is created if it does not exist.
+When you boot ElysianDB on a data folder that has no account, a default user (username: "admin", password: "admin") is created.
 
 ### Default admin password
 
@@ -1701,6 +1752,12 @@ To log in remotely, change the password first, from the Admin UI opened on the m
 ```bash
 ELYSIANDB_ADMIN_PASSWORD='a-long-password' elysiandb --config elysian.yaml
 ```
+
+### Missing or damaged admin account
+
+If accounts exist but `admin` is missing, for example after damage or a restore, ElysianDB does not create it again by itself. With `basic` or `user` authentication, it refuses to start: restore a backup, or start once with `ELYSIANDB_ADMIN_PASSWORD` set to at least 8 characters. The other accounts keep their passwords and permissions. When accounts exist, `admin` is missing, `ELYSIANDB_ADMIN_PASSWORD` is set and ElysianDB cannot write the `admin` account, for example because the disk fails, it does not start. Once `admin` is created again, remove `ELYSIANDB_ADMIN_PASSWORD`.
+
+If the `admin` account is damaged, or if the accounts cannot be read, ElysianDB does not create it again by itself, even with `ELYSIANDB_ADMIN_PASSWORD`. With `basic` or `user` authentication, it logs an `ERROR` and refuses to start, and `create-user`, `delete-user` and `export-legacy` refuse to run. In the other modes, it logs the error and starts. Stop ElysianDB and copy the data folder first. If the account is damaged, run `elysiandb change-password` for `admin`: the account is written again with the new password, its role is `admin` and its sessions are closed. `change-password` needs `basic` or `user` authentication: in the other modes, switch to one of them first. With Docker, stop and remove the container, run `docker run --rm -it -v elysian-data:/data -v "$(pwd)/elysian.yaml:/app/elysian.yaml:ro" taymour/elysiandb:latest change-password`, then start the server again. If the accounts cannot be read, `change-password` refuses to run too: check the disk and the permissions of the data folder and try again. If it still fails, restore a backup with `elysiandb restore <file>`. With `basic` or `user` authentication, a restore of an archive whose `admin` account has no password or no role completes and logs the same `ERROR`: set a new password for `admin` as above.
 
 ### Configuration
 
@@ -2170,6 +2227,8 @@ In `user` mode, ElysianDB sets this field to the current user when a document is
 
   * allowed if `delete`
   * otherwise allowed only if `owning_delete` and ownership matches
+
+A document that cannot be read has no known owner: only `delete` allows deleting it, `owning_delete` does not.
 
 For list queries, results are automatically filtered to only include readable documents.
 
@@ -3054,7 +3113,7 @@ Writes a full backup archive (see Backup and Restore).
 elysiandb backup --output /backups
 ```
 
-The archive is written to `<folder>/elysiandb-backup-<UTC date>.tar.gz`, in the current folder without `--output`. Run it while ElysianDB is stopped, or use `GET /api/backup` on a running instance. The archive holds `users.key` and the password hashes: store it like the data folder.
+The archive is written to `<folder>/elysiandb-backup-<UTC date>.tar.gz`, in the current folder without `--output`. Run it while ElysianDB is stopped, or use `GET /api/backup` on a running instance. The archive holds `users.key` and the password hashes: store it like the data folder. `--skip-unreadable` leaves out the documents that cannot be read (see Documents that cannot be read). The exit code is `0` after a complete archive, `1` when none is written and `3` after an incomplete one.
 
 ---
 
@@ -3097,6 +3156,8 @@ elysiandb export-legacy --output /tmp/elysiandb-0.2.4
 ```
 
 The folder must be empty or not exist. It receives `elysiandb.json`, `elysiandbjson.json`, `elysiandb.expiration.json`, `users.key` and `sessions.json`. Run it while ElysianDB is stopped.
+
+A 0.2.4 data folder cannot hold a KV key that is not valid UTF-8: its invalid bytes are replaced, and the command gives the number of such keys. When two keys would get the same name, nothing is exported and the command gives the number of such pairs. `elysiandb backup --show-keys` prints the names of these keys, see [KV keys that block a backup](#kv-keys-that-block-a-backup). Two documents that would get the same name stop the export too, and the error names both. A document stored as `null` is left out, with a `WARN`.
 
 ---
 

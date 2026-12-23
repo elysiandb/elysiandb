@@ -642,8 +642,13 @@ fn test_ending_every_session_removes_the_file() {
 #[test]
 fn test_a_restore_ends_every_session() {
     let store = setup();
-    if let Err(err) = security::init_admin_user_if_not_exists() {
-        panic!("cannot create the default admin: {err}");
+    let admin = BasicUser {
+        username: security::DEFAULT_ADMIN_USERNAME.as_bytes().to_vec(),
+        password: PASSWORD.as_bytes().to_vec(),
+        role: Role::admin(),
+    };
+    if let Err(err) = security::create_basic_user(&admin) {
+        panic!("cannot create the admin: {err}");
     }
     let old = open_session(USERNAME);
     let mut archive = Vec::new();

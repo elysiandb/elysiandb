@@ -112,7 +112,7 @@ fn put_expired(key: &str) {
 fn stored(key: &str) -> Option<(Vec<u8>, i64)> {
     engine()
         .kv_get(key.as_bytes())
-        .map(|(value, expires_at)| (value.unwrap_or_default(), expires_at))
+        .map(|(value, expires_at)| (value.ok().flatten().unwrap_or_default(), expires_at))
 }
 
 fn http(method: &str, uri: &str, body: &[u8]) -> (u16, String) {

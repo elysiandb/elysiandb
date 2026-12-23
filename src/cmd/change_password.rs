@@ -59,7 +59,7 @@ pub fn change_password() {
         return;
     }
 
-    if let Err(err) = security::change_user_password(&username, &password) {
+    if let Err(err) = security::change_password_offline(&username, &password) {
         failed_to_update(&err);
         return;
     }

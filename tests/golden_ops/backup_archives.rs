@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
+use std::path::Path;
 use std::sync::Arc;
 
 use std::io::Read;
@@ -11,6 +12,7 @@ use std::time::Duration;
 use elysiandb::archive::{gzip, tar};
 use elysiandb::backup::{self, ArchiveError, Report};
 use elysiandb::configuration::Config;
+use elysiandb::crypto::sha256;
 use elysiandb::globals;
 use elysiandb::gocompat::base64;
 use elysiandb::gocompat::json::{self, Value};
@@ -30,7 +32,7 @@ use super::tempdir::TempDir;
 const EXPECTED_ROWS: usize = 87;
 const ARCHIVE_LAYER_ROWS: usize = 7;
 const JSON_ROWS: usize = 16;
-const ACCEPTED_ROWS: usize = 11;
+const ACCEPTED_ROWS: usize = 12;
 const BACKUP_ROWS: usize = 80;
 const RESTORE_ROWS: usize = 19;
 const REBACKUP_ROWS: usize = 8;
@@ -217,9 +219,29 @@ pub(super) fn normalized(tar: &[u8]) -> Vec<u8> {
     out
 }
 
+const CHANGED_SINCE_GO: [(&str, Option<&str>); 4] = [
+    (
+        "invalid/entity-entry-empty-name.tar.gz",
+        Some("invalid backup archive: no checksum for entities/.jsonl"),
+    ),
+    ("invalid/kv-empty-key.tar.gz", None),
+    (
+        "invalid/kv-api-key.tar.gz",
+        Some("invalid backup archive: kv/keys.jsonl, entry 1: invalid key"),
+    ),
+    (
+        "invalid/kv-duplicate-key.tar.gz",
+        Some("invalid backup archive: kv/keys.jsonl, entry 2: duplicate key"),
+    ),
+];
+
 pub(super) fn expected_reason(row: &Value, data: &[u8]) -> Option<String> {
     let reason = row.get("reason").and_then(Value::as_str)?;
     let file = str_field(row, "file");
+
+    if let Some((_, now)) = CHANGED_SINCE_GO.iter().find(|(f, _)| *f == file) {
+        return now.map(str::to_string);
+    }
 
     if reason.contains(GO_GZIP) || reason.contains(GO_TAR) {
         let detail = expected_detail(row, data, reason);
@@ -385,20 +407,16 @@ fn go_archives_restore_like_go_and_back_up_again_like_go() {
 const SAME_AS_GO: [(&str, &str); 1] = [("seed/seed.tar.gz", "seed-only/backup.tar")];
 
 const KV_AND_MANIFEST: &[&str] = &["kv/keys.jsonl", "manifest.json"];
-const NEW_ADMIN: &[&str] = &[
-    "entities/_elysiandb_core_user.jsonl",
-    "manifest.json",
-    "schemas/_elysiandb_core_user.json",
-];
+const NO_ADMIN_SINCE_GO: &[&str] = &[];
 
 const REBACKUP_DIFFERENCES: [(&str, &[&str]); 7] = [
     ("seed/seed.tar.gz", KV_AND_MANIFEST),
     ("api/periodic.tar.gz", KV_AND_MANIFEST),
     ("api/hot.tar.gz", KV_AND_MANIFEST),
     ("api/backup.tar.gz", KV_AND_MANIFEST),
-    ("valid/gzip-trailer-missing.tar.gz", NEW_ADMIN),
-    ("valid/gzip-bad-crc.tar.gz", NEW_ADMIN),
-    ("valid/gzip-bad-size.tar.gz", NEW_ADMIN),
+    ("valid/gzip-trailer-missing.tar.gz", NO_ADMIN_SINCE_GO),
+    ("valid/gzip-bad-crc.tar.gz", NO_ADMIN_SINCE_GO),
+    ("valid/gzip-bad-size.tar.gz", NO_ADMIN_SINCE_GO),
 ];
 
 fn expected_keys(file: &str, go: &[u8]) -> Option<Vec<u8>> {
@@ -605,6 +623,19 @@ fn served_name(name: &str) -> String {
     format!("{}<STAMP>{}", &name[..stamp], &name[stamp + end..])
 }
 
+fn replace_the_binary_key(folder: &Path) {
+    let value = storage::get_by_key(BINARY_KEY).expect("the binary key of the recipe");
+    let refused = folder.join("refused");
+    std::fs::create_dir(&refused).expect("refused");
+    let err = backup::write_file(&refused, Time::now().utc()).expect_err("the backup was written");
+    assert!(
+        err.to_string().starts_with("1 KV key is not valid UTF-8"),
+        "{err}"
+    );
+    storage::delete_by_key(BINARY_KEY);
+    storage::put_key_value(b"bad~key", &value).expect("the text key");
+}
+
 fn replay(dataset: &str, steps: &[&Value]) -> Vec<(String, Vec<u8>)> {
     let store = open_store();
     elysiandb::security::register();
@@ -612,6 +643,9 @@ fn replay(dataset: &str, steps: &[&Value]) -> Vec<(String, Vec<u8>)> {
     routing::register_routes(&mut router);
     for step in steps {
         run_step(dataset, &router, step);
+    }
+    if dataset == BINARY_KEY_DATASET {
+        replace_the_binary_key(store.path());
     }
 
     let mut built = Vec::new();
@@ -650,6 +684,51 @@ fn replay(dataset: &str, steps: &[&Value]) -> Vec<(String, Vec<u8>)> {
     built
 }
 
+const BINARY_KEY_DATASET: &str = "api";
+const BINARY_KEY: &[u8] = b"bad\xffkey";
+const GO_KEY_LINE: &str = r#"{"key":"bad\ufffdkey","value":"v"}"#;
+const TEXT_KEY_LINE: &str = r#"{"key":"bad~key","value":"v"}"#;
+
+fn hex_of(data: &[u8]) -> String {
+    sha256::sum256(data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn with_the_text_key(tar: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut sums = None;
+    let mut off = 0;
+    while off + 512 <= tar.len() && tar[off..off + 512].iter().any(|&c| c != 0) {
+        let mut header = tar[off..off + 512].to_vec();
+        let size = octal(&header[124..136]);
+        let mut data = tar[off + 512..off + 512 + size].to_vec();
+        if header.starts_with(b"kv/keys.jsonl\0") {
+            let text = String::from_utf8(data.clone()).expect("the Go keys");
+            assert_eq!(text.matches(GO_KEY_LINE).count(), 1);
+            let changed = text.replace(GO_KEY_LINE, TEXT_KEY_LINE).into_bytes();
+            sums = Some((hex_of(&data), hex_of(&changed)));
+            data = changed;
+            header[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+        }
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&data);
+        out.resize(out.len() + (512 - data.len() % 512) % 512, 0);
+        off += 512 + size.div_ceil(512) * 512;
+    }
+    out.extend_from_slice(&tar[off..]);
+
+    let (before, after) = sums.expect("no key file in the Go archive");
+    let at = out
+        .windows(before.len())
+        .position(|w| w == before.as_bytes())
+        .expect("no checksum of the key file in the Go manifest");
+    out[at..at + after.len()].copy_from_slice(after.as_bytes());
+
+    out
+}
+
 #[test]
 fn recipe_data_sets_rebuild_the_tar_of_go() {
     let recipe = read_jsonl("ops/archives/recipe.jsonl");
@@ -669,10 +748,15 @@ fn recipe_data_sets_rebuild_the_tar_of_go() {
 
         let go = go_tars_of(dataset);
         assert!(!go.is_empty(), "{dataset}");
-        let reference = normalized(&go[0].1);
+        let written_by_go = normalized(&go[0].1);
         for (kind, tar) in &go {
-            assert!(normalized(tar) == reference, "{dataset}/{kind}");
+            assert!(normalized(tar) == written_by_go, "{dataset}/{kind}");
         }
+        let reference = if *dataset == BINARY_KEY_DATASET {
+            normalized(&with_the_text_key(&go[0].1))
+        } else {
+            written_by_go
+        };
 
         for (kind, gz) in replay(dataset, rows) {
             let tar = gunzip(&gz).unwrap_or_else(|e| panic!("{dataset}/{kind}: {e}"));

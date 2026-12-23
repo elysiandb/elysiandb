@@ -1,13 +1,18 @@
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
 
-use crate::backup;
+use crate::api;
+use crate::backup::{self, ArchiveError, Manifest};
 use crate::durable::{self, Fs, FsError, filepath};
 use crate::gocompat::errors::{self, BoxError};
-use crate::gocompat::json::{append_string, quote_text};
+use crate::gocompat::json::{self, Map, Value, append_string, quote_text};
+use crate::gocompat::strconv::quote;
 use crate::gocompat::strings::trim_space;
 use crate::gocompat::time::Time;
 use crate::httpd::parse_media_type;
@@ -18,6 +23,13 @@ use super::http_client::{Client, Request};
 pub const REMOTE_PASSWORD_ENV: &str = "ELYSIANDB_PASSWORD";
 
 const COPY_BUFFER: usize = 32 << 10;
+
+const TYPES_PATH: &str = "/api/entity/types/name";
+const TYPES_WAIT: Duration = Duration::from_secs(10);
+const TYPES_LIMIT: u64 = 16 << 20;
+const SHOWN_ENTITIES: usize = 10;
+const TYPES_NOT_READ: &str =
+    "Warning: the list of entity types could not be read, so it was not checked.";
 
 pub(crate) struct RemoteBackup {
     url: Vec<u8>,
@@ -85,6 +97,11 @@ pub(crate) fn parse_remote_args<S: AsRef<[u8]>>(args: &[S]) -> Result<RemoteBack
             b"--token" | b"-token" => r.token = value(arg, &mut i)?,
             b"--output" | b"-output" | b"-o" => r.output = value(arg, &mut i)?,
             b"--no-verify" => r.verify = false,
+            b"--skip-unreadable" | b"-skip-unreadable" => {
+                return Err(errors::new(
+                    "--skip-unreadable reads the data folder, it cannot be used with --url",
+                ));
+            }
             _ => {
                 return Err(errors::new(format!(
                     "unknown argument {}, usage: elysiandb backup [--output <folder>] [--url <address> [--user <name>] [--token <token>] [--no-verify]]",
@@ -117,6 +134,8 @@ fn url_of(base: &[u8], path: &str) -> Vec<u8> {
     url
 }
 
+const SEE_SERVER_LOG: &str = "; the server log gives the reason";
+
 struct RemoveOnDrop(PathBuf);
 
 impl Drop for RemoveOnDrop {
@@ -125,8 +144,63 @@ impl Drop for RemoveOnDrop {
     }
 }
 
+fn read_entity_types(client: &mut Client, req: Request) -> Option<HashSet<Vec<u8>>> {
+    let mut resp = client.send(req).ok()?;
+    if resp.status_code != 200 {
+        return None;
+    }
+
+    let mut body = Vec::new();
+    (&mut resp.body)
+        .take(TYPES_LIMIT)
+        .read_to_end(&mut body)
+        .ok()?;
+    let mut answer: Option<Map> = None;
+    json::unmarshal(&body, &mut answer).ok()?;
+    match answer?.get("entities")? {
+        Value::Array(names) => names
+            .iter()
+            .map(|name| match name {
+                Value::String(name) => Some(name.as_bytes().to_vec()),
+                _ => None,
+            })
+            .collect(),
+        Value::Null => Some(HashSet::new()),
+        _ => None,
+    }
+}
+
+fn unlisted_warning(
+    manifest: &Manifest,
+    before: &HashSet<Vec<u8>>,
+    after: &HashSet<Vec<u8>>,
+) -> Option<String> {
+    let names: Vec<String> = manifest
+        .entities
+        .iter()
+        .filter(|e| e.documents > 0)
+        .map(|e| e.name.as_bytes())
+        .filter(|name| {
+            !api::is_core_entity_type(name) && !before.contains(*name) && !after.contains(*name)
+        })
+        .map(quote)
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+
+    let mut shown = names[..names.len().min(SHOWN_ENTITIES)].join(", ");
+    if names.len() > SHOWN_ENTITIES {
+        shown.push_str(&format!(" and {} more", names.len() - SHOWN_ENTITIES));
+    }
+
+    Some(format!(
+        "Warning: these entities may be missing from the list of entity types but still have documents. They are in the archive: {shown}. The server log gives the details."
+    ))
+}
+
 impl RemoteBackup {
-    pub(crate) fn run(mut self) -> Result<PathBuf, BoxError> {
+    pub(crate) fn run(mut self) -> Result<(PathBuf, Option<String>), BoxError> {
         let mut client = Client::new();
         let mut end = self.url.len();
         while end > 0 && self.url[end - 1] == b'/' {
@@ -171,18 +245,18 @@ impl RemoteBackup {
             }
         }
 
-        let mut req = Request::new("GET", url_of(&base, "/api/backup"));
-        if basic {
-            req.set_basic_auth(&self.user, &self.password);
-        }
+        let listed = self.entity_types(&client, &base, basic);
 
-        if !self.token.is_empty() {
-            let mut bearer = b"Bearer ".to_vec();
-            bearer.extend_from_slice(&self.token);
-            req.set_header("Authorization", bearer);
-        }
+        let req = self.authorized(&base, "/api/backup", basic);
 
-        let mut resp = client.send(req)?;
+        let mut resp = client.send(req).map_err(|err| {
+            let text = err.to_string();
+            if text.ends_with(": connection closed by the server") {
+                errors::new(format!("{text}{SEE_SERVER_LOG}"))
+            } else {
+                BoxError::from(err)
+            }
+        })?;
 
         if resp.status_code != 200 {
             let mut detail = Vec::new();
@@ -225,7 +299,14 @@ impl RemoteBackup {
                 Ok(n) => n,
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) => {
-                    return Err(errors::new(format!("the backup was interrupted: {e}")));
+                    let hint = if e.kind() == ErrorKind::UnexpectedEof {
+                        SEE_SERVER_LOG
+                    } else {
+                        ""
+                    };
+                    return Err(errors::new(format!(
+                        "the backup was interrupted: {e}{hint}"
+                    )));
                 }
             };
             if let Err(e) = tmp.write_all(&buf[..n]) {
@@ -238,10 +319,18 @@ impl RemoteBackup {
         tmp.sync_all()
             .map_err(|e| FsError::new("sync", &tmp_path, e))?;
 
+        let mut manifest = None;
         if self.verify {
             tmp.seek(SeekFrom::Start(0))
                 .map_err(|e| FsError::new("seek", &tmp_path, e))?;
-            backup::verify(&mut tmp)?;
+            manifest = Some(backup::verify_written(&mut tmp).map_err(|err| {
+                match err.downcast_ref::<ArchiveError>() {
+                    Some(found) if found.over_reference_limits => errors::new(format!(
+                        "{err}. With --no-verify the archive is saved as it is, but this version of ElysianDB cannot restore it"
+                    )),
+                    _ => err,
+                }
+            })?);
         }
 
         backup::close_file(tmp, &tmp_path)?;
@@ -250,7 +339,49 @@ impl RemoteBackup {
 
         durable::OS.sync_dir(output)?;
 
-        Ok(path)
+        let manifest = manifest.or_else(|| {
+            let file = fs::File::open(&path).ok()?;
+            backup::read_manifest(file).ok()
+        });
+        let warning = manifest.and_then(|manifest| {
+            let now = listed
+                .as_ref()
+                .and_then(|_| self.entity_types(&client, &base, basic));
+            match (listed, now) {
+                (Some(before), Some(after)) => unlisted_warning(&manifest, &before, &after),
+                _ => Some(TYPES_NOT_READ.to_string()),
+            }
+        });
+
+        Ok((path, warning))
+    }
+
+    fn authorized(&self, base: &[u8], path: &str, basic: bool) -> Request {
+        let mut req = Request::new("GET", url_of(base, path));
+        if basic {
+            req.set_basic_auth(&self.user, &self.password);
+        }
+
+        if !self.token.is_empty() {
+            let mut bearer = b"Bearer ".to_vec();
+            bearer.extend_from_slice(&self.token);
+            req.set_header("Authorization", bearer);
+        }
+
+        req
+    }
+
+    fn entity_types(&self, client: &Client, base: &[u8], basic: bool) -> Option<HashSet<Vec<u8>>> {
+        let mut client = client.clone();
+        let req = self.authorized(base, TYPES_PATH, basic);
+        let (sent, received) = mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .spawn(move || {
+                let _ = sent.send(read_entity_types(&mut client, req));
+            })
+            .ok()?;
+
+        received.recv_timeout(TYPES_WAIT).ok().flatten()
     }
 
     fn basic_is_possible(&self, client: &mut Client, base: &[u8]) -> bool {

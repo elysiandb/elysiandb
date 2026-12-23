@@ -14,6 +14,7 @@ use crate::metrics;
 use crate::storage::{self, MODE_SERVER, MODE_TOOL, OpenMode};
 
 use super::acl::boot_acl;
+use super::admin_account::refuse_damaged_admin;
 use super::cache::boot_api_cache_cleaner;
 use super::hook::boot_hooks;
 use super::memory::apply_memory_limit;
@@ -130,6 +131,7 @@ pub fn init_db() {
 
     log_storage_loaded(&cfg, start);
 
+    refuse_damaged_admin(false);
     boot_acl();
     boot_hooks();
     boot_api_cache_cleaner();
