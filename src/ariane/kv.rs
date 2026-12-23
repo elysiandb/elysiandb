@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
 
@@ -10,14 +11,117 @@ use crate::gocompat::errors::BoxError;
 use crate::gocompat::strings;
 use crate::hash::xxh64;
 use crate::journal::{self, Kind, Location, Record};
+use crate::log::{self, Throttle};
 use crate::ptree;
 use crate::sync::{Mutex, RwLock, RwLockWriteGuard};
 
-use super::engine::{Engine, Error};
+use super::engine::{ENGINE_LOG, Engine, Error, LOG_FOLDER};
+
+const NAMED_SEGMENTS: usize = 10;
+
+static UNREADABLE_KEYS: Throttle = Throttle::new(Duration::from_secs(60));
+
+pub type KvValue = Result<Option<Vec<u8>>, KvUnreadable>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvFault {
+    Missing,
+    TooShort,
+    Differs,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvUnreadable {
+    pub segment: u32,
+    pub fault: KvFault,
+}
+
+impl fmt::Display for KvUnreadable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let what = match self.fault {
+            KvFault::Missing => "is missing",
+            KvFault::TooShort => "is too short",
+            KvFault::Differs => "does not hold this value",
+        };
+        write!(
+            f,
+            "log segment {} {what} ({LOG_FOLDER}/{})",
+            self.segment,
+            journal::segment_name(self.segment)
+        )
+    }
+}
+
+impl std::error::Error for KvUnreadable {}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UnreadableKeys {
+    count: usize,
+    faults: BTreeMap<u32, KvFault>,
+}
+
+impl UnreadableKeys {
+    pub fn add(&mut self, unreadable: KvUnreadable) {
+        self.count += 1;
+        self.faults.insert(unreadable.segment, unreadable.fault);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    pub fn counted(&self) -> String {
+        let mut text = self.count.to_string();
+        for (&segment, &fault) in self.faults.iter().take(NAMED_SEGMENTS) {
+            text.push_str(&format!(", {}", KvUnreadable { segment, fault }));
+        }
+        if self.faults.len() > NAMED_SEGMENTS {
+            text.push_str(&format!(
+                " and {} more log segments",
+                self.faults.len() - NAMED_SEGMENTS
+            ));
+        }
+
+        text
+    }
+}
+
+impl fmt::Display for UnreadableKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "KV keys that cannot be read: {}, see the documentation. {}",
+            self.counted(),
+            crate::globals::SHOW_KEYS_HINT
+        )
+    }
+}
+
+impl std::error::Error for UnreadableKeys {}
+
+fn log_unreadable(unreadable: &KvUnreadable) {
+    let (suppressed, ok) = UNREADABLE_KEYS.allow(unreadable.segment.to_string());
+    if ok {
+        ENGINE_LOG.error(
+            "a KV key cannot be read",
+            &log::with_suppressed(
+                crate::kv![
+                    "segment" => unreadable.segment,
+                    "err" => log::display(unreadable),
+                ],
+                suppressed,
+            ),
+        );
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct KvEntry {
-    pub(crate) value: Option<Vec<u8>>,
+    pub(crate) value: KvValue,
     pub(crate) expires_at: i64,
     pub(crate) lsn: u64,
     pub(crate) loc: Location,
@@ -164,6 +268,9 @@ impl KvStore {
             let mut moved = (*o).clone();
             moved.lsn = rec.lsn;
             moved.loc = rec.loc;
+            if moved.value.is_err() {
+                moved.value = Ok(opt_value(&rec.value));
+            }
             sh.insert(rec.key.clone(), Arc::new(moved));
 
             return;
@@ -178,7 +285,7 @@ impl KvStore {
             &mut sh,
             &rec.key,
             KvEntry {
-                value: opt_value(&rec.value),
+                value: Ok(opt_value(&rec.value)),
                 expires_at: rec.expires_at,
                 lsn: rec.lsn,
                 loc: rec.loc,
@@ -222,9 +329,29 @@ fn literal_prefix(pattern: &[u8]) -> &[u8] {
 }
 
 impl Engine {
-    pub fn kv_get(&self, key: &[u8]) -> Option<(Option<Vec<u8>>, i64)> {
+    pub fn kv_get(&self, key: &[u8]) -> Option<(KvValue, i64)> {
         let entry = self.kv.shard(key).read().get(key).cloned()?;
+        if let Err(unreadable) = &entry.value {
+            log_unreadable(unreadable);
+        }
         Some((entry.value.clone(), entry.expires_at))
+    }
+
+    #[doc(hidden)]
+    pub fn mark_kv_unreadable(&self, key: &[u8], fault: KvFault) -> bool {
+        let mut sh = self.kv.shard(key).write();
+        let Some(entry) = sh.get(key) else {
+            return false;
+        };
+        let mut marked = (**entry).clone();
+        UNREADABLE_KEYS.reset(marked.loc.segment.to_string());
+        marked.value = Err(KvUnreadable {
+            segment: marked.loc.segment,
+            fault,
+        });
+        sh.insert(key.to_vec(), Arc::new(marked));
+
+        true
     }
 
     #[doc(hidden)]
@@ -233,7 +360,7 @@ impl Engine {
     }
 
     pub fn kv_expiration(&self, key: &[u8]) -> Option<i64> {
-        let (_, exp) = self.kv_get(key)?;
+        let exp = self.kv.shard(key).read().get(key)?.expires_at;
         if exp <= 0 {
             return None;
         }
@@ -285,7 +412,7 @@ impl Engine {
             &mut sh,
             key,
             KvEntry {
-                value: opt_value(value),
+                value: Ok(opt_value(value)),
                 expires_at,
                 lsn: recs[0].lsn,
                 loc: recs[0].loc,

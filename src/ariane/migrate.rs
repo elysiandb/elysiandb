@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -5,13 +6,20 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::durable::{self, Fs, Manifests, OS, filepath};
 use crate::gocompat::errors::{self, BoxError};
 use crate::gocompat::json;
+use crate::gocompat::strconv::quote;
 use crate::gocompat::time::Time;
+use crate::gocompat::utf8;
 use crate::journal;
 use crate::legacy::{self, Data, Document};
 use crate::log;
+use crate::schema::SCHEMA_ENTITY;
 
 use super::engine::{ENGINE_LOG, Engine, LOCK_FILE, LOG_FOLDER, MANIFEST_FILE, Options, open};
+use super::entity::{decode_map, is_stored_null, is_too_deep_inferred_schema};
+use super::kv::UnreadableKeys;
+use super::pointintime::unlisted_entities;
 
+const UNLISTED_ENTITY: &str = "an entity missing from the list of entity types still has documents: they are exported, and the new folder lists the entity. Check these documents, and delete the entity only if you do not need them";
 pub const LEGACY_FOLDER: &str = "legacy-0.2.4";
 pub const MIGRATION_FOLDER: &str = ".migration";
 pub const MIGRATION_BATCH: usize = 1000;
@@ -403,11 +411,11 @@ fn verify_migration(
 
         let want_exp = data.expirations.get(key).copied().unwrap_or(0);
         let same = match e.kv_get(key) {
-            None => false,
-            Some((got, exp)) => {
+            Some((Ok(got), exp)) => {
                 got.as_deref().unwrap_or_default() == value.as_deref().unwrap_or_default()
                     && exp == want_exp
             }
+            _ => false,
         };
         if !same {
             return Err(errors::new(format!(
@@ -422,9 +430,13 @@ fn verify_migration(
 
 impl Engine {
     pub fn export_legacy(&self, folder: &Path) -> Result<Data, BoxError> {
-        let snaps = self.snapshot_all();
+        let (snaps, mut types) = self.snapshot_with_types();
+        for name in unlisted_entities(&types, &snaps) {
+            ENGINE_LOG.warn(UNLISTED_ENTITY, crate::kv!["entity" => name.as_slice()]);
+            types.push(name);
+        }
         let mut data = Data {
-            types: self.types(),
+            types,
             ..Data::default()
         };
 
@@ -444,6 +456,25 @@ impl Engine {
                     true
                 }
                 Err(err) => {
+                    if let Ok(raw) = d.bytes() {
+                        if is_stored_null(&raw) {
+                            ENGINE_LOG.warn(
+                                "a stored document holds null, it is not exported",
+                                crate::kv!["entity" => t.as_slice(), "id" => d.id().as_ref()],
+                            );
+                            return true;
+                        }
+                        if t.as_slice() == SCHEMA_ENTITY.as_bytes()
+                            && decode_map(&raw)
+                                .is_err_and(|err| is_too_deep_inferred_schema(&raw, &err))
+                        {
+                            ENGINE_LOG.warn(
+                                "an inferred schema is nested too deep to be read, it is not exported and a later write builds it again",
+                                crate::kv!["entity" => d.id().as_ref()],
+                            );
+                            return true;
+                        }
+                    }
                     decode_err = Some(err);
                     false
                 }
@@ -457,9 +488,36 @@ impl Engine {
             }
         }
 
+        let mut names = HashMap::new();
+        for (entity, list) in &data.entities {
+            for doc in list {
+                let name = utf8::decode_string(&legacy::document_key(entity, &doc.id));
+                if let Some((other, id)) = names.insert(name, (entity, &doc.id)) {
+                    return Err(errors::new(format!(
+                        "nothing was exported: document {} of {} and document {} of {} would get the same name in a 0.2.4 data folder, and one would be lost. Delete one of them, then export again.",
+                        quote(id),
+                        quote(other),
+                        quote(&doc.id),
+                        quote(entity)
+                    )));
+                }
+            }
+        }
+
+        let now = Time::now().unix();
+        let mut unreadable = UnreadableKeys::default();
         for key in self.kv_keys() {
             let Some((value, exp)) = self.kv_get(&key) else {
                 continue;
+            };
+            let value = match value {
+                Ok(value) => value,
+                Err(err) => {
+                    if exp <= 0 || now < exp {
+                        unreadable.add(err);
+                    }
+                    continue;
+                }
             };
 
             data.kv.insert(key.clone(), value);
@@ -468,6 +526,9 @@ impl Engine {
             }
         }
 
+        if !unreadable.is_empty() {
+            return Err(Box::new(unreadable));
+        }
         if let Err(err) = legacy::write(folder, &data) {
             return Err(Box::new(err));
         }

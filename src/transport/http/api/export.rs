@@ -4,7 +4,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use crate::acl;
-use crate::ariane::{self, Doc, NotAnObject, Snapshot};
+use crate::api;
+use crate::ariane::{self, Doc, NotAnObject, Snapshot, unlisted_entities};
 use crate::gocompat::errors::BoxError;
 use crate::gocompat::json;
 use crate::httpd::{RequestCtx, STATUS_OK, StreamWriter};
@@ -31,6 +32,18 @@ pub fn export_controller(ctx: &mut RequestCtx) {
     stream_export(ctx);
 }
 
+const UNLISTED_ENTITY: &str = "an entity missing from the list of entity types still has documents: they are exported, and an import adds the entity to the list. Check these documents, and delete the entity only if you do not need them";
+const UNLISTED_INTERNAL: &str = "an internal collection missing from the list of entity types still has documents: they are exported";
+
+fn warn_unlisted(name: &[u8], documents: i64) {
+    let message = if api::is_core_entity_type(name) {
+        UNLISTED_INTERNAL
+    } else {
+        UNLISTED_ENTITY
+    };
+    API_LOG.warn(message, kv!["entity" => name, "documents" => documents]);
+}
+
 fn stream_export(ctx: &mut RequestCtx) {
     let Some(e) = storage::engine() else {
         ctx.set_body_string("{}");
@@ -38,16 +51,21 @@ fn stream_export(ctx: &mut RequestCtx) {
     };
 
     let held = e.hold_files();
-    let snaps = e.snapshot_all();
+    let (snaps, types) = e.snapshot_with_types();
     let mut skipped: BTreeSet<&[u8]> = BTreeSet::new();
     skipped.insert(schema::SCHEMA_ENTITY.as_bytes());
     for entity in account_entities() {
         skipped.insert(entity.as_bytes());
     }
 
-    let mut names: Vec<Vec<u8>> = e
-        .types()
+    let unlisted = unlisted_entities(&types, &snaps);
+    for name in unlisted.iter().filter(|t| !skipped.contains(t.as_slice())) {
+        warn_unlisted(name, snaps.get(name).map_or(0, |s| s.len() as i64));
+    }
+
+    let mut names: Vec<Vec<u8>> = types
         .into_iter()
+        .chain(unlisted)
         .filter(|t| !skipped.contains(t.as_slice()))
         .collect();
     names.sort();

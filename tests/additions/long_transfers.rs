@@ -363,14 +363,14 @@ fn serve_with_backup_window(window: HeaderReceived) -> Running {
 }
 
 #[test]
-fn test_the_backup_route_sets_an_hour_for_each_send() {
+fn test_the_backup_route_sets_ten_minutes_for_each_send() {
     let mut req = Request::new();
     req.header.set_method("GET");
     req.set_request_uri("/api/backup");
 
     assert_eq!(
         http_api::streaming_routes(&mut req.header).write_timeout,
-        Some(Duration::from_secs(60 * 60))
+        Some(Duration::from_secs(10 * 60))
     );
 }
 

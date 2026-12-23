@@ -868,7 +868,10 @@ fn snapshot_state(e: &Engine) -> BTreeMap<Vec<u8>, Vec<u8>> {
     }
 
     for key in e.kv_keys() {
-        let v = e.kv_get(&key).and_then(|(v, _)| v).unwrap_or_default();
+        let v = e
+            .kv_get(&key)
+            .and_then(|(v, _)| v.ok().flatten())
+            .unwrap_or_default();
         let mut k = b"kv/".to_vec();
         k.extend_from_slice(&key);
         state.insert(k, v);

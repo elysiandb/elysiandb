@@ -68,7 +68,7 @@ pub fn get_available_commands() -> BTreeMap<&'static str, &'static str> {
         ),
         (
             BACKUP_COMMAND,
-            "Write a full backup archive: elysiandb backup [--output <folder>] [--url <address of a live instance> [--user <name>] [--token <token>]]",
+            "Write a full backup archive: elysiandb backup [--output <folder>] [--skip-unreadable] [--url <address of a live instance> [--user <name>] [--token <token>]], or elysiandb backup --show-keys to print the names of the KV keys that block it, which can be secrets, without writing an archive",
         ),
         (
             RESTORE_COMMAND,

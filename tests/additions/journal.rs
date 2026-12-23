@@ -284,7 +284,7 @@ fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
 }
 
 fn key(e: &Engine, k: &[u8]) -> Option<Vec<u8>> {
-    e.kv_get(k).and_then(|(v, _)| v)
+    e.kv_get(k).and_then(|(v, _)| v.ok().flatten())
 }
 
 #[test]

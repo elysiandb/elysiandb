@@ -151,7 +151,12 @@ pub fn check_ledger(label: &str, e: &Engine, l: &Ledger) {
 
         let got = e.kv_get(key.as_bytes());
         let ok = got.as_ref().is_some_and(|(v, _)| {
-            allowed.contains(String::from_utf8_lossy(v.as_deref().unwrap_or_default()).as_ref())
+            let v = v
+                .as_ref()
+                .ok()
+                .and_then(Option::as_deref)
+                .unwrap_or_default();
+            allowed.contains(String::from_utf8_lossy(v).as_ref())
         });
         assert!(ok, "{label}: key {key} is {got:?}, acknowledged {want:?}");
     }

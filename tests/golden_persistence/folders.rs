@@ -144,7 +144,7 @@ pub fn folder_dump(e: &Engine) -> Value {
             let mut row = Map::new();
             row.insert("key_hex".into(), hex(k));
             row.insert("found".into(), Value::Bool(got.is_some()));
-            let (v, exp) = got.unwrap_or((None, 0));
+            let (v, exp) = got.map_or((None, 0), |(v, exp)| (v.ok().flatten(), exp));
             row.insert("value_hex".into(), hex(&v.unwrap_or_default()));
             row.insert("expires_at".into(), Value::String(exp.to_string()));
             if let Some(lsn) = e.kv_lsn(k) {

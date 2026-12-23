@@ -552,7 +552,7 @@ struct Cookie {
     created: u64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Jar {
     cookies: Vec<Cookie>,
     next: u64,
@@ -1024,6 +1024,7 @@ fn dial(host: &[u8], port: u16) -> Result<TcpStream, String> {
     })
 }
 
+#[derive(Clone)]
 pub(crate) struct Client {
     jar: Jar,
     tls: Option<Arc<ClientConfig>>,

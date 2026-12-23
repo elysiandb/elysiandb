@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 
+use crate::ariane::KvUnreadable;
 use crate::globals;
 use crate::gocompat::json;
 use crate::gocompat::strings;
@@ -8,6 +9,8 @@ use crate::metrics;
 use crate::stat;
 use crate::storage;
 use crate::wildcard;
+
+use super::get_key::fail_unreadable;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MultiGetEntry {
@@ -69,10 +72,14 @@ pub fn multi_get_controller(ctx: &mut RequestCtx) {
     let mut seen: BTreeSet<Vec<u8>> = BTreeSet::new();
 
     for key in keys {
-        if wildcard::key_contains_wildcard(&key) {
-            handle_mget_wildcard_key(&key, &mut results, &mut seen);
+        let read = if wildcard::key_contains_wildcard(&key) {
+            handle_mget_wildcard_key(&key, &mut results, &mut seen)
         } else {
-            handle_mget_single_key(key, &mut results, &mut seen);
+            handle_mget_single_key(key, &mut results, &mut seen)
+        };
+        if let Err(err) = read {
+            fail_unreadable(ctx, &err);
+            return;
         }
     }
 
@@ -84,9 +91,9 @@ fn handle_mget_single_key(
     key: Vec<u8>,
     results: &mut Vec<MultiGetEntry>,
     seen: &mut BTreeSet<Vec<u8>>,
-) {
+) -> Result<(), KvUnreadable> {
     if seen.contains(&key) {
-        return;
+        return Ok(());
     }
 
     seen.insert(key.clone());
@@ -99,18 +106,25 @@ fn handle_mget_single_key(
             stat::stats().increment_misses();
         }
 
-        return;
+        return Ok(());
     }
 
-    let Ok(data) = storage::get_by_key(&key) else {
-        results.push(MultiGetEntry { key, val: None });
+    let data = match storage::get_by_key(&key) {
+        Ok(data) => data,
+        Err(err) => {
+            if let Some(unreadable) = err.downcast_ref::<KvUnreadable>() {
+                return Err(*unreadable);
+            }
 
-        metrics::kv_miss();
-        if stats_enabled() {
-            stat::stats().increment_misses();
+            results.push(MultiGetEntry { key, val: None });
+
+            metrics::kv_miss();
+            if stats_enabled() {
+                stat::stats().increment_misses();
+            }
+
+            return Ok(());
         }
-
-        return;
     };
 
     results.push(MultiGetEntry {
@@ -122,14 +136,16 @@ fn handle_mget_single_key(
     if stats_enabled() {
         stat::stats().increment_hits();
     }
+
+    Ok(())
 }
 
 fn handle_mget_wildcard_key(
     pattern: &[u8],
     results: &mut Vec<MultiGetEntry>,
     seen: &mut BTreeSet<Vec<u8>>,
-) {
-    let data = storage::get_by_wildcard_key(pattern);
+) -> Result<(), KvUnreadable> {
+    let data = storage::get_by_wildcard_key(pattern)?;
     for (k, v) in data {
         if seen.contains(&k) {
             continue;
@@ -147,4 +163,6 @@ fn handle_mget_wildcard_key(
             stat::stats().increment_hits();
         }
     }
+
+    Ok(())
 }

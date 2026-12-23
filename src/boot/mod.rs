@@ -1,4 +1,5 @@
 mod acl;
+mod admin_account;
 mod cache;
 mod hook;
 mod init;
@@ -9,6 +10,7 @@ mod stat;
 mod tcp;
 
 pub use acl::boot_acl;
+pub use admin_account::{refuse_damaged_admin, refuse_unreadable_admin};
 pub use cache::boot_api_cache_cleaner;
 pub use hook::boot_hooks;
 pub use init::{

@@ -1,3 +1,4 @@
+use crate::ariane::KvUnreadable;
 use crate::globals;
 use crate::metrics;
 use crate::stat;
@@ -32,11 +33,11 @@ pub(super) fn not_found(key: &[u8]) -> Vec<u8> {
     out
 }
 
-pub(super) fn wildcard_lines(pattern: &[u8]) -> Option<Vec<u8>> {
-    let data = storage::get_by_wildcard_key(pattern);
+pub(super) fn wildcard_lines(pattern: &[u8]) -> Result<Option<Vec<u8>>, KvUnreadable> {
+    let data = storage::get_by_wildcard_key(pattern)?;
     if data.is_empty() {
         record_miss();
-        return None;
+        return Ok(None);
     }
 
     let mut result = Vec::new();
@@ -53,24 +54,27 @@ pub(super) fn wildcard_lines(pattern: &[u8]) -> Option<Vec<u8>> {
         result.pop();
     }
 
-    Some(result)
+    Ok(Some(result))
 }
 
-pub(super) fn single_value(key: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn single_value(key: &[u8]) -> Result<Option<Vec<u8>>, KvUnreadable> {
     if storage::drop_expired_key(key) {
         record_miss();
-        return None;
+        return Ok(None);
     }
 
     match storage::get_by_key(key) {
         Ok(data) => {
             record_hit();
-            Some(data)
+            Ok(Some(data))
         }
-        Err(_) => {
-            record_miss();
-            None
-        }
+        Err(err) => match err.downcast_ref::<KvUnreadable>() {
+            Some(unreadable) => Err(*unreadable),
+            None => {
+                record_miss();
+                Ok(None)
+            }
+        },
     }
 }
 
@@ -84,20 +88,22 @@ pub fn handle_get(query: &[u8]) -> Vec<u8> {
 
 fn handle_wildcard_key(query: &[u8]) -> Vec<u8> {
     match wildcard_lines(query) {
-        Some(result) => result,
-        None => not_found(query),
+        Ok(Some(result)) => result,
+        Ok(None) => not_found(query),
+        Err(_) => b"ERR".to_vec(),
     }
 }
 
 fn handle_single_key(key: &[u8]) -> Vec<u8> {
     match single_value(key) {
-        Some(data) => {
+        Ok(Some(data)) => {
             let mut out = Vec::with_capacity(key.len() + 1 + data.len());
             out.extend_from_slice(key);
             out.push(b'=');
             out.extend_from_slice(&data);
             out
         }
-        None => not_found(key),
+        Ok(None) => not_found(key),
+        Err(_) => b"ERR".to_vec(),
     }
 }

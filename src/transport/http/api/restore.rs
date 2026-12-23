@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::backup::{self, ArchiveError, IncompleteRestoreError};
+use crate::backup::{self, AdminMissingError, ArchiveError, IncompleteRestoreError};
 use crate::durable::FsError;
 use crate::globals;
 use crate::gocompat::errors::BoxError;
@@ -24,7 +24,7 @@ const IMPORT_PATH: &[u8] = b"/api/import";
 const BACKUP_PATH: &[u8] = b"/api/backup";
 pub const HIDDEN_BODY_HEADER: &str = "X-Elysian-Internal-Body-Length";
 const RESTORE_READ_IDLE: Duration = Duration::from_secs(5 * 60);
-const BACKUP_WRITE_WINDOW: Duration = Duration::from_secs(60 * 60);
+const BACKUP_WRITE_WINDOW: Duration = Duration::from_secs(10 * 60);
 
 const MSG_UNEXPECTED_END: &str = "unexpected end of the request body";
 const MSG_INVALID_CHUNKED: &str = "invalid chunked body";
@@ -108,6 +108,8 @@ pub fn restore_controller(ctx: &mut RequestCtx) {
     run_restore(ctx, src);
 }
 
+const ADMIN_MISSING: &str = "the admin account is missing from this archive. Set ELYSIANDB_ADMIN_PASSWORD to a new password of at least 8 characters, restart the server, then restore it again. The data was not changed.";
+
 fn chain_has<T: std::error::Error + 'static>(err: &(dyn std::error::Error + 'static)) -> bool {
     let mut current = Some(err);
     while let Some(e) = current {
@@ -126,6 +128,11 @@ fn run_restore<R: Read + Seek + Send>(ctx: &mut RequestCtx, src: R) {
         Ok(report) => report,
         Err(err) => {
             let message = err.to_string();
+            if chain_has::<AdminMissingError>(err.as_ref()) {
+                observe::audit(ctx, "restore rejected", kv!["reason" => ADMIN_MISSING]);
+                send_restore_error(ctx, STATUS_BAD_REQUEST, ADMIN_MISSING.as_bytes());
+                return;
+            }
             if !chain_has::<IncompleteRestoreError>(err.as_ref())
                 && chain_has::<ArchiveError>(err.as_ref())
             {

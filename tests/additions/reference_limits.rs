@@ -927,7 +927,17 @@ fn test_restore_refuses_an_archive_over_the_reference_limits_and_keeps_the_data(
     let reply = send_bytes("POST", "/api/restore", "application/gzip", &data);
     assert_eq!(reply.status, 400, "{}", reply.body);
     assert!(reply.body.contains("too many references"), "{}", reply.body);
-    for hidden in ["users", "r1", "u0", "@entity"] {
+    assert!(
+        reply.body.contains("in the original database"),
+        "{}",
+        reply.body
+    );
+    assert!(
+        reply.body.contains(r#"document \"r1\" of \"items\""#),
+        "{}",
+        reply.body
+    );
+    for hidden in ["users", "u0", "@entity"] {
         assert!(!reply.body.contains(hidden), "{hidden}: {}", reply.body);
     }
 
@@ -1563,4 +1573,86 @@ fn test_migrating_an_old_folder_keeps_documents_over_the_reference_limits() {
     if let Err(err) = storage::close() {
         panic!("cannot close the store: {err}");
     }
+}
+
+#[test]
+fn test_a_very_long_id_is_cut_in_the_refusal() {
+    let _setup = crate::hook::setup_with(open_config);
+    let long = "\u{e9}".repeat(100);
+    write_unlimited(ENTITY, &long, &map(&many(&long, MAX_REFERENCES + 1)));
+
+    let mut data = Vec::new();
+    if let Err(err) = backup::create(&mut data, elysiandb::gocompat::time::Time::now()) {
+        panic!("cannot create the archive: {err}");
+    }
+    let err = match backup::verify_restore(Cursor::new(data)) {
+        Ok(_) => panic!("the archive was accepted"),
+        Err(err) => err.to_string(),
+    };
+
+    let cut = format!(r#"document "{}"... of "items": "#, "\u{e9}".repeat(64));
+    assert!(err.contains(&cut), "{err}");
+}
+
+#[test]
+fn test_the_refusal_names_ten_documents_and_counts_them_all() {
+    let _setup = crate::hook::setup_with(open_config);
+    for n in 0..12 {
+        let id = format!("r{n:02}");
+        let doc = format!(
+            r#"{{"id":"{id}","{}":{}}}"#,
+            "k".repeat(MAX_REFERENCE_PATH + 1),
+            reference("users", "u0")
+        );
+        write_unlimited(ENTITY, &id, &map(&doc));
+    }
+    let mut data = Vec::new();
+    if let Err(err) = backup::create(&mut data, elysiandb::gocompat::time::Time::now()) {
+        panic!("cannot create the archive: {err}");
+    }
+
+    let err = match backup::verify_restore(Cursor::new(data)) {
+        Ok(_) => panic!("the archive was accepted"),
+        Err(err) => err.to_string(),
+    };
+
+    assert!(
+        err.contains("12 documents are over the reference limits: "),
+        "{err}"
+    );
+    assert!(
+        err.contains(r#"document "r00" of "items": reference path too long"#),
+        "{err}"
+    );
+    assert_eq!(err.matches(r#"document "r"#).count(), 10, "{err}");
+    assert!(err.contains("; and 2 more. Remove references"), "{err}");
+    assert!(err.contains("in the original database"), "{err}");
+}
+
+#[test]
+fn test_a_backup_that_a_restore_would_refuse_is_not_kept() {
+    let _setup = crate::hook::setup_with(open_config);
+    write_plain("r0");
+    write_unlimited(ENTITY, "r1", &map(&many("r1", MAX_REFERENCES + 1)));
+    let out = TempDir::new();
+
+    let err = match backup::write_file(out.path(), elysiandb::gocompat::time::Time::now()) {
+        Ok(_) => panic!("the backup was written"),
+        Err(err) => err.to_string(),
+    };
+
+    assert!(
+        err.starts_with("invalid backup archive: 1 document is over the reference limits: "),
+        "{err}"
+    );
+    assert!(err.contains("too many references"), "{err}");
+    assert!(
+        err.contains("shorten their path in these documents, then make a new backup"),
+        "{err}"
+    );
+    assert!(err.contains(r#"document "r1" of "items": "#), "{err}");
+    assert_eq!(
+        std::fs::read_dir(out.path()).map(|d| d.count()).ok(),
+        Some(0)
+    );
 }

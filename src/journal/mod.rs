@@ -1,3 +1,4 @@
+pub mod failure;
 pub mod fs;
 #[allow(clippy::module_inception)]
 pub mod journal;
@@ -5,6 +6,7 @@ pub mod readonly;
 pub mod record;
 pub mod skipped;
 
+pub use failure::{ReadFailure, read_failure};
 pub use fs::{File, Fs, OSFS};
 pub use journal::{
     BatchAt, DEFAULT_SEGMENT_SIZE, Journal, Mode, Options, ReadWindow, ReplayStats, SegmentInfo,

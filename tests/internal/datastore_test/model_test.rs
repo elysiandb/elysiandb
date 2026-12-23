@@ -93,7 +93,7 @@ fn compare(step: i64, e: &Engine, m: &Model) {
             .kv_get(k)
             .unwrap_or_else(|| panic!("step {step}: kv {k:?} missing"));
         assert_eq!(
-            got.0.unwrap_or_default(),
+            got.0.ok().flatten().unwrap_or_default(),
             v.as_bytes(),
             "step {step}: kv {k:?}"
         );
@@ -246,7 +246,7 @@ fn compaction_removes_dead_segments() {
 
     let kept = e.kv_get(b"kept");
     assert!(
-        kept.is_some_and(|(v, _)| v.unwrap_or_default() == b"value"),
+        kept.is_some_and(|(v, _)| v.ok().flatten().unwrap_or_default() == b"value"),
         "kv keys survive compaction"
     );
 }

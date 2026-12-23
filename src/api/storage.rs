@@ -1,11 +1,13 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use crate::acl::USERNAME_FIELD;
-use crate::ariane::{self, Engine, Tx, decode_map};
+use crate::ariane::{self, Engine, NotAnObject, Tx, decode_map};
 use crate::configuration::Config;
+use crate::durable::FsError;
 use crate::globals;
 use crate::gocompat::errors::{self, BoxError};
 use crate::gocompat::json::{self, Encode, EncodeState, Map, Value};
@@ -17,6 +19,7 @@ use crate::log::{self, Logger};
 use crate::query::Filters;
 use crate::schema::{self, ValidationError};
 use crate::storage::{self, deep_copy_document};
+use crate::sync::panic_message;
 use crate::uuid;
 
 use super::filter::filters_match_entity;
@@ -329,6 +332,56 @@ pub fn read_entity_bytes_by_id(entity: &[u8], id: &[u8]) -> Option<Arc<[u8]>> {
     let e = db()?;
     let doc = e.snapshot(entity).get(id)?;
     doc.bytes().ok()
+}
+
+pub enum StoredDocument {
+    Absent,
+    Null,
+    Readable(Map),
+    Damaged(String),
+    ReadFailed(String),
+}
+
+pub fn read_document_pages(entity: &[u8]) -> Result<(), String> {
+    let walked = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(e) = db() {
+            e.snapshot(entity).ascend(0, |_| true);
+        }
+    }));
+
+    walked.map_err(|panic| panic_message(panic.as_ref()))
+}
+
+pub fn read_stored_document(entity: &[u8], id: &[u8]) -> StoredDocument {
+    let Some(e) = db() else {
+        return StoredDocument::ReadFailed("the storage is not open".to_string());
+    };
+    let read = catch_unwind(AssertUnwindSafe(|| {
+        let doc = e.snapshot(entity).get(id)?;
+        Some(doc.bytes().map(|bytes| (bytes, doc.decode())))
+    }));
+
+    match read {
+        Err(payload) => StoredDocument::ReadFailed(panic_message(payload.as_ref())),
+        Ok(None) => StoredDocument::Absent,
+        Ok(Some(Ok((bytes, _)))) if *bytes == *b"null" => StoredDocument::Null,
+        Ok(Some(Ok((_, Ok(document))))) => StoredDocument::Readable(document),
+        Ok(Some(Ok((_, Err(err))) | Err(err))) => failed_read(err),
+    }
+}
+
+fn failed_read(err: BoxError) -> StoredDocument {
+    let damaged = err.downcast_ref::<NotAnObject>().is_some()
+        || matches!(
+            errors::find::<journal::Error>(err.as_ref()),
+            Some(journal::Error::ShortRead(_))
+        )
+        || errors::find::<FsError>(err.as_ref()).is_some_and(FsError::is_eof);
+    if damaged {
+        return StoredDocument::Damaged(err.to_string());
+    }
+
+    StoredDocument::ReadFailed(err.to_string())
 }
 
 #[allow(clippy::too_many_arguments)]

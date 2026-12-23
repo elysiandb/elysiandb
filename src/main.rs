@@ -3,13 +3,14 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 use std::sync::Arc;
 
+use elysiandb::api;
 use elysiandb::boot;
 use elysiandb::cmd;
 use elysiandb::configuration;
 use elysiandb::globals::{self, BLUE, BOLD, GOLD, GRAY, RESET};
 use elysiandb::gocompat::flag::FlagSet;
 use elysiandb::kv;
-use elysiandb::log::{self, Options, Value};
+use elysiandb::log::{self, Options, ToValue, Value};
 use elysiandb::metrics;
 use elysiandb::security;
 use elysiandb::sync;
@@ -207,19 +208,92 @@ fn run() {
     } else {
         boot::init_tool();
     }
-    init_admin();
+    if uses_accounts(&args[0]) {
+        boot::refuse_damaged_admin(args[0] == cmd::CHANGE_PASSWORD_COMMAND.as_bytes());
+    }
+    if args[0] == cmd::RESTORE_COMMAND.as_bytes()
+        || api::count_entities(security::USER_ENTITY.as_bytes()) > 0
+        || args[0] == cmd::BACKUP_COMMAND.as_bytes()
+            && api::entity_type_exists(security::USER_ENTITY.as_bytes())
+    {
+        security::protect_sessions_file();
+    } else {
+        init_admin();
+    }
     handler();
     cmd::close_storage();
 }
 
+fn uses_accounts(command: &[u8]) -> bool {
+    [
+        cmd::CREATE_USER_COMMAND,
+        cmd::DELETE_USER_COMMAND,
+        cmd::CHANGE_PASSWORD_COMMAND,
+        cmd::EXPORT_LEGACY_COMMAND,
+    ]
+    .iter()
+    .any(|name| command == name.as_bytes())
+}
+
 fn init_admin() {
-    if let Err(err) = security::init_admin_user_if_not_exists() {
-        log::error(
+    match security::init_admin_user_if_not_exists() {
+        Ok(()) => {}
+        Err(
+            err @ (security::SecurityError::AdminDamaged(_)
+            | security::SecurityError::AdminUnreadable(_)),
+        ) => boot::refuse_unreadable_admin(&err),
+        Err(security::SecurityError::AdminMissing { others }) => report_missing_admin(others),
+        Err(err @ security::SecurityError::AdminNotWritten(None)) => log::fatal(
+            "default admin creation failed",
+            kv![
+                "component" => "security",
+                "err" => log::display(&err),
+                "hint" => "check the free space and the permissions of the data folder, then start again",
+            ],
+        ),
+        Err(err @ security::SecurityError::AdminNotWritten(Some(_))) => log::fatal(
             "default admin creation failed",
             kv!["component" => "security", "err" => log::display(&err)],
-        );
+        ),
+        Err(err) => log::error(
+            "default admin creation failed",
+            kv!["component" => "security", "err" => log::display(&err)],
+        ),
     }
     security::protect_sessions_file();
+}
+
+fn report_missing_admin(others: usize) {
+    let used =
+        security::basic_authentication_is_enabled() || security::user_authentication_is_enabled();
+    let message = if others > 0 {
+        "the admin account is missing but other accounts exist, no account was changed"
+    } else {
+        "the admin account is empty and there is no other account, no account was changed"
+    };
+    let hint = if used {
+        "restore a backup with `elysiandb restore`, or start once with ELYSIANDB_ADMIN_PASSWORD set to at least 8 characters"
+    } else {
+        "restore a backup with `elysiandb restore`, or switch to basic or user mode and start once with ELYSIANDB_ADMIN_PASSWORD set to at least 8 characters"
+    };
+    let mut fields = vec![
+        ("component", "security".to_value()),
+        ("user", security::DEFAULT_ADMIN_USERNAME.to_value()),
+    ];
+    if others > 0 {
+        fields.push(("accounts", others.to_value()));
+    }
+    if !used {
+        fields.push((
+            "note",
+            "accounts are not used in this authentication mode, ElysianDB starts".to_value(),
+        ));
+    }
+    fields.push(("hint", hint.to_value()));
+    if used {
+        log::fatal(message, &fields);
+    }
+    log::error(message, &fields);
 }
 
 fn print_list_of_commands() {

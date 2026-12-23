@@ -172,7 +172,7 @@ pub(super) fn check_pages(e: &Engine, out: &Sink) -> bool {
         }
     });
     if damage.rebuilt_by_a_backup() {
-        out(b"Every document page can be read. Keep a copy of the data folder first. Make a backup with `elysiandb backup`. Before restoring it, check that each entity has as many documents in the backup as in the database. Restoring it rebuilds the damaged pages.\n");
+        out(b"Every document page can be read. Keep a copy of the data folder first. Make a backup with `elysiandb backup`: it fails and names the documents if one of them cannot be read. Restoring it rebuilds the damaged pages.\n");
     } else {
         out(format!("{OLD_BACKUP}\n").as_bytes());
     }
