@@ -8,7 +8,7 @@
 
 ElysianDB is a self-contained backend engine that turns raw JSON into a usable, queryable API in seconds.
 
-It combines automatic REST API generation, advanced querying and indexing, authentication, ACLs, hooks, and optional KV and TCP interfaces into a single fast binary, on top of its own storage engine designed together with the API.
+It combines automatic REST API generation, advanced querying and indexing, authentication, ACLs, hooks, and an optional KV interface into a single fast binary, on top of its own storage engine designed together with the API.
 
 The goal is simple: remove backend boilerplate so you can focus on shipping features instead of infrastructure.
 
@@ -67,7 +67,7 @@ Optional Admin UI served directly by the binary, with a live dashboard, monitori
 
 Structured logs (text or JSON), audit of admin actions, and an optional Prometheus `/metrics` endpoint
 
-HTTP REST API, Redis-style TCP protocol, and key–value endpoints
+HTTP REST API and key–value endpoints
 
 All of this ships as a single binary or Docker image.
 
@@ -133,13 +133,13 @@ JavaScript and TypeScript client available at:
 ## Run with Docker
 
 ```bash
-docker run --rm -p 8089:8089 -p 8088:8088 taymour/elysiandb:latest
+docker run --rm -p 127.0.0.1:8089:8089 taymour/elysiandb:latest
 ```
 
-The image ships with the Admin UI and a `HEALTHCHECK` on `/health`, which needs no credentials and gives a starting container 6 minutes before it judges it. Load balancers use `/ready`. The default configuration (`docker/elysian.yaml`) disables authentication and the Admin UI; mount your own file to change it:
+The image ships with the Admin UI and a `HEALTHCHECK` on `/health`, which needs no credentials and gives a starting container 6 minutes before it judges it. Load balancers use `/ready`. The default configuration (`docker/elysian.yaml`) disables authentication and the Admin UI, and accepts requests for an IP address, a name without a dot or a local name; to call it by a real domain name or by `name.namespace`, list that name in `server.http.allowedHosts`. Mount your own file to change it:
 
 ```bash
-docker run -d -p 8089:8089 -v elysian-data:/data -v $(pwd)/elysian.yaml:/app/elysian.yaml:ro taymour/elysiandb:latest
+docker run -d -p 127.0.0.1:8089:8089 -v elysian-data:/data -v $(pwd)/elysian.yaml:/app/elysian.yaml:ro taymour/elysiandb:latest
 ```
 
 ## Build and Run Locally
@@ -165,8 +165,9 @@ cargo run --release -- server
 
 ## Security Notes
 
-* With `security.authentication.enabled`, every HTTP route except `/health` and `/ready` and every TCP command except `PING`, `EXIT` and `AUTH` requires credentials. TCP clients authenticate with `AUTH <token>` or `AUTH <username> <password>`.
+* With `security.authentication.enabled`, every HTTP route except `/health` and `/ready` requires credentials.
 * Browsers on another origin can only call the API when that origin is listed in `server.http.cors.allowedOrigins` (empty by default).
+* Without authentication, a host name with a dot that is not a local name must be listed in `server.http.allowedHosts`. An older configuration file without this key is only checked when it listens on a loopback address.
 * `GET /config` redacts the token and the database password.
 
 See the [documentation](docs/index.md) for the details.

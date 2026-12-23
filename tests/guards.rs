@@ -16,9 +16,10 @@ const REMOVED_BY_D17: [&str; 3] = [
     "route\tGET /debug/pprof/{profile:*}",
 ];
 
-const ADDED_BY_DECISION: [&str; 9] = [
+const ADDED_BY_DECISION: [&str; 10] = [
     "key\tapi.import",
     "key\tapi.import.maxBodyMB",
+    "key\tserver.http.allowedHosts",
     "key\tserver.http.maxHeaderKB",
     "key\tserver.http.maxRequestBodyMB",
     "key\tserver.http.queueTimeoutMs",
@@ -237,7 +238,7 @@ fn the_rust_inventory_is_the_go_inventory_with_the_decided_changes() {
             of_kind(&rust, "route"),
             of_kind(&rust, "command")
         ),
-        (86, 63, 10)
+        (87, 63, 10)
     );
 
     for removed in REMOVED_BY_D17 {
@@ -270,7 +271,7 @@ fn the_sources_declare_the_frozen_capabilities() {
     );
     let routes = parse_rust_routes(&rust_sources("src/routing"));
     let commands = parse_rust_commands(&rust_sources("src/cmd"));
-    assert_eq!((keys.len(), routes.len(), commands.len()), (86, 63, 10));
+    assert_eq!((keys.len(), routes.len(), commands.len()), (87, 63, 10));
 
     let mut detected = String::new();
     for (kind, values) in [("key", &keys), ("route", &routes), ("command", &commands)] {

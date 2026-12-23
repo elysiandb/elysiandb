@@ -25,7 +25,6 @@ struct Server {
     out: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
     reader: Option<std::thread::JoinHandle<()>>,
     http: u16,
-    tcp: u16,
 }
 
 impl Server {
@@ -78,9 +77,8 @@ impl Server {
             out,
             reader: Some(reader),
             http,
-            tcp: port,
         };
-        server.wait_for("msg=\"tcp listening\"");
+        server.wait_for("msg=\"ready to serve\"");
         server.wait_for("msg=\"admin ui available\"");
         std::thread::sleep(Duration::from_millis(200));
         server
@@ -115,19 +113,6 @@ impl Server {
         }
         (status, self.text(), err)
     }
-
-    fn wait_within(mut self, limit: Duration) -> (std::process::ExitStatus, String, String) {
-        let deadline = Instant::now() + limit;
-        while Instant::now() < deadline {
-            if let Ok(Some(_)) = self.child.try_wait() {
-                return self.wait();
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let _ = self.child.kill();
-        let (_, out, _) = self.wait();
-        panic!("the server still runs {limit:?} after the signal\n{out}");
-    }
 }
 
 fn positions(text: &str, needles: &[&str]) -> Vec<usize> {
@@ -149,7 +134,7 @@ fn stops_cleanly(sig: libc::c_int, name: &str) {
     let at = positions(
         &out,
         &[
-            "msg=\"tcp listening\" component=tcp addr=127.0.0.1:",
+            "msg=\"ready to serve\" component=boot startup_ms=",
             &signal,
             "msg=\"requests drained\" component=boot duration_ms=",
             "msg=\"data flushed on shutdown\" component=boot duration_ms=",
@@ -169,102 +154,6 @@ fn sigterm_stops_the_server_cleanly() {
 #[test]
 fn sigint_stops_the_server_cleanly() {
     stops_cleanly(libc::SIGINT, "interrupt");
-}
-
-fn drain_ms(out: &str) -> f64 {
-    let line = out
-        .lines()
-        .find(|l| l.contains("msg=\"requests drained\""))
-        .unwrap_or_else(|| panic!("no requests drained in {out}"));
-    let at = line.find("duration_ms=").expect("duration_ms") + "duration_ms=".len();
-    let digits: String = line[at..]
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    digits.parse().expect("drain duration")
-}
-
-#[test]
-fn sigterm_closes_the_idle_tcp_connections_without_waiting_for_the_timeout() {
-    let dir = TempDir::new();
-    let server = Server::start(dir.path());
-    let tcp = SocketAddr::from(([127, 0, 0, 1], server.tcp));
-
-    let silent = TcpStream::connect(tcp).expect("connect");
-    let mut answered = TcpStream::connect(tcp).expect("connect");
-    answered.write_all(b"PING\n").expect("ping");
-    let mut pong = [0u8; 5];
-    answered.read_exact(&mut pong).expect("pong");
-    assert_eq!(&pong, b"PONG\n");
-    let mut partial = TcpStream::connect(tcp).expect("connect");
-    partial.write_all(b"PING").expect("partial line");
-    std::thread::sleep(Duration::from_millis(200));
-
-    server.signal(libc::SIGTERM);
-    let (status, out, err) = server.wait();
-
-    assert_eq!(status.code(), Some(0), "{status:?}\n{out}\n{err}");
-    assert_eq!(err, "");
-    assert!(!out.contains("msg=\"connection error\""), "{out}");
-    assert!(drain_ms(&out) < 4000.0, "{out}");
-    for (name, mut conn) in [
-        ("silent", silent),
-        ("answered", answered),
-        ("partial", partial),
-    ] {
-        let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
-        let mut rest = Vec::new();
-        match conn.read_to_end(&mut rest) {
-            Ok(_) => assert!(rest.is_empty(), "{name}: {rest:?}"),
-            Err(e) => panic!("{name}: {e}"),
-        }
-    }
-}
-
-#[test]
-fn sigterm_stops_within_the_drain_timeout_with_a_tcp_client_that_does_not_read() {
-    let dir = TempDir::new();
-    let server = Server::start_with(dir.path(), "", "debug");
-    let mut conn =
-        TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], server.tcp))).expect("connect");
-    let mut set = b"SET big ".to_vec();
-    set.extend(std::iter::repeat_n(b'x', 100_000));
-    set.push(b'\n');
-    conn.write_all(&set).expect("set");
-    let mut ok = [0u8; 3];
-    conn.read_exact(&mut ok).expect("answer");
-    assert_eq!(&ok, b"OK\n");
-    conn.write_all(&b"GET big\n".repeat(400)).expect("gets");
-    conn.set_nonblocking(true).expect("nonblocking");
-    let mut unread = vec![0u8; 100_000];
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !matches!(conn.peek(&mut unread), Ok(n) if n == unread.len()) {
-        assert!(Instant::now() < deadline, "no answer to the GET lines");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    std::thread::sleep(Duration::from_millis(200));
-
-    server.signal(libc::SIGTERM);
-    let (status, out, err) = server.wait_within(Duration::from_secs(20));
-
-    assert_eq!(status.code(), Some(0), "{status:?}\n{out}\n{err}");
-    assert_eq!(err, "");
-    assert!(!out.contains("msg=\"connection error\""), "{out}");
-    let drained = drain_ms(&out);
-    assert!((4000.0..10000.0).contains(&drained), "{out}");
-    let at = positions(
-        &out,
-        &[
-            "msg=\"shutdown requested\" component=boot signal=terminated\n",
-            "msg=\"connection ended\" component=tcp op=flush remote_addr=127.0.0.1 err=\"Broken pipe (os error 32)\"\n",
-            "msg=\"connection closed\" component=tcp remote_addr=127.0.0.1 duration_ms=",
-            "msg=\"requests drained\" component=boot duration_ms=",
-            "msg=\"data flushed on shutdown\" component=boot duration_ms=",
-            "msg=\"shutdown complete\" component=boot uptime=",
-        ],
-    );
-    assert!(at.windows(2).all(|w| w[0] < w[1]), "{out}");
-    drop(conn);
 }
 
 #[test]

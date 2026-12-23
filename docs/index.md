@@ -2,7 +2,7 @@
 
 ElysianDB turns raw JSON into a complete backend instantly.
 
-It combines its own storage engine, designed together with the API, an auto-generated REST API, advanced querying, and optional KV/TCP interfaces into a single, high-performance binary.
+It combines its own storage engine, designed together with the API, an auto-generated REST API, advanced querying, and an optional KV interface into a single, high-performance binary.
 
 This document explains how to use ElysianDB, its features, configuration, storage engine, and runtime behavior.
 
@@ -15,7 +15,7 @@ ElysianDB lets you store and query data instantly — with or without defining s
 
 You can:
 
-* Use it as a **fast key–value store** (HTTP or TCP)
+* Use it as a **fast key–value store** (HTTP)
 * Use it as an **instant backend** with **auto‑generated REST APIs**
 * Combine both modes for hybrid usage
 
@@ -50,7 +50,8 @@ server:
     maxRequestBodyMB: 0   # 0 = 4
     maxHeaderKB: 0        # 0 = 64
     queueTimeoutMs: 0     # 0 = 10000, -1 = no limit
-  tcp:  { enabled: true,  host: 127.0.0.1, port: 8088, maxLineKB: 0 }   # 0 = 128
+    allowedHosts: []      # host names accepted without authentication (see Allowed hosts)
+  tcp:  { enabled: false, host: 127.0.0.1, port: 8088, maxLineKB: 0 }   # deprecated, the port is not opened
 log:
   level: info
   format: text
@@ -116,13 +117,14 @@ Every key added after 0.2.4 is optional. Their defaults keep the 0.2.4 answers, 
 | **store.memory.limitMB**             | Memory budget. When set, the whole process is kept within it whatever the volume (see Memory budget below). `0` (default) means no budget |
 | **server.http**                      | Enables and configures the HTTP REST/KV interface                                     |
 | **server.http.cors.allowedOrigins**  | Origins allowed to call the HTTP API from a browser (see CORS below). Empty by default |
+| **server.http.allowedHosts**         | Host names accepted when authentication is disabled, besides IP addresses, names without a dot and local names. `[]` accepts only those; `"*"` accepts every host. When the key is not set, the check only runs if `server.http.host` is a loopback address. Ignored when authentication is enabled (see Allowed hosts below) |
 | **server.http.trustedProxies**       | Addresses or CIDR ranges of the reverse proxies in front of ElysianDB (see Reverse proxy below). Empty by default |
 | **server.http.readTimeoutSeconds**   | HTTP read timeout. Default `3`                                                        |
 | **server.http.writeTimeoutSeconds**  | HTTP write timeout. Default `3`                                                       |
 | **server.http.maxRequestBodyMB**     | Largest request body. A larger body is answered `400` with the plain-text body `request body too large`, and the connection is closed. `0` (default) or a negative value means 4. `GET /api/backup` and `POST /api/restore` have no limit, and `POST /api/import` follows `api.import.maxBodyMB` |
 | **server.http.maxHeaderKB**          | Largest request head (request line and headers). A larger head is answered `431` with the plain-text body `request header fields too large`, and the connection is closed. `0` (default) or a negative value means 64 |
 | **server.http.queueTimeoutMs**       | Longest wait of a request before an HTTP worker takes it and, for lists, `POST /api/query` and reads by id on an entity with a `post_read` hook, before it is admitted (see Overload and timeouts). Past it, the request is answered `503` `{"error":"server busy"}` with `Retry-After: 1` and is not run; the connection of a request still waiting for a worker is also closed. `0` (default) means 10000, `-1` no limit. A request may be answered the same way earlier when the queue of the workers stays slow or full (see Overload and timeouts). `GET` and `HEAD` requests without a body to `/health` and `/ready` have a queue of their own. `api.query.queueTimeoutMs` sets the wait of the heavy lane, after admission, once a worker runs the request |
-| **server.tcp**                       | Enables and configures the TCP text protocol interface (see TCP Protocol below) |
+| **server.tcp**                       | Deprecated: the TCP port is not opened, whatever this setting says (see TCP Protocol below) |
 | **server.tcp.maxLineKB**             | Longest TCP command line, newline included. A longer line closes the connection (see TCP Protocol below). `0` (default) or a negative value means 128 |
 | **log.level**                        | Minimum level written: `debug`, `info` (default), `warn` or `error` (see Logging below) |
 | **log.format**                       | `text` (default, logfmt) or `json`                                                    |
@@ -718,7 +720,7 @@ A document whose own id is missing or different is saved under the id it is stor
 A backup fails when a KV key is not valid UTF-8 or when its value cannot be read, and gives the number of such keys.
 
 1. List their names, on a stopped instance only: `elysiandb backup --show-keys`. It writes no archive: it prints the names of the KV keys that cannot be saved or read, encoded for an address, and exits with an error. These names can contain secrets: protect this output.
-2. A name followed by a cause in parentheses is a key whose value cannot be read. Do not delete it first: if log files were moved, stop the server and put the originals back. Otherwise write the key again with `PUT /kv/<name>`, with the name itself and not its encoded form, or leave it out with `elysiandb backup --skip-unreadable`: `skipped_kv_keys` counts these keys in the manifest, without their names. Delete the other keys. Start the server and send, with an administrator account, `DELETE /kv/` followed by the printed name. For a key printed as `%FFabc`, that is `DELETE /kv/%FFabc`. `GET` on the same path shows the value as text; to keep an exact copy, stop the server and copy the data folder. A name too long for the request line needs a larger `server.http.max_header_kb`.
+2. A name followed by a cause in parentheses is a key whose value cannot be read. Do not delete it first: if log files were moved, stop the server and put the originals back. Otherwise write the key again with `PUT /kv/<name>`, with the name itself and not its encoded form, or leave it out with `elysiandb backup --skip-unreadable`: `skipped_kv_keys` counts these keys in the manifest, without their names. Delete the other keys. Start the server and send, with an administrator account, `DELETE /kv/` followed by the printed name. For a key printed as `%FFabc`, that is `DELETE /kv/%FFabc`. `GET` on the same path shows the value as text; to keep an exact copy, stop the server and copy the data folder. A name too long for the request line needs a larger `server.http.maxHeaderKB`.
 3. A name that holds `*` or `?` gets no address, because such a name is deleted by pattern. Never send `%2A` alone: `DELETE /kv/%2A` deletes every key. To delete such a key:
     1. Stop ElysianDB, copy the data folder and start it again.
     2. Write the name in its protected form: `%5C` before each `*` and each `\`, and `%XX` for every byte that is not a letter or a digit. The key made of `a*` and the byte `F6` is `a%5C%2A%F6`, and the key made of `a?` and the byte `F6` is `a%3F%F6`.
@@ -750,6 +752,11 @@ Other routes keep their limits. On a stopped instance, `elysiandb backup` reads 
 Before the upgrade, stop the server and run `elysiandb repair-log --check` with the new version on its data folder: it changes nothing and says what to do.
 
 If the `log` folder holds `.damaged` files from an earlier start, keep them there until two checkpoints of the new version have succeeded after new writes. The first start on a folder written by an earlier version rebuilds its indexes in the background. Until it ends, filtered and sorted lists are slower. If an index of the earlier version cannot be read, the log can show `a background task failed, it will run again` once, with the task `page cleaning`. The index is built again from the documents.
+
+### Behavior changes since 0.4.0
+
+* Without authentication, ElysianDB checks the host name of HTTP requests when `server.http.allowedHosts` is set, as in the files of the repository and of the Docker image, or when it is not set and `server.http.host` is a loopback address. A name with a dot that is neither local nor listed is answered `403` (see Allowed hosts).
+* `GET /config` shows `AllowedHosts` under `Server.HTTP`.
 
 ### Upgrading from 0.2.4
 
@@ -1851,7 +1858,7 @@ Using `includes=all` expands all linked entities recursively.
 
 ## Authentication
 
-ElysianDB supports optional authentication to protect all REST, KV and TCP endpoints. Three modes are available: `basic`, `user` and `token`.
+ElysianDB supports optional authentication to protect all REST and KV endpoints. Three modes are available: `basic`, `user` and `token`.
 When you boot ElysianDB on a data folder that has no account, a default user (username: "admin", password: "admin") is created.
 
 ### Default admin password
@@ -2104,9 +2111,11 @@ location / {
 ```
  Without `trustedProxies`, ElysianDB ignores `X-Forwarded-For`, and every client of the proxy shares the proxy address for failed logins. A request that carries a forwarding header (`X-Forwarded-For`, `X-Real-IP` or `Forwarded`) never counts as coming from the local machine, so the default admin password is refused through a proxy that is not listed. Requests from an address listed in trustedProxies never count as local.
 
+Without authentication, ElysianDB also checks the name in the `Host` header it receives (see Allowed hosts). A proxy that sends a local name or an IP address, such as `127.0.0.1:8089`, is accepted. A proxy that keeps the public name needs that name in `server.http.allowedHosts`.
+
 ### HTTP response headers
 
-Every HTTP response carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` and `Referrer-Policy: no-referrer`.
+HTTP responses carry `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` and `Referrer-Policy: no-referrer`, except those sent before routing, such as the `204` to an `OPTIONS` request and the `403` for a refused host name or a refused cross-origin write.
 
 * API responses also carry `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'` and, unless the route sets its own, `Cache-Control: no-store`.
 * Admin UI responses (`/admin`) carry a `Content-Security-Policy` that only allows scripts, styles, fonts, images, workers and requests from ElysianDB itself. The Admin UI loads nothing from other sites, the script editor of the hooks page included.
@@ -2129,6 +2138,44 @@ A write that the server refuses because it cannot write to disk (`503` or `507`)
 Browser requests that change data (any method other than `GET`, `HEAD` and `OPTIONS`) from a page of another origin are refused with `403 {"error":"cross-origin request rejected"}`, unless that origin is allowed. ElysianDB recognizes them from the `Sec-Fetch-Site` and `Origin` headers that browsers add; a page on another port or another subdomain of the same site counts as another origin.
 
 The list is empty by default: only same-origin pages, such as the Admin UI served at `/admin`, can call the API from a browser. `"*"` allows every origin, with credentials, which lets any website send requests with the session cookie of a logged-in user: only use it for local development. Clients that are not browsers (servers, scripts, mobile apps) send neither header and are not affected by CORS or by this check.
+
+### Allowed hosts
+
+When authentication is disabled, `server.http.allowedHosts` lists the host names by which a request may reach the HTTP server:
+
+```yaml
+server:
+  http:
+    allowedHosts: ["db.example.com"]
+```
+
+The name checked is the one of the `Host` header, without its port.
+
+These are accepted without being listed:
+
+* requests without a `Host` header;
+* IP addresses;
+* names without a dot, such as `localhost` or a Docker service name;
+* names that end in `.localhost`, `.local`, `.internal`, `.svc`, `.lan`, `.test` or `.home.arpa`.
+
+Without authentication, names with a dot that are not local names, such as `elysiandb.myproject_default` in Docker or `db.default` in Kubernetes, must be listed: `allowedHosts: ["db.default"]`.
+
+An entry is a host name or an IP address, compared without regard to case, port or final dot. `"*"`, with its quotes, accepts every host. ElysianDB does not start with an entry that holds a scheme, a port, a path or a wildcard such as `*.example.com`, nor with `allowedHosts:` without a value: write `[]`.
+
+`[]` accepts only the names above. When the key is not set, the check only runs if `server.http.host` is a loopback address (`localhost`, `127.x.x.x` or `::1`); on any other address every host is accepted, and the startup warning about disabled authentication says which line to add. When authentication is enabled, the key is ignored.
+
+A request for another name is answered `403` `{"error":"this host name is not allowed: add it to server.http.allowedHosts, or enable security.authentication"}` and does nothing; an `OPTIONS` request is still answered `204`. `/health` and `/ready` answer every host.
+
+A site on another domain that calls a database without a password by a real domain name needs both settings: the address of the site in `allowedOrigins`, and the name of the database in `allowedHosts`. At most one refused name a minute is written in the log.
+
+Four setups without authentication need the name in `server.http.allowedHosts`:
+
+* the Docker image, whose file sets `allowedHosts: []`, called by a real domain name or by `name.namespace`: mount your own file with `allowedHosts: ["db.example.com"]`, or `allowedHosts: ["db.default"]`;
+* an older configuration file that listens on a loopback address, behind a proxy or a tunnel that keeps the public name: add `allowedHosts: ["db.example.com"]`;
+* an older configuration file that listens on a loopback address, called by a name with a dot that is not a local name and that the hosts file points to this machine: add `allowedHosts: ["db.example.com"]`;
+* `elysian.yaml`, which sets `allowedHosts: []`, with authentication turned off by hand, called by a real domain name: set `allowedHosts: ["db.example.com"]`.
+
+When `http` is written on one line, add the key inside the braces, as in `http: { enabled: true, host: 127.0.0.1, port: 8089, allowedHosts: ["db.example.com"] }`: a line added below such a line is not valid YAML.
 
 ### Admin-only routes in user mode
 
@@ -3024,6 +3071,8 @@ A `PUT` without `ttl` (or with `ttl=0`) on a key that has not expired yet replac
 
 ## TCP Protocol (Redis‑style)
 
+**The TCP protocol is deprecated and disabled: ElysianDB 0.5.0 does not open the TCP port, even with `server.tcp.enabled: true`, and logs a `WARN` at startup. Use the KV HTTP API instead. The rest of this section applies to 0.4.0 and earlier.**
+
 A lightweight text protocol for direct, low‑latency access.
 
 **Commands:**
@@ -3155,7 +3204,7 @@ Run tests:
 make test
 ```
 
-Run the TCP benchmark:
+Run the TCP benchmark, against ElysianDB 0.4.0 or earlier only:
 
 ```bash
 make tcp_benchmark
@@ -3385,23 +3434,25 @@ These commands are not available when using the `token` authentication mode. The
 ## Docker
 
 ```bash
-docker run --rm -p 8089:8089 -p 8088:8088 taymour/elysiandb:latest
+docker run --rm -p 127.0.0.1:8089:8089 taymour/elysiandb:latest
 ```
+
+The default configuration disables authentication, so these commands publish the port on `127.0.0.1` only. Enable authentication before you open it to a network.
 
 With persistence:
 
 ```bash
 docker run -d --name elysiandb \
-  -p 8089:8089 -p 8088:8088 \
+  -p 127.0.0.1:8089:8089 \
   -v elysian-data:/data \
   taymour/elysiandb:latest
 ```
 
-The image uses `docker/elysian.yaml`, with authentication and the Admin UI disabled. Mount your own configuration to change it:
+The image uses `docker/elysian.yaml`, with authentication and the Admin UI disabled. Its `server.http.allowedHosts` is `[]`: it answers requests for an IP address, a name without a dot or a local name. Another name, such as a real domain name or `name.namespace`, must be listed (see Allowed hosts). Mount your own configuration to change it:
 
 ```bash
 docker run -d --name elysiandb \
-  -p 8089:8089 \
+  -p 127.0.0.1:8089:8089 \
   -v elysian-data:/data \
   -v $(pwd)/elysian.yaml:/app/elysian.yaml:ro \
   taymour/elysiandb:latest

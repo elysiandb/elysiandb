@@ -43,11 +43,6 @@ pub fn log_configuration(path: &[u8]) {
         &cfg.server.http.host,
         cfg.server.http.port,
     );
-    let tcp = listener(
-        cfg.server.tcp.enabled,
-        &cfg.server.tcp.host,
-        cfg.server.tcp.port,
-    );
     BOOT_LOG.info(
         "configuration loaded",
         kv![
@@ -55,7 +50,7 @@ pub fn log_configuration(path: &[u8]) {
             "engine" => engine,
             "auth_mode" => auth_mode,
             "http" => http,
-            "tcp" => tcp,
+            "tcp" => "disabled",
             "admin_ui" => cfg.admin_ui.enabled,
             "crash_recovery" => cfg.store.crash_recovery.recovers(),
             "durability" => durability_name(storage::durability(&cfg)),

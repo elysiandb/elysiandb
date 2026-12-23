@@ -84,3 +84,73 @@ impl Encode for StringList {
         self.as_slice().is_empty()
     }
 }
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum HostList {
+    #[default]
+    Unset,
+    Blank,
+    Hosts(Vec<String>),
+}
+
+impl HostList {
+    pub fn hosts(&self) -> Option<&[String]> {
+        match self {
+            HostList::Hosts(hosts) => Some(hosts),
+            HostList::Unset | HostList::Blank => None,
+        }
+    }
+}
+
+impl Target for HostList {
+    const EXPECTED: Expected = Expected::Strings;
+
+    fn decode_scalar(&mut self, _scalar: &Scalar<'_>) -> Outcome {
+        Outcome::Mismatch
+    }
+
+    fn decode_sequence(
+        &mut self,
+        d: &mut Decoder<'_>,
+        n: usize,
+        null: bool,
+    ) -> Result<bool, Error> {
+        let mut hosts: Vec<String> = Vec::new();
+        let good = hosts.decode_sequence(d, n, null);
+        *self = HostList::Hosts(hosts);
+        good
+    }
+
+    fn scalar_null(&mut self, _null: bool) {
+        *self = HostList::Blank;
+    }
+
+    fn set_zero(&mut self) {
+        *self = HostList::Unset;
+    }
+
+    fn to_value(&self) -> Value {
+        match self.hosts() {
+            Some(hosts) => Value::Seq(hosts.iter().map(Target::to_value).collect()),
+            None => Value::Null,
+        }
+    }
+}
+
+impl Encode for HostList {
+    const NILABLE: bool = true;
+
+    fn encode(&self, e: &mut EncodeState) -> Result<(), JsonError> {
+        match self {
+            HostList::Hosts(hosts) => hosts.encode(e),
+            HostList::Unset | HostList::Blank => {
+                e.write_null();
+                Ok(())
+            }
+        }
+    }
+
+    fn is_empty_value(&self) -> bool {
+        self.hosts().is_none_or(<[String]>::is_empty)
+    }
+}

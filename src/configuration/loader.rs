@@ -3,9 +3,10 @@ use crate::durable::FsError;
 use crate::gocompat::json::{self, Encode, EncodeState, quote_text};
 use crate::gocompat::strings::{to_lower, trim_space};
 use crate::log::{self, Attr, ToValue, Value};
-use crate::yaml::{self, StringList};
+use crate::yaml::{self, HostList, StringList};
 use std::fmt;
 use std::io::Read;
+use std::net::IpAddr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -51,6 +52,7 @@ pub struct ServerConfig {
     max_request_body_mb: i64 = "maxRequestBodyMB",
     max_header_kb: i64 = "maxHeaderKB",
     queue_timeout_ms: i64 = "queueTimeoutMs",
+    allowed_hosts: HostList = "allowedHosts",
 }
 pub struct TcpServerConfig {
     enabled: bool = "enabled",
@@ -207,6 +209,7 @@ go_field_names! {
         max_request_body_mb => "MaxRequestBodyMB",
         max_header_kb => "MaxHeaderKB",
         queue_timeout_ms => "QueueTimeoutMs",
+        allowed_hosts => "AllowedHosts",
     }
     TcpServerConfig {
         enabled => "Enabled",
@@ -610,6 +613,45 @@ fn check_crash_recovery(c: &CrashRecoveryConfig) -> Result<(), LoadError> {
     ))
 }
 
+fn check_allowed_hosts(list: &HostList) -> Result<(), LoadError> {
+    if *list == HostList::Blank {
+        return invalid(
+            "server.http.allowedHosts is empty: set it to [] or list the host names to accept"
+                .to_string(),
+        );
+    }
+
+    for (i, entry) in list.hosts().unwrap_or_default().iter().enumerate() {
+        if !names_one_host_or_every_host(entry) {
+            return invalid(format!(
+                "server.http.allowedHosts[{i}] is {}: use a host name without scheme, port, path or wildcard, such as \"db.example.com\", or \"*\" to accept every host",
+                quote_text(entry.as_bytes())
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn names_one_host_or_every_host(entry: &str) -> bool {
+    let entry = entry.trim();
+    let address = entry
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(entry);
+    if entry == "*" || address.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+
+    let name = entry.strip_suffix('.').unwrap_or(entry);
+    name.split('.').all(|label| {
+        !label.is_empty()
+            && label
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    })
+}
+
 pub fn validate(cfg: &mut Config) -> Result<(), LoadError> {
     if let Err(err) = log::parse_level(&cfg.log.level) {
         return invalid(err.message().to_string());
@@ -680,6 +722,7 @@ pub fn validate(cfg: &mut Config) -> Result<(), LoadError> {
     }
 
     check_crash_recovery(&cfg.store.crash_recovery)?;
+    check_allowed_hosts(&cfg.server.http.allowed_hosts)?;
 
     for (name, v) in [
         ("api.query.maxQueued", cfg.api.query.max_queued),

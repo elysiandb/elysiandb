@@ -5,6 +5,7 @@ use crate::httpd::{
     Handler, METHOD_GET, METHOD_HEAD, METHOD_OPTIONS, RequestCtx, STATUS_FORBIDDEN,
 };
 
+use super::allowed_hosts::reject_unlisted_hosts;
 use super::cors::{cors, origin_is_allowed};
 
 pub const ADMIN_UI_CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
@@ -13,7 +14,9 @@ pub const API_CONTENT_SECURITY_POLICY: &str = "default-src 'none'; frame-ancesto
 const ADMIN_UI_PATH_PREFIX: &[u8] = b"/admin";
 
 pub fn protect(next: Handler) -> Handler {
-    cors(reject_cross_origin_writes(security_headers(next)))
+    cors(reject_unlisted_hosts(reject_cross_origin_writes(
+        security_headers(next),
+    )))
 }
 
 pub fn security_headers(next: Handler) -> Handler {

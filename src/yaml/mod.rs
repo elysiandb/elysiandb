@@ -13,7 +13,7 @@ mod yamlh;
 mod yamlprivateh;
 
 pub use decode::{Decoder, Fields, Outcome, Scalar, Target};
-pub use list::StringList;
+pub use list::{HostList, StringList};
 pub use node::{Document, Node, NodeKind, parse};
 pub use resolve::Resolved;
 pub use value::Value;

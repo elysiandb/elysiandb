@@ -14,6 +14,8 @@ use crate::storage;
 use crate::sync::{block_shutdown_signals, spawn};
 
 const SERVER_LOG: Logger = log::for_component("boot");
+const TCP_NOT_OPENED: &str = "TCP is enabled in the configuration, but it is deprecated and disabled in this version: the TCP port is not opened. Use the KV HTTP API instead.";
+const NO_PORT_OPEN: &str = "No port is open: HTTP is disabled and TCP is not available in this version. Set server.http.enabled to true.";
 
 const SHUTDOWN_DRAIN_TIMEOUT: StdDuration = StdDuration::from_secs(5);
 const SHUTDOWN_CLOSE_TIMEOUT: StdDuration = StdDuration::from_secs(3);
@@ -89,7 +91,10 @@ pub fn start_server() {
     }
 
     if cfg.server.tcp.enabled {
-        drop(spawn("tcp-listener", boot::init_tcp));
+        SERVER_LOG.warn(TCP_NOT_OPENED, &[]);
+        if !cfg.server.http.enabled {
+            SERVER_LOG.error(NO_PORT_OPEN, &[]);
+        }
     }
 
     boot::boot_monitoring();

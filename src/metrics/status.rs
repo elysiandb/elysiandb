@@ -310,9 +310,6 @@ fn public_listeners() -> Vec<String> {
     if cfg.server.http.enabled {
         hosts.push(cfg.server.http.host.clone());
     }
-    if cfg.server.tcp.enabled {
-        hosts.push(cfg.server.tcp.host.clone());
-    }
 
     hosts
 }
