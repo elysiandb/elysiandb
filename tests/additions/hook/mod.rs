@@ -89,6 +89,7 @@ pub fn setup_with(f: impl FnOnce(&mut Config)) -> Setup {
     let mut cfg = config(&dir.path().to_string_lossy(), true);
     f(&mut cfg);
     globals::set_config(Some(Arc::new(cfg)));
+    elysiandb::security::write_key("0123456789abcdef".repeat(64).as_bytes()).expect("users key");
     storage::load_db();
     storage::load_json_db();
 

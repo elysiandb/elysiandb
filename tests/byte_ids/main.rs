@@ -267,7 +267,7 @@ fn the_users_key_is_read_rune_by_rune_and_written_as_given() {
     let raw: &[u8] = b"k\xff\xfe1";
     let read = "k\u{fffd}\u{fffd}1".as_bytes();
     std::fs::write(key_file(), raw).expect("key file");
-    assert_eq!(security::create_key_file_or_get_key().expect("key"), read);
+    assert_eq!(security::users_key().expect("key"), read);
     assert_eq!(std::fs::read(key_file()).expect("key file"), raw);
 
     security::create_basic_user(&BasicUser {
@@ -291,7 +291,7 @@ fn the_users_key_is_read_rune_by_rune_and_written_as_given() {
     security::write_key(restored).expect("write key");
     assert_eq!(std::fs::read(key_file()).expect("key file"), restored);
     assert_eq!(
-        security::create_key_file_or_get_key().expect("key"),
+        security::users_key().expect("key"),
         "r\u{fffd}\u{fffd}(".as_bytes()
     );
 }

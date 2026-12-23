@@ -47,6 +47,9 @@ fn close() {
 }
 
 fn add_account(name: &str, role: Role) {
+    if security::users_key().is_err() {
+        security::write_key("0123456789abcdef".repeat(64).as_bytes()).expect("users key");
+    }
     security::create_basic_user(&BasicUser {
         username: name.as_bytes().to_vec(),
         password: PASSWORD.as_bytes().to_vec(),
@@ -225,7 +228,7 @@ fn test_an_empty_admin_is_only_replaced_with_the_password_from_the_variable() {
         if other {
             add_other_admin();
         } else {
-            security::create_key_file_or_get_key()
+            security::write_key("0123456789abcdef".repeat(64).as_bytes())
                 .unwrap_or_else(|err| panic!("cannot create the key: {err}"));
         }
         put_raw("admin", b"null");
@@ -331,7 +334,7 @@ fn test_a_failed_admin_write_is_refused_and_not_announced() {
 }
 
 #[test]
-fn test_without_other_accounts_a_failed_admin_creation_still_starts() {
+fn test_without_other_accounts_an_unreadable_key_only_stops_a_server_with_passwords() {
     let _serial = crate::serial();
     let dir = TempDir::new();
 
@@ -339,15 +342,44 @@ fn test_without_other_accounts_a_failed_admin_creation_still_starts() {
         let folder = dir.path().join(format!("data-{mode}"));
         unusable_key(&folder);
         let (path, port) = config(dir.path(), &folder, mode);
-        let s = spawn(&binary(), &path, port, &folder, None);
-        let log = s.log.string();
-        assert!(
-            log.contains("default admin creation failed"),
-            "{mode}: {log}"
-        );
-        s.terminate();
+        if mode == "user" {
+            let (code, text) = run_binary_with(&path, &[], "", "");
+            assert_eq!(code, Some(1), "{text}");
+            assert!(text.contains("cannot read the users key"), "{text}");
+        } else {
+            let s = spawn(&binary(), &path, port, &folder, None);
+            let log = s.log.string();
+            assert!(log.contains("cannot read the users key"), "{log}");
+            s.terminate();
+        }
+        assert!(folder.join(security::KEY_FILENAME).is_dir(), "{mode}");
         assert!(!holds_admin(&folder), "{mode}");
     }
+}
+
+#[test]
+fn test_an_empty_admin_without_a_key_is_replaced_once_the_key_is_made_again() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let folder = dir.path().join("data");
+    open(&folder);
+    put_raw("admin", b"null");
+    close();
+    let key = folder.join(security::KEY_FILENAME);
+    assert!(!key.exists());
+
+    refused(
+        dir.path(),
+        &folder,
+        PASSWORD,
+        "the users key is missing but accounts exist",
+    );
+    assert!(!key.exists());
+    assert_eq!(stored(&folder)[0].as_deref(), Some(&b"null"[..]));
+
+    std::fs::write(&key, format!("{}\n", "0123456789abcdef".repeat(64)))
+        .unwrap_or_else(|err| panic!("{err}"));
+    created_again(dir.path(), &folder, false);
 }
 
 #[test]
@@ -365,7 +397,7 @@ fn test_with_other_accounts_any_failed_admin_creation_refuses_the_start() {
         let (code, text) = run_binary_with(&path, &[], PASSWORD, "");
 
         assert_eq!(code, Some(1), "{mode}: {text}");
-        assert!(text.contains("default admin creation failed"), "{text}");
+        assert!(text.contains("cannot read the users key"), "{text}");
         assert!(!text.contains("it is created again"), "{text}");
     }
     assert!(!holds_admin(&folder));
@@ -406,6 +438,7 @@ fn test_accounts_of_a_type_missing_from_the_list_count() {
     let dir = TempDir::new();
     let folder = dir.path().join("data");
     open(&folder);
+    security::write_key("0123456789abcdef".repeat(64).as_bytes()).expect("users key");
     put_raw("other", br#"{"id":"other","username":"other"}"#);
     close();
 
@@ -449,7 +482,7 @@ fn test_a_command_creates_no_admin_when_accounts_exist() {
 
     let folder = dir.path().join("unlisted");
     open(&folder);
-    security::create_key_file_or_get_key()
+    security::write_key("0123456789abcdef".repeat(64).as_bytes())
         .unwrap_or_else(|err| panic!("cannot create the key: {err}"));
     put_raw("other", br#"{"id":"other","username":"other"}"#);
     close();
@@ -533,7 +566,7 @@ fn cut_the_first_start(folder: &Path, account_written: bool) {
     } else {
         security::init_basic_users_storage()
             .unwrap_or_else(|err| panic!("cannot create the accounts: {err}"));
-        security::create_key_file_or_get_key()
+        security::write_key("0123456789abcdef".repeat(64).as_bytes())
             .unwrap_or_else(|err| panic!("cannot create the key: {err}"));
     }
     let e = storage::engine().expect("the storage engine is not open");

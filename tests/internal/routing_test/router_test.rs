@@ -50,6 +50,7 @@ fn init_env(stats: bool, schema: bool, admin: bool) -> Env {
     cfg.api.schema.enabled = schema;
     cfg.admin_ui.enabled = admin;
     globals::set_config(Some(Arc::new(cfg.clone())));
+    security::write_key("0123456789abcdef".repeat(64).as_bytes()).expect("users key");
     storage::load_db();
     storage::load_json_db();
 

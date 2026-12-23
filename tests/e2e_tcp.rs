@@ -55,6 +55,7 @@ fn tcp_config(security: &SecurityConfig, port: u16) -> Config {
 fn start_tcp_server(security: SecurityConfig) -> SocketAddr {
     let addr = *TCP_SERVER_ADDR.get_or_init(|| {
         globals::set_config(Some(Arc::new(tcp_config(&security, 0))));
+        security::write_key("0123456789abcdef".repeat(64).as_bytes()).expect("users key");
         if let Err(e) = storage::open(storage::MODE_SERVER) {
             panic!("cannot open the store: {e}");
         }

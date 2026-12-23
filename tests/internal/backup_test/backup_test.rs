@@ -233,7 +233,7 @@ fn create_writes_the_manifest_first_and_checksums_every_file() {
         panic!("schemas must not be listed as an entity: {counts:?}");
     }
 
-    let key = security::create_key_file_or_get_key().expect("key");
+    let key = security::users_key().expect("key");
     if list[1].data != key {
         panic!("expected the users key in the archive");
     }
@@ -453,7 +453,7 @@ fn restore_leaves_the_data_untouched_on_an_invalid_archive() {
 
     folders.setup("");
     api::write_entity(b"keep", &mut object(r#"{"id":"k1"}"#));
-    let key_before = security::create_key_file_or_get_key().expect("key");
+    let key_before = security::users_key().expect("key");
 
     let invalid = rebuild(&archive, |name, data| {
         if name == backup::entity_path(b"book") {
@@ -475,7 +475,7 @@ fn restore_leaves_the_data_untouched_on_an_invalid_archive() {
         panic!("a refused archive must leave the data untouched");
     }
 
-    if security::create_key_file_or_get_key().expect("key") != key_before {
+    if security::users_key().expect("key") != key_before {
         panic!("a refused archive must leave the users key untouched");
     }
 }

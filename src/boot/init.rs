@@ -18,6 +18,7 @@ use super::admin_account::refuse_damaged_admin_at_server_start;
 use super::cache::boot_api_cache_cleaner;
 use super::hook::boot_hooks;
 use super::memory::apply_memory_limit;
+use super::users_key::refuse_unusable_users_key;
 
 pub(crate) const BOOT_LOG: Logger = log::for_component("boot");
 const STORAGE_LOG: Logger = log::for_component("storage");
@@ -132,6 +133,7 @@ pub fn init_db() {
     log_storage_loaded(&cfg, start);
 
     refuse_damaged_admin_at_server_start();
+    refuse_unusable_users_key();
     boot_acl();
     boot_hooks();
     boot_api_cache_cleaner();

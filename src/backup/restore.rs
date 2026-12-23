@@ -812,7 +812,7 @@ fn read_key<R: Read>(r: R) -> Result<Vec<u8>, BoxError> {
     }
 
     let key = strings::trim_space(&data);
-    if key.is_empty() || key.iter().any(|c| b" \t\r\n".contains(c)) {
+    if key.is_empty() || key.iter().any(|c| b" \t\r\n\0".contains(c)) {
         return Err(invalid_archive(format!(
             "{KEY_PATH} does not hold a valid key"
         )));

@@ -1822,7 +1822,7 @@ The `authentication` block must be nested under `security`. Written at the root 
 ## User Management (Basic Auth)
 
 When running in `basic` mode, users are stored in a core entity.
-Passwords are hashed with bcrypt after combining them with a server-generated secret stored in `users.key`, created when needed.
+Passwords are hashed with bcrypt after combining them with a server-generated secret stored in `users.key`, created at the first start.
 
 ---
 
@@ -1891,7 +1891,7 @@ After repeated failed logins, the server answers `429 Too Many Requests` with a 
 * Passwords are never stored in plaintext
 * Hashing is done using bcrypt
 * A per-instance secret key is used as part of the hashing process
-* Deleting `users.key` invalidates all stored password hashes
+* Keep a copy of `users.key`. If it is lost while accounts exist, no password can be verified, and in `basic` and `user` modes ElysianDB does not start: put the file back, or restore a backup. Without any copy, stop the server, run `openssl rand -hex 512 > users.key` in the data folder, then set a new password for each account with `elysiandb change-password`.
 * `GET /api/export` contains no password hashes: accounts and ACLs are left out of it
 * A backup archive holds `users.key` and the password hashes: store it like the data folder (see Backup and Restore)
 * In `token` mode, anyone with the token can fully access the API

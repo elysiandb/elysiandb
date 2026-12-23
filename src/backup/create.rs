@@ -117,7 +117,8 @@ fn prepare_skipping(
     };
 
     check_users_key()?;
-    let key = security::create_key_file_or_get_key()?;
+    let key = security::users_key_in_service()?;
+    security::report_short_users_key(&key);
 
     let mut s = Source {
         now,

@@ -1,16 +1,14 @@
-use std::path::Path;
-
 use crate::engine::{self, StoredDocument};
 use crate::kv;
 use crate::log;
 use crate::storage;
 
 use super::basic_user::{
-    BasicHashedUser, DEFAULT_ADMIN_USERNAME, KEY_FILENAME, Role, SecurityError, USER_ENTITY,
-    change_user_password, create_key_file_or_get_key, hash_password,
+    BasicHashedUser, DEFAULT_ADMIN_USERNAME, Role, SecurityError, USER_ENTITY,
+    change_user_password, hash_password,
 };
-use super::config;
 use super::session::delete_user_sessions;
+use super::users_key::users_key;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum AdminAccount {
@@ -63,12 +61,10 @@ fn stored_password() -> Option<String> {
 }
 
 fn existing_users_key() -> Result<Vec<u8>, SecurityError> {
-    let path = format!("{}/{}", config().store.folder, KEY_FILENAME);
-    if !std::fs::metadata(Path::new(&path)).is_ok_and(|m| m.len() > 0) {
-        return Err(SecurityError::AdminKeyMissing(path));
-    }
-
-    create_key_file_or_get_key()
+    users_key().map_err(|err| match err {
+        SecurityError::KeyMissing(path) => SecurityError::AdminKeyMissing(path),
+        other => other,
+    })
 }
 
 fn write_admin_again(password: &[u8], cause: &str) -> Result<(), SecurityError> {

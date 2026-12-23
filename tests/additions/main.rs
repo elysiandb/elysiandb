@@ -113,6 +113,7 @@ mod unreadable_rights;
 mod unsaved_logout;
 mod unsaved_sessions;
 mod unwritable_names;
+mod users_key;
 mod verified_sessions;
 mod version_header;
 mod whole_addresses;

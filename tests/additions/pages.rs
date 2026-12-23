@@ -980,6 +980,7 @@ fn test_a_page_error_shows_the_same_message_as_before() {
     cfg.store.shards = 4;
     globals::set_config(Some(Arc::new(cfg)));
     storage::load_db();
+    elysiandb::security::write_key("0123456789abcdef".repeat(64).as_bytes()).expect("users key");
 
     let mut src = match backup::prepare(Time::now()) {
         Ok(src) => src,
