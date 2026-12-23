@@ -2,6 +2,7 @@ mod bench;
 mod chain;
 mod corpus;
 mod deep;
+mod freshness;
 mod partition;
 mod query_results;
 

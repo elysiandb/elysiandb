@@ -1,4 +1,5 @@
 use std::any::Any;
+use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -2466,6 +2467,17 @@ pub(crate) struct ViewToken {
     pub(crate) filters: Filters,
     pub(crate) core: bool,
     pub(crate) key: Vec<u8>,
+    pub(crate) generation: u64,
+    pub(crate) version: u64,
+    pub(crate) stale: Cell<bool>,
+}
+
+impl ViewToken {
+    fn check_age(&self, st: &ViewState) {
+        if st.generation != self.generation || st.lsn < self.version {
+            self.stale.set(true);
+        }
+    }
 }
 
 impl GoMethods for ViewToken {
@@ -2621,6 +2633,7 @@ impl Request {
             let start = Instant::now();
             match self.pinned_view(&v, &e) {
                 Ok((st, cold)) => {
+                    tok.check_age(&st);
                     return self.fold_with(rt, h, run, def, &v, &st, "", regs, free, cold, start);
                 }
                 Err((ViewErr::Refused, _)) => {}
@@ -2646,6 +2659,7 @@ impl Request {
             return Ok(Ok(None));
         }
 
+        tok.check_age(&st);
         self.fold_with(rt, h, run, def, &v, &st, &part_key, regs, free, cold, start)
     }
 
