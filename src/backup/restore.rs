@@ -5,7 +5,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::acl;
+use crate::acl::{self, Acl};
 use crate::api;
 use crate::archive::gzip;
 use crate::archive::tar::{self, TYPE_REG};
@@ -14,24 +14,27 @@ use crate::cache;
 use crate::configuration::Config;
 use crate::crypto::sha256::{self, Digest};
 use crate::durable::{self, Fs, filepath};
-use crate::engine;
+use crate::engine::{self, ByteFields};
 use crate::globals;
 use crate::gocompat::base64::STD_ENCODING;
-use crate::gocompat::errors::BoxError;
+use crate::gocompat::errors::{self, BoxError};
 use crate::gocompat::filepath as gofilepath;
 use crate::gocompat::json::{self, Decoder, Map, RawMessage, Subject, Value};
 use crate::gocompat::strings;
 use crate::gocompat::time::{RFC3339, Time};
 use crate::hook;
 use crate::json_struct;
+use crate::kv;
+use crate::log;
 use crate::schema::SCHEMA_ENTITY;
-use crate::security;
+use crate::security::{self, Role};
 use crate::storage;
 
 use super::archive::{
-    FORMAT, FORMAT_VERSION, IncompleteRestoreError, KEY_PATH, KV_ENCODING_BASE64, KV_PATH, KvEntry,
-    MANIFEST_PATH, Manifest, entity_path, hex, invalid_archive, json_text, quote, schema_path,
-    text, value_text,
+    AdminMissingError, ArchiveError, EntityManifest, FORMAT, FORMAT_VERSION,
+    INCOMPLETE_FORMAT_VERSION, IncompleteRestoreError, KEY_PATH, KV_ENCODING_BASE64, KV_PATH,
+    KvEntry, MANIFEST_PATH, Manifest, SUPPORTED_FORMAT_VERSION, UnfinishedRestoreError,
+    entity_path, hex, invalid_archive, json_text, quote, schema_path, text, value_text,
 };
 use super::create::{contains, create_temp, simple_document_id};
 
@@ -45,6 +48,8 @@ json_struct! {
         pub schemas: i64 => "schemas",
         pub kv_keys: i64 => "kv_keys",
         pub expired_kv_keys: i64 => "kv_keys_expired",
+        pub skipped: Vec<EntityManifest> => "skipped" [omitempty],
+        pub no_access: Vec<(String, String)> => -,
     }
 }
 
@@ -56,6 +61,12 @@ struct ArchiveReader<R: Read> {
 
 pub fn restore<R: Read + Seek + Send>(mut src: R) -> Result<Report, BoxError> {
     let manifest = verify_restore(&mut src)?;
+    if manifest.is_incomplete() {
+        return Err(invalid_archive(format!(
+            "the archive is incomplete, {}: restore it with `elysiandb restore` while ElysianDB is stopped",
+            manifest.missing_summary()
+        )));
+    }
 
     src.seek(SeekFrom::Start(0))?;
 
@@ -63,17 +74,33 @@ pub fn restore<R: Read + Seek + Send>(mut src: R) -> Result<Report, BoxError> {
 }
 
 pub fn verify<R: Read>(src: R) -> Result<Manifest, BoxError> {
-    verify_archive(src, false)
+    verify_archive(src, Limits::Ignored)
+}
+
+pub fn read_manifest<R: Read>(src: R) -> Result<Manifest, BoxError> {
+    open_archive(src)?.read_manifest()
 }
 
 pub fn verify_restore<R: Read>(src: R) -> Result<Manifest, BoxError> {
-    verify_archive(src, true)
+    verify_archive(src, Limits::Restore)
 }
 
-fn verify_archive<R: Read>(src: R, limited: bool) -> Result<Manifest, BoxError> {
+pub fn verify_written<R: Read>(src: R) -> Result<Manifest, BoxError> {
+    verify_archive(src, Limits::Written)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Limits {
+    Ignored,
+    Restore,
+    Written,
+}
+
+fn verify_archive<R: Read>(src: R, limits: Limits) -> Result<Manifest, BoxError> {
     let mut archive = open_archive(src)?;
 
     let manifest = archive.read_manifest()?;
+    let mut over = OverLimit::default();
 
     for path in manifest.paths() {
         archive.next(&path)?;
@@ -84,11 +111,15 @@ fn verify_archive<R: Read>(src: R, limited: bool) -> Result<Manifest, BoxError> 
             &path,
             expected,
             &manifest.checker_for(&path),
-            limited,
+            limits,
+            &mut over,
         )?;
     }
 
     archive.end()?;
+    if over.total > 0 {
+        return Err(over.refusal(limits));
+    }
 
     Ok(manifest)
 }
@@ -97,7 +128,7 @@ enum Check<'m> {
     Key,
     Keys(i64),
     Schema(&'m [u8]),
-    Documents(i64),
+    Documents(i64, &'m [u8]),
     Unexpected,
 }
 
@@ -119,7 +150,7 @@ impl Manifest {
 
         for entity in &self.entities {
             if entity_path(entity.name.as_bytes()) == path {
-                return Check::Documents(entity.documents);
+                return Check::Documents(entity.documents, entity.name.as_bytes());
             }
         }
 
@@ -141,24 +172,47 @@ impl Manifest {
             )));
         }
 
-        if self.format_version > FORMAT_VERSION {
+        let incomplete = self.format_version == INCOMPLETE_FORMAT_VERSION && self.is_incomplete();
+        if self.format_version > FORMAT_VERSION && !incomplete {
+            let supported = if self.format_version > SUPPORTED_FORMAT_VERSION {
+                SUPPORTED_FORMAT_VERSION
+            } else {
+                FORMAT_VERSION
+            };
             return Err(invalid_archive(format!(
-                "format version {} is newer than the version {} supported by ElysianDB {}",
+                "format version {} is newer than the version {supported} supported by ElysianDB {}",
                 self.format_version,
-                FORMAT_VERSION,
                 globals::version()
             )));
         }
 
-        if self.kv_keys < 0 {
+        if self.format_version == FORMAT_VERSION && self.is_incomplete() {
             return Err(invalid_archive(format!(
-                "invalid KV key count {}",
-                self.kv_keys
+                "format version {FORMAT_VERSION} cannot list skipped documents"
             )));
         }
 
+        for entity in &self.skipped {
+            let listed = entity.listed_ids();
+            if entity.documents < 1
+                || listed > entity.documents
+                || (listed < entity.documents && !entity.ids_truncated)
+            {
+                return Err(invalid_archive(format!(
+                    "invalid skipped entry {}",
+                    json_text(entity)
+                )));
+            }
+        }
+
+        for count in [self.kv_keys, self.skipped_kv_keys] {
+            if count < 0 {
+                return Err(invalid_archive(format!("invalid KV key count {count}")));
+            }
+        }
+
         for entity in &self.entities {
-            if entity.name.as_bytes().is_empty() || entity.documents < 0 {
+            if entity.documents < 0 {
                 return Err(invalid_archive(format!(
                     "invalid entity entry {}",
                     json_text(entity)
@@ -192,21 +246,33 @@ impl Manifest {
     }
 }
 
-fn run_check<R: Read>(check: &Check<'_>, r: R, path: &str, limited: bool) -> Result<(), BoxError> {
+fn run_check<R: Read>(
+    check: &Check<'_>,
+    r: R,
+    path: &str,
+    limits: Limits,
+    over: &mut OverLimit,
+) -> Result<(), BoxError> {
     match check {
         Check::Key => read_key(r).map(|_| ()),
         Check::Keys(expected) => expect_count(path, *expected, KvReader::new(r, path).count()),
         Check::Schema(entity) => {
             let schema = read_schema(r, path, entity)?;
-            if limited && let Some(err) = map_reference_limit(schema) {
+            if limits != Limits::Ignored
+                && let Some(err) = map_reference_limit(schema)
+            {
                 return Err(invalid_archive(format!("{path}: {err}")));
             }
             Ok(())
         }
-        Check::Documents(expected) => {
+        Check::Documents(expected, entity) => {
             let mut documents = DocumentReader::new(r, path, true);
-            documents.limited = limited;
-            expect_count(path, *expected, documents.count())
+            documents.limits = limits;
+            documents.entity = entity.to_vec();
+            documents.over = std::mem::take(over);
+            let count = documents.count();
+            *over = std::mem::take(&mut documents.over);
+            expect_count(path, *expected, count)
         }
         Check::Unexpected => Err(invalid_archive(format!("unexpected file {path}"))),
     }
@@ -243,14 +309,15 @@ fn verify_entry<R: Read>(
     path: &str,
     expected_sum: &str,
     check: &Check<'_>,
-    limited: bool,
+    limits: Limits,
+    over: &mut OverLimit,
 ) -> Result<(), BoxError> {
     let mut tee = Tee {
         r,
         hash: Digest::new(),
     };
 
-    let check_err = run_check(check, &mut tee, path, limited);
+    let check_err = run_check(check, &mut tee, path, limits, over);
     if let Err(err) = io::copy(&mut tee, &mut io::sink()) {
         return Err(invalid_archive(format!("{path} cannot be read: {err}")));
     }
@@ -262,7 +329,72 @@ fn verify_entry<R: Read>(
     check_err
 }
 
-pub fn apply<R: Read + Send>(src: R, manifest: &Manifest) -> Result<Report, BoxError> {
+pub fn admin_account_to_create<R: Read + Seek>(
+    src: &mut R,
+    manifest: &Manifest,
+) -> Result<bool, BoxError> {
+    if !passwords_are_used() || holds_admin(src, manifest)? {
+        return Ok(false);
+    }
+
+    let password = std::env::var_os(security::ADMIN_PASSWORD_ENV_VAR).unwrap_or_default();
+    if security::validate_password(password.as_bytes()).is_err() {
+        return Err(Box::new(AdminMissingError));
+    }
+
+    Ok(true)
+}
+
+pub fn admin_account_stays_missing<R: Read + Seek>(
+    src: &mut R,
+    manifest: &Manifest,
+) -> Result<bool, BoxError> {
+    Ok(!passwords_are_used() && !holds_admin(src, manifest)?)
+}
+
+fn holds_admin<R: Read + Seek>(src: &mut R, manifest: &Manifest) -> Result<bool, BoxError> {
+    let position = src.stream_position()?;
+    src.seek(SeekFrom::Start(0))?;
+    let held = archive_holds_admin(&mut *src, manifest);
+    src.seek(SeekFrom::Start(position))?;
+    held
+}
+
+fn passwords_are_used() -> bool {
+    security::basic_authentication_is_enabled() || security::user_authentication_is_enabled()
+}
+
+fn archive_holds_admin<R: Read>(src: R, manifest: &Manifest) -> Result<bool, BoxError> {
+    let mut archive = open_archive(src)?;
+    archive.next(MANIFEST_PATH)?;
+    archive.next(KEY_PATH)?;
+    for entity in &manifest.schemas {
+        archive.next(&schema_path(entity.as_bytes()))?;
+    }
+
+    for entity in &manifest.entities {
+        let path = entity_path(entity.name.as_bytes());
+        archive.next(&path)?;
+        if entity.name.as_bytes() != security::USER_ENTITY.as_bytes() {
+            continue;
+        }
+
+        let mut accounts = DocumentReader::new(&mut archive.tr, &path, false);
+        while let Some((id, _)) = accounts.next_raw()? {
+            if id == security::DEFAULT_ADMIN_USERNAME.as_bytes() {
+                return Ok(true);
+            }
+        }
+
+        break;
+    }
+
+    Ok(false)
+}
+
+pub fn apply<R: Read + Seek + Send>(mut src: R, manifest: &Manifest) -> Result<Report, BoxError> {
+    admin_account_to_create(&mut src, manifest)?;
+
     let mut archive = open_archive(src)?;
 
     archive.next(MANIFEST_PATH)?;
@@ -274,10 +406,13 @@ pub fn apply<R: Read + Send>(src: R, manifest: &Manifest) -> Result<Report, BoxE
     mark_restoring()?;
     let _fatal = crate::sync::FatalOnPanic;
 
-    security::write_key(&key)?;
+    if let Err(err) = security::write_key(&key) {
+        return Err(Box::new(UnfinishedRestoreError { err: Box::new(err) }));
+    }
 
     match replace_data(&mut archive, manifest) {
-        Ok(report) => {
+        Ok(mut report) => {
+            report.skipped = manifest.skipped.clone();
             clear_restoring();
             Ok(report)
         }
@@ -323,7 +458,7 @@ fn replace_data<R: Read + Send>(
 
     restore_keys(archive, &mut report)?;
 
-    finish_restore()?;
+    report.no_access = finish_restore(&manifest.skipped)?;
 
     Ok(report)
 }
@@ -473,7 +608,7 @@ pub fn remove_abandoned_uploads() {
     }
 }
 
-fn finish_restore() -> Result<(), BoxError> {
+fn finish_restore(skipped: &[EntityManifest]) -> Result<Vec<(String, String)>, BoxError> {
     security::delete_all_sessions()?;
 
     if config().api.cache.enabled
@@ -482,13 +617,113 @@ fn finish_restore() -> Result<(), BoxError> {
         store.purge_all();
     }
 
-    security::init_admin_user_if_not_exists()?;
+    if passwords_are_used() {
+        match security::check_admin_account()
+            .and_then(|_| security::init_admin_user_if_not_exists())
+        {
+            Err(security::SecurityError::AdminDamaged(cause)) => log::error(
+                "the admin account is damaged",
+                kv![
+                    "component" => "security",
+                    "user" => security::DEFAULT_ADMIN_USERNAME,
+                    "err" => cause.as_str(),
+                    "hint" => "stop ElysianDB and copy the data folder first, then set a new password for admin with `elysiandb change-password`, or restore a backup with `elysiandb restore <file>`",
+                ],
+            ),
+            other => other?,
+        }
+    }
+
+    let written = if skips(skipped, acl::ACL_ENTITY) {
+        write_missing_acls()?
+    } else {
+        Vec::new()
+    };
 
     acl::init_acl()?;
 
     hook::init_hooks();
 
     storage::checkpoint_patiently()?;
+
+    check_accounts_and_acls(&written)?;
+
+    Ok(written
+        .into_iter()
+        .filter(|a| a.permissions == acl::new_permissions())
+        .map(|a| (text(&a.username), text(&a.entity)))
+        .collect())
+}
+
+pub fn skips(skipped: &[EntityManifest], entity: &str) -> bool {
+    skipped
+        .iter()
+        .any(|e| e.name.as_bytes() == entity.as_bytes())
+}
+
+fn write_missing_acls() -> Result<Vec<Acl>, BoxError> {
+    acl::init_acl_storage();
+
+    let entities = engine::list_public_entity_types();
+    let mut written = Vec::new();
+    for user in security::list_basic_users()? {
+        let (Some(Value::String(username)), Some(Value::String(role))) =
+            (user.get("username"), user.get("role"))
+        else {
+            continue;
+        };
+
+        let role = Role::new(role.as_str());
+        for entity in &entities {
+            let id = acl::get_acl_entity_id(username.as_bytes(), entity);
+            if engine::entity_exists(acl::ACL_ENTITY.as_bytes(), &id) {
+                continue;
+            }
+
+            let a = Acl {
+                username: username.as_bytes().to_vec(),
+                entity: entity.clone(),
+                permissions: if role.is_admin() {
+                    acl::default_permissions_for_role(&role)
+                } else {
+                    acl::new_permissions()
+                },
+            };
+            let fields = ByteFields::id(&id)
+                .with("username", &a.username)
+                .with("entity", &a.entity);
+            let refused = engine::write_entity_bytes(
+                acl::ACL_ENTITY.as_bytes(),
+                &mut a.to_data_map(),
+                &fields,
+            );
+            if let Some(err) = refused.first() {
+                return Err(errors::new(format!(
+                    "cannot write an ACL: {}",
+                    err.to_error()
+                )));
+            }
+
+            written.push(a);
+        }
+    }
+
+    Ok(written)
+}
+
+fn check_accounts_and_acls(written: &[Acl]) -> Result<(), BoxError> {
+    if passwords_are_used()
+        && !security::basic_user_exists(security::DEFAULT_ADMIN_USERNAME.as_bytes())
+    {
+        return Err(errors::new("the admin account was not written"));
+    }
+
+    for a in written {
+        let stored = acl::get_acl_entity_for_username(&a.entity, &a.username)?;
+        if stored.is_none_or(|s| s.permissions != a.permissions) {
+            return Err(errors::new("an ACL was not written"));
+        }
+    }
 
     Ok(())
 }
@@ -628,6 +863,19 @@ const ID_HASH_SIZE: usize = 16;
 
 type RawDocument = (Vec<u8>, Vec<u8>);
 
+const NAMED_ID_BYTES: usize = 128;
+
+fn shortened(id: &[u8]) -> String {
+    if id.len() <= NAMED_ID_BYTES {
+        return quote(id);
+    }
+    let mut end = NAMED_ID_BYTES;
+    while end > 0 && id[end] & 0xc0 == 0x80 {
+        end -= 1;
+    }
+    format!("{}...", quote(&id[..end]))
+}
+
 fn may_hold_references(raw: &[u8]) -> bool {
     contains(raw, b"@entity") || contains(raw, b"\\u")
 }
@@ -639,15 +887,66 @@ fn map_reference_limit(doc: Map) -> Option<ariane::Error> {
         .map(ariane::Error::from)
 }
 
-fn reference_limit(raw: &[u8]) -> Option<ariane::Error> {
-    if !may_hold_references(raw) {
-        return None;
+enum Refusal {
+    Limit(String),
+    Unreadable(String),
+}
+
+fn refused_by_restore(raw: &[u8]) -> Option<Refusal> {
+    match decode_map(raw) {
+        Ok(Some(doc)) if may_hold_references(raw) => {
+            map_reference_limit(doc).map(|err| Refusal::Limit(err.to_string()))
+        }
+        Ok(_) => None,
+        Err(err) => Some(Refusal::Unreadable(err.to_string())),
+    }
+}
+
+const NAMED_OVER_LIMIT: usize = 10;
+
+#[derive(Default)]
+struct OverLimit {
+    named: Vec<String>,
+    total: usize,
+}
+
+impl OverLimit {
+    fn add(&mut self, id: &[u8], entity: &[u8], reason: &str) {
+        if self.named.len() < NAMED_OVER_LIMIT {
+            self.named.push(format!(
+                "document {} of {}: {reason}",
+                shortened(id),
+                quote(entity)
+            ));
+        }
+        self.total += 1;
     }
 
-    let Ok(Some(doc)) = decode_map(raw) else {
-        return None;
-    };
-    map_reference_limit(doc)
+    fn refusal(&self, limits: Limits) -> BoxError {
+        let place = if limits == Limits::Restore {
+            " in the original database"
+        } else {
+            ""
+        };
+        let subject = if self.total == 1 {
+            "document is"
+        } else {
+            "documents are"
+        };
+        let more = match self.total - self.named.len() {
+            0 => String::new(),
+            n => format!("; and {n} more"),
+        };
+
+        Box::new(ArchiveError {
+            reason: format!(
+                "{} {subject} over the reference limits: {}{more}. Remove references or shorten their path in these documents{place}, then make a new backup",
+                self.total,
+                self.named.join("; ")
+            ),
+            over_reference_limits: true,
+        })
+    }
 }
 
 struct DocumentReader<R> {
@@ -655,7 +954,9 @@ struct DocumentReader<R> {
     path: String,
     line: i64,
     ids: Option<HashSet<[u8; ID_HASH_SIZE]>>,
-    limited: bool,
+    limits: Limits,
+    entity: Vec<u8>,
+    over: OverLimit,
 }
 
 impl<R: Read> DocumentReader<R> {
@@ -665,7 +966,9 @@ impl<R: Read> DocumentReader<R> {
             path: path.to_string(),
             line: 0,
             ids: checked.then(HashSet::new),
-            limited: false,
+            limits: Limits::Ignored,
+            entity: Vec::new(),
+            over: OverLimit::default(),
         }
     }
 
@@ -726,13 +1029,17 @@ impl<R: Read> DocumentReader<R> {
             }
         }
 
-        if self.limited
-            && let Some(err) = reference_limit(&raw)
-        {
-            return Err(invalid_archive(format!(
-                "{}, document {}: {err}",
-                self.path, self.line
-            )));
+        if self.limits != Limits::Ignored {
+            match refused_by_restore(&raw) {
+                Some(Refusal::Limit(reason)) => self.over.add(&id, &self.entity, &reason),
+                Some(Refusal::Unreadable(reason)) => {
+                    return Err(invalid_archive(format!(
+                        "{}, document {}: {reason}",
+                        self.path, self.line
+                    )));
+                }
+                None => {}
+            }
         }
 
         Ok(Some((id, raw)))
@@ -782,21 +1089,17 @@ impl<R: Read> KvReader<R> {
         self.line += 1;
 
         let key = entry.key.as_bytes();
-        if key.is_empty() || globals::is_api_key(key) {
+        if globals::is_api_key(key) {
             return Err(invalid_archive(format!(
-                "{}, entry {}: invalid key {}",
-                self.path,
-                self.line,
-                quote(key)
+                "{}, entry {}: invalid key",
+                self.path, self.line
             )));
         }
 
         if !self.keys.insert(key.to_vec()) {
             return Err(invalid_archive(format!(
-                "{}, entry {}: duplicate key {}",
-                self.path,
-                self.line,
-                quote(key)
+                "{}, entry {}: duplicate key",
+                self.path, self.line
             )));
         }
 

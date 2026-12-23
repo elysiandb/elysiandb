@@ -42,7 +42,7 @@ fn text(v: impl Into<String>) -> Value {
 }
 
 #[derive(Clone)]
-struct ReadGate {
+pub(crate) struct ReadGate {
     inner: Arc<dyn Fs>,
     armed: Arc<Mutex<Vec<Armed>>>,
 }
@@ -53,7 +53,7 @@ struct Gate {
 }
 
 impl ReadGate {
-    fn new() -> ReadGate {
+    pub(crate) fn new() -> ReadGate {
         ReadGate {
             inner: Arc::new(OsFs),
             armed: Arc::new(Mutex::new(Vec::new())),
@@ -76,7 +76,7 @@ impl ReadGate {
         Gate { reached, release }
     }
 
-    fn fail_once(&self, thread: &str, folder: &str) {
+    pub(crate) fn fail_once(&self, thread: &str, folder: &str) {
         let (reached, _) = mpsc::sync_channel(1);
         let (_, release) = mpsc::sync_channel(1);
         self.armed
@@ -91,7 +91,14 @@ impl ReadGate {
             });
     }
 
-    fn consumed(&self, thread: &str) -> bool {
+    pub(crate) fn disarm(&self) -> usize {
+        let mut armed = self.armed.lock().unwrap_or_else(|e| e.into_inner());
+        let left = armed.len();
+        armed.clear();
+        left
+    }
+
+    pub(crate) fn consumed(&self, thread: &str) -> bool {
         !self
             .armed
             .lock()
@@ -618,8 +625,8 @@ fn warming_leaves_the_value_cache_counters_as_before() {
     );
     assert_eq!(
         counted(&e, || put(&e, b"t", &tagged("y", "new", 2.0))),
-        (0, 1),
-        "an indexed rewrite drops the old value from the cache before it looks it up"
+        (1, 0),
+        "an indexed rewrite looks the old value up before it drops it from the cache"
     );
     assert_eq!(
         counted(&e, || put(&e, b"t", &tagged("w", "new", 2.0))),

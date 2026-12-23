@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
@@ -5,22 +7,27 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+use crate::ariane::{Engine, UnreadableKeys};
 use crate::durable::{FsError, filepath};
 use crate::globals::{self, GOLD, GRAY, RED, RESET};
 use crate::gocompat::errors::{self, BoxError};
 use crate::gocompat::json::quote_text;
+use crate::gocompat::utf8;
 use crate::legacy;
 use crate::security::{KEY_FILENAME, SESSIONS_FILENAME};
 use crate::storage;
 
 use super::cmd::{command_args, exit, printf};
 
-pub fn close_storage() {
+pub fn close_storage() -> bool {
     if let Err(err) = storage::close() {
         printf(format!(
             "{RED}Cannot close the data folder cleanly: {err}{RESET}\n"
         ));
+        return false;
     }
+
+    true
 }
 
 pub fn export_legacy() {
@@ -89,7 +96,22 @@ pub fn run_export_legacy<S: AsRef<[u8]>>(args: &[S]) -> Result<PathBuf, BoxError
         return Err(errors::new("the data folder is not open"));
     };
 
-    e.export_legacy(&folder)?;
+    let merged = merged_key_names(&e);
+    if !merged.is_empty() {
+        return Err(errors::new(merged_names_message(merged.len())));
+    }
+
+    let data = e.export_legacy(&folder).map_err(|err| {
+        match err.downcast_ref::<UnreadableKeys>() {
+            Some(keys) => errors::new(format!(
+                "KV keys that cannot be read: {}. Nothing was exported. If log files were moved, put the originals back. Otherwise write these keys again or delete them, see the documentation. {}",
+                keys.counted(),
+                globals::SHOW_KEYS_HINT
+            )),
+            None => err,
+        }
+    })?;
+    warn_renamed_keys(data.kv.keys().filter(|key| !utf8::valid(key)).count());
 
     let Some(cfg) = globals::config() else {
         panic!("the configuration is not set");
@@ -114,6 +136,48 @@ pub fn run_export_legacy<S: AsRef<[u8]>>(args: &[S]) -> Result<PathBuf, BoxError
     }
 
     Ok(folder)
+}
+
+fn merged_key_names(e: &Engine) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let exported =
+        |key: &[u8]| !key.starts_with(legacy::API_KEY_PREFIX.as_bytes()) && e.kv_get(key).is_some();
+    let mut renamed: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut merged = Vec::new();
+    for key in e.kv_keys() {
+        if utf8::valid(&key) || !exported(&key) {
+            continue;
+        }
+        match renamed.entry(utf8::decode_string(&key)) {
+            Entry::Occupied(first) => merged.push((first.get().clone(), key)),
+            Entry::Vacant(slot) => {
+                slot.insert(key);
+            }
+        }
+    }
+    for (name, key) in renamed {
+        if exported(name.as_bytes()) {
+            merged.push((name.into_bytes(), key));
+        }
+    }
+
+    merged
+}
+
+fn merged_names_message(pairs: usize) -> String {
+    format!(
+        "nothing was exported: pairs of KV keys that would get the same name in a 0.2.4 data folder: {pairs}. A value would be lost, see the documentation. {}",
+        globals::SHOW_KEYS_HINT
+    )
+}
+
+fn warn_renamed_keys(count: usize) {
+    if count == 0 {
+        return;
+    }
+
+    printf(format!(
+        "{RED}KV keys that are not valid UTF-8: {count}. A 0.2.4 data folder cannot hold their names: their invalid bytes are replaced.{RESET}\n"
+    ));
 }
 
 fn write_file(path: &Path, data: &[u8]) -> Result<(), FsError> {

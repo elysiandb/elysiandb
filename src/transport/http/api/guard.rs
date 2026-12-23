@@ -1,9 +1,11 @@
 use std::sync::Arc;
 
 use crate::api::{self, Guard, GuardError};
+use crate::ariane::Unreadable;
 use crate::globals;
+use crate::gocompat::errors::BoxError;
 use crate::gocompat::json::Map;
-use crate::httpd::{RequestCtx, STATUS_SERVICE_UNAVAILABLE};
+use crate::httpd::{RequestCtx, STATUS_INTERNAL_SERVER_ERROR, STATUS_SERVICE_UNAVAILABLE};
 use crate::metrics;
 use crate::query::{Filters, Query};
 use crate::transport::http::observe::{self, GUARD_KEY};
@@ -40,10 +42,44 @@ pub fn admission_refused(ctx: &mut RequestCtx) -> bool {
     true
 }
 
+fn send_unreadable(ctx: &mut RequestCtx) {
+    observe::set_rejected(ctx, "Error processing request");
+    ctx.response
+        .header
+        .set("Content-Type", "text/plain; charset=utf-8");
+    ctx.response.header.set("X-Elysian-Cache", "MISS");
+    ctx.set_status_code(STATUS_INTERNAL_SERVER_ERROR);
+    ctx.set_body_string("Error processing request");
+}
+
+pub(crate) fn refuse_unreadable_write(ctx: &mut RequestCtx, document: Unreadable) {
+    ctx.set_status_code(STATUS_INTERNAL_SERVER_ERROR);
+    api::note_write_failure(&(Box::new(document) as BoxError));
+}
+
+pub(crate) fn write_allowed(
+    ctx: &mut RequestCtx,
+    allowed: Result<bool, Unreadable>,
+    refuse: fn(&mut RequestCtx),
+) -> bool {
+    match allowed {
+        Ok(true) => true,
+        Ok(false) => {
+            refuse(ctx);
+            false
+        }
+        Err(document) => {
+            refuse_unreadable_write(ctx, document);
+            false
+        }
+    }
+}
+
 pub fn send_guard_error(ctx: &mut RequestCtx, err: GuardError) {
     ctx.response.header.set("Content-Type", "application/json");
 
     match err {
+        GuardError::Unreadable => send_unreadable(ctx),
         GuardError::Busy => {
             observe::set_rejected(ctx, "server busy");
             ctx.response.header.set("Retry-After", "1");

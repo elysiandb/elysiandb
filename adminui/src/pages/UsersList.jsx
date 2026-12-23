@@ -28,7 +28,11 @@ export default function UsersList() {
 
     const handleDelete = async (username) => {
         if (!window.confirm(t("users.confirmDelete", { username }))) return;
-        await deleteUser(username);
+        try {
+            await deleteUser(username);
+        } catch {
+            return;
+        }
         loadAll();
     };
 

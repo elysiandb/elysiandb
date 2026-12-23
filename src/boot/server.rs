@@ -12,7 +12,7 @@ use crate::httpd::{
     STATUS_BAD_REQUEST, STATUS_INSUFFICIENT_STORAGE, STATUS_INTERNAL_SERVER_ERROR,
     STATUS_SERVICE_UNAVAILABLE, Server, ServerConfig, bind_tcp4,
 };
-use crate::httprouter::Router;
+use crate::httprouter::{Router, trim_slashes};
 use crate::kv;
 use crate::log::{self, Logger};
 use crate::metrics::{self, HttpPathSample};
@@ -57,23 +57,21 @@ pub fn changes_data(ctx: &RequestCtx) -> bool {
         return false;
     }
 
-    let path = ctx.path();
-    if path.starts_with(b"/kv/") {
-        return true;
-    }
-    if !path.starts_with(b"/api/") {
+    let path = ctx.uri().path_original();
+    if ctx.is_post()
+        && matches!(
+            trim_slashes(path),
+            b"api/query" | b"api/security/login" | b"api/security/logout"
+        )
+    {
         return false;
     }
-    if path == b"/api/query" || path.starts_with(b"/api/security/log") {
-        return false;
-    }
-
-    true
+    path.starts_with(b"/kv/") || path.starts_with(b"/api/")
 }
 
 pub fn refuse_writes_without_disk(next: Handler) -> Handler {
     Arc::new(move |ctx: &mut RequestCtx| {
-        let reset = ctx.is_post() && ctx.path() == b"/reset";
+        let reset = ctx.is_post() && ctx.uri().path_original() == b"/reset";
         if !changes_data(ctx) && !reset {
             next(ctx);
             return;
@@ -101,8 +99,29 @@ pub fn refuse_writes_without_disk(next: Handler) -> Handler {
             send_refused_write(ctx, err);
         } else if let Some(failure) = failure {
             send_write_failure(ctx, failure);
+        } else {
+            return;
+        }
+
+        if ctx
+            .user_value::<bool>(http_api::PARTIAL_IMPORT_KEY)
+            .is_some()
+        {
+            warn_of_a_partial_import(ctx);
         }
     })
+}
+
+fn warn_of_a_partial_import(ctx: &mut RequestCtx) {
+    let mut body = ctx.response.body().to_vec();
+    if body.pop() != Some(b'}') {
+        return;
+    }
+
+    body.extend_from_slice(b",\"warning\":");
+    append_string(&mut body, http_api::PARTIAL_IMPORT_MESSAGE.as_bytes(), true);
+    body.push(b'}');
+    ctx.set_body(body);
 }
 
 #[doc(hidden)]
@@ -133,6 +152,7 @@ fn send_write_failure(ctx: &mut RequestCtx, failure: WriteFailure) {
         WriteFailure::ReferencePathTooLong => (STATUS_BAD_REQUEST, "reference path too long"),
         WriteFailure::TooManyReferences => (STATUS_BAD_REQUEST, "too many references"),
         WriteFailure::TooLarge => (STATUS_INSUFFICIENT_STORAGE, "write too large"),
+        WriteFailure::Unreadable => (STATUS_INTERNAL_SERVER_ERROR, "Error processing request"),
     };
 
     ctx.response.reset();

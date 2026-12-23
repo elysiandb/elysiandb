@@ -13,6 +13,7 @@ pub enum GuardError {
     Deadline,
     Abandoned,
     Busy,
+    Unreadable,
 }
 
 impl fmt::Display for GuardError {
@@ -21,6 +22,7 @@ impl fmt::Display for GuardError {
             GuardError::Deadline => "request deadline exceeded",
             GuardError::Abandoned => "request abandoned by the client",
             GuardError::Busy => "server busy",
+            GuardError::Unreadable => "a stored document cannot be read",
         })
     }
 }
@@ -220,6 +222,10 @@ pub fn charge(guard: Option<&Guard>, n: i64) -> Result<(), GuardError> {
 
 pub fn reserve(guard: Option<&Guard>, n: i64) -> Result<(), GuardError> {
     guard.map_or(Ok(()), |g| g.reserve(n))
+}
+
+pub(crate) fn unreadable(guard: Option<&Guard>) -> GuardError {
+    guard.map_or(GuardError::Unreadable, |g| g.fail(GuardError::Unreadable))
 }
 
 pub fn reject(guard: Option<&Guard>) -> GuardError {

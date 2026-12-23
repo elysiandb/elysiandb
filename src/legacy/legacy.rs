@@ -15,7 +15,7 @@ use crate::gocompat::base64::STD_ENCODING;
 use crate::gocompat::json::{
     self, Base64Bytes, Decode, DecodeState, Encode, EncodeState, Expected, Map, Subject,
 };
-use crate::gocompat::{strconv, strings};
+use crate::gocompat::{strconv, strings, utf8};
 use crate::json_struct;
 
 pub const DATA_FILE: &str = "elysiandb.json";
@@ -581,7 +581,7 @@ pub fn write(folder: &Path, d: &Data) -> Result<(), Error> {
         if kv.contains_key(k) {
             exp.entry(strconv::format_int(*at, 10))
                 .or_default()
-                .push(k.clone());
+                .push(utf8::decode_string(k).into_bytes());
         }
     }
 

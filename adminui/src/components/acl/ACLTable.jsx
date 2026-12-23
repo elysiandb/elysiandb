@@ -6,16 +6,16 @@ import { useACL } from "../../hooks/acl/useACL.js";
 const isEqual = (a, b) =>
     JSON.stringify(a) === JSON.stringify(b);
 
-export default function ACLTable({ username, entities, onUpdate }) {
+const ownValue = (values, key) =>
+    Object.hasOwn(values, key) ? values[key] : undefined;
+
+export default function ACLTable({ username, entities, changes, onUpdate }) {
     const { list, loadAll, loading } = useACL();
-    const [changes, setChanges] = useState({});
     const [showSpinner, setShowSpinner] = useState(false);
 
     useEffect(() => {
         loadAll(username);
-        setChanges({});
-        onUpdate({});
-    }, [username, loadAll, onUpdate]);
+    }, [username, loadAll]);
 
     useEffect(() => {
         let t;
@@ -38,7 +38,7 @@ export default function ACLTable({ username, entities, onUpdate }) {
     }, [list]);
 
     const handleChange = (entity, current, initial) => {
-        setChanges(prev => {
+        onUpdate(prev => {
             const next = { ...prev };
 
             if (isEqual(current, initial)) {
@@ -47,7 +47,6 @@ export default function ACLTable({ username, entities, onUpdate }) {
                 next[entity] = current;
             }
 
-            onUpdate(next);
             return next;
         });
     };
@@ -80,7 +79,8 @@ export default function ACLTable({ username, entities, onUpdate }) {
                     <td key={entity}>
                         <ACLCell
                             entity={entity}
-                            permissions={aclByEntity[entity]}
+                            permissions={ownValue(changes, entity) ?? ownValue(aclByEntity, entity)}
+                            initial={ownValue(aclByEntity, entity)}
                             onChange={handleChange}
                         />
                     </td>

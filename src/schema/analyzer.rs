@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use crate::globals::{self, CORE_FIELDS_PREFIX};
 use crate::gocompat::errors::{self, BoxError};
-use crate::gocompat::json::{Map, Value};
+use crate::gocompat::json::{MAX_NESTING_DEPTH, Map, Value};
 use crate::gocompat::utf8;
 use crate::json_struct;
 use crate::storage;
@@ -195,11 +195,11 @@ pub fn analyze_entity_schema(entity: &[u8], data: &Map) -> Map {
     schema_entity_to_storable_structure(&schema)
 }
 
-pub fn merge_analyzed_schema(entity: &[u8], existing: Option<&Map>, data: &Map) -> Map {
+pub fn merge_analyzed_schema(entity: &[u8], existing: Option<&Map>, data: &Map) -> Option<Map> {
     let required = strict_setting();
     let analyzed = analyze_fields(data, required);
     let Some(existing) = existing else {
-        return schema_entity_to_storable_structure(&Entity {
+        return storable_within_limit(&Entity {
             id: entity.to_vec(),
             fields: analyzed,
         });
@@ -210,16 +210,16 @@ pub fn merge_analyzed_schema(entity: &[u8], existing: Option<&Map>, data: &Map) 
         _ => Fields::new(),
     };
 
-    let mut merged = schema_entity_to_storable_structure(&Entity {
+    let mut merged = storable_within_limit(&Entity {
         id: entity.to_vec(),
         fields: merge_fields(existing_fields, analyzed),
-    });
+    })?;
 
     if let Some(manual) = existing.get("_manual") {
         merged.insert("_manual".to_string(), manual.clone());
     }
 
-    merged
+    Some(merged)
 }
 
 struct MergeFrame {
@@ -718,13 +718,20 @@ pub fn is_manual_schema(entity: &[u8], schema_data: Option<&Map>) -> bool {
 }
 
 pub fn schema_entity_to_storable_structure(entity: &Entity) -> Map {
+    storable_structure(&entity.id, fields_to_map(&entity.fields))
+}
+
+fn storable_structure(id: &[u8], fields: Map) -> Map {
     Map::from([
-        ("id".to_string(), Value::String(text(&entity.id))),
-        (
-            "fields".to_string(),
-            Value::Object(fields_to_map(&entity.fields)),
-        ),
+        ("id".to_string(), Value::String(text(id))),
+        ("fields".to_string(), Value::Object(fields)),
     ])
+}
+
+pub fn storable_within_limit(entity: &Entity) -> Option<Map> {
+    let (fields, depth) = fields_to_map_and_depth(&entity.fields);
+
+    (2 * depth < MAX_NESTING_DEPTH).then(|| storable_structure(&entity.id, fields))
 }
 
 fn field_map(v: &Field) -> Map {
@@ -742,17 +749,24 @@ struct ToMapFrame<'a> {
 }
 
 pub fn fields_to_map(fields: &Fields) -> Map {
+    fields_to_map_and_depth(fields).0
+}
+
+fn fields_to_map_and_depth(fields: &Fields) -> (Map, usize) {
+    let mut depth = 0;
     let mut stack = vec![ToMapFrame {
         iter: fields.iter(),
         out: Map::new(),
         pending: None,
     }];
     loop {
+        let level = stack.len();
         let Some(top) = stack.last_mut() else {
-            return Map::new();
+            return (Map::new(), depth);
         };
         match top.iter.next() {
             Some((_, v)) => {
+                depth = depth.max(level);
                 let m = field_map(v);
                 if v.fields.is_empty() {
                     top.out.insert(v.name.clone(), Value::Object(m));
@@ -767,10 +781,10 @@ pub fn fields_to_map(fields: &Fields) -> Map {
             }
             None => {
                 let Some(done) = stack.pop() else {
-                    return Map::new();
+                    return (Map::new(), depth);
                 };
                 let Some((name, mut m)) = done.pending else {
-                    return done.out;
+                    return (done.out, depth);
                 };
                 m.insert("fields".to_string(), Value::Object(done.out));
                 if let Some(parent) = stack.last_mut() {

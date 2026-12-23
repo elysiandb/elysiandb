@@ -172,7 +172,7 @@ impl URI {
 
         let mut host = host.to_vec();
         let mut uri = uri.to_vec();
-        if host.is_empty() || index_of(&uri, b"://").is_some() {
+        if has_http_prefix(&uri) {
             let (scheme, new_host, new_uri) = split_host_uri(&host, &uri);
             self.set_scheme(&scheme);
             host = new_host;
@@ -340,6 +340,13 @@ impl fmt::Display for URI {
 
 fn string_contains_ctl_byte(s: &[u8]) -> bool {
     s.iter().any(|&b| b < b' ' || b == 0x7f)
+}
+
+pub(crate) fn has_http_prefix(uri: &[u8]) -> bool {
+    [&b"http://"[..], b"https://"].iter().any(|prefix| {
+        uri.get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+    })
 }
 
 fn split_host_uri(host: &[u8], uri: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {

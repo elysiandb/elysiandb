@@ -115,6 +115,9 @@ impl Planner {
 
         let spec = composite_spec(&shape.eq_field, &shape.sort_field);
         if self.snap.has_index(&spec) {
+            if self.snap.index_dormant(&spec) {
+                self.e.ensure_index(self.snap.name(), &spec);
+            }
             return;
         }
 

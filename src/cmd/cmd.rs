@@ -4,6 +4,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::mem::ManuallyDrop;
 use std::os::fd::FromRawFd;
 use std::os::unix::ffi::OsStrExt;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::globals::{BOLD, RESET};
 use crate::gocompat::fmt::{fscanln_int, fscanln_word};
@@ -46,6 +47,7 @@ static STDIN: Mutex<Option<Input>> = Mutex::new(None);
 static STDOUT: Mutex<Option<Output>> = Mutex::new(None);
 static OS_ARGS: Mutex<Option<Vec<Vec<u8>>>> = Mutex::new(None);
 static FLAG_ARGS: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+static FAILED: AtomicBool = AtomicBool::new(false);
 
 pub fn get_available_commands() -> BTreeMap<&'static str, &'static str> {
     BTreeMap::from([
@@ -68,7 +70,7 @@ pub fn get_available_commands() -> BTreeMap<&'static str, &'static str> {
         ),
         (
             BACKUP_COMMAND,
-            "Write a full backup archive: elysiandb backup [--output <folder>] [--url <address of a live instance> [--user <name>] [--token <token>]]",
+            "Write a full backup archive: elysiandb backup [--output <folder>] [--skip-unreadable] [--url <address of a live instance> [--user <name>] [--token <token>]], or elysiandb backup --show-keys to print the names of the KV keys that block it, which can be secrets, without writing an archive",
         ),
         (
             RESTORE_COMMAND,
@@ -122,6 +124,14 @@ pub fn print_help() {
     for (name, help) in get_available_commands() {
         printf(format!("  {BOLD}{name}{RESET}  {help}\n"));
     }
+}
+
+pub(crate) fn mark_failed() {
+    FAILED.store(true, Ordering::SeqCst);
+}
+
+pub fn take_failed() -> bool {
+    FAILED.swap(false, Ordering::SeqCst)
 }
 
 pub fn set_printf(hook: Option<PrintfHook>) -> Option<PrintfHook> {

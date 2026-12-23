@@ -12,6 +12,7 @@
         "updating": "更新中...",
         "error": "错误：{message}",
         "unknownError": "未知错误",
+        "unmanageableName": "无法通过界面管理该名称：未做任何更改。文档中说明了此限制。",
         "username": "用户名",
         "password": "密码",
         "role": "角色",
@@ -26,7 +27,8 @@
         "label": "语言"
     },
     "login": {
-        "submit": "登录"
+        "submit": "登录",
+        "logoutNotSaved": "您已退出登录，但服务器无法保存此操作。磁盘修复后，请在重启服务器之前重新登录，或修改密码。"
     },
     "nav": {
         "toggle": "显示导航",
@@ -91,7 +93,10 @@
         "roleChanged": "用户角色修改成功",
         "roleChangeFailed": "修改用户角色失败",
         "deleted": "用户删除成功",
-        "deleteFailed": "删除用户失败"
+        "deleteFailed": "删除用户失败",
+        "unmanageableAccount": "无法通过界面管理此账户：未做任何更改。请停止 ElysianDB，然后运行“elysiandb change-password”或“elysiandb delete-user”。",
+        "spacedAccount": "无法通过界面管理此账户：未做任何更改。请停止 ElysianDB，然后运行“elysiandb change-password”或“elysiandb delete-user”，并用英文双引号（\"）把名称括起来。",
+        "ambiguousAccount": "无法通过界面管理此账户：有另一个账户的名称与它编码后的名称相同，因此未做任何更改。请停止 ElysianDB，然后运行“elysiandb change-password”或“elysiandb delete-user”，或者将名称中的每个字符编码后调用 API，例如 PUT /api/security/user/{account}/password。"
     },
     "acl": {
         "searchEntity": "搜索实体…",
@@ -102,6 +107,8 @@
         "updateFailed": "更新“{username}”的 ACL 失败",
         "restored": "已恢复“{username}”的默认 ACL",
         "restoreFailed": "恢复“{username}”的默认 ACL 失败",
+        "refusedTypes": "以下类型未更改“{username}”的访问权限：{types}。界面无法管理这些名称。API 不会解码类型名称：请按原样填写 <type>，发送 PUT /api/acl/{account}/<type>，若要恢复默认值则发送 PUT /api/acl/{account}/<type>/default。名称为 . 或 ..，或包含空格、/、# 或 ? 的无法发送。",
+        "loadFailed": "加载“{username}”的 ACL 失败",
         "overview": "权限概览",
         "permissions": {
             "read": "允许读取该实体的所有记录。",

@@ -31,7 +31,11 @@ export default function EntityTypesList() {
     const handleCreate = async () => {
         if (!newEntityName.trim()) return;
         const name = newEntityName.trim();
-        await createEntityType(name);
+        try {
+            await createEntityType(name);
+        } catch {
+            return;
+        }
         await loadAll();
         setSelectedState(name);
         closeModal();

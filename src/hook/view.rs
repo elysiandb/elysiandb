@@ -1,4 +1,5 @@
 use std::any::Any;
+use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -15,7 +16,7 @@ use talos::value::{Value, float_to_value};
 
 use crate::acl::{self, ReadMode};
 use crate::api::{self, Guard, GuardError};
-use crate::ariane::{Engine, Snapshot, StopToken, decode_map};
+use crate::ariane::{Engine, Snapshot, StopToken, is_stored_null};
 use crate::docpath;
 use crate::engine;
 use crate::gocompat::json::{self, Map};
@@ -578,6 +579,7 @@ pub(crate) struct View {
     pinned: AtomicBool,
     used: AtomicI64,
     refused: AtomicI64,
+    unreadable: AtomicBool,
     state: ArcSwapOption<ViewState>,
     bytes: AtomicI64,
     mu: Mutex<ViewMut>,
@@ -667,6 +669,7 @@ impl ViewSet {
             pinned: AtomicBool::new(false),
             used: AtomicI64::new(0),
             refused: AtomicI64::new(0),
+            unreadable: AtomicBool::new(false),
             state: ArcSwapOption::empty(),
             bytes: AtomicI64::new(0),
             mu: Mutex::new(ViewMut::default()),
@@ -801,6 +804,14 @@ fn fresh(st: Option<&Arc<ViewState>>, snap: &Snapshot) -> bool {
 }
 
 impl View {
+    fn unreadable(&self, err: String) -> ViewErr {
+        self.unreadable.store(true, Ordering::SeqCst);
+        self.refused
+            .store(unix_now() + VIEW_REFUSED_FOR, Ordering::SeqCst);
+
+        ViewErr::Other(err)
+    }
+
     fn release(&self) {
         let mut m = self.mu.lock();
         self.state.store(None);
@@ -944,12 +955,9 @@ impl View {
                 continue;
             };
 
-            let raw = d.bytes().map_err(|err| ViewErr::Other(err.to_string()))?;
+            let doc = api::decode_stored(&d).map_err(|err| self.unreadable(err.to_string()))?;
 
-            match decode_map(&raw) {
-                Ok(Some(doc)) => b.apply(seq, Some(&doc)),
-                _ => b.apply(seq, None),
-            }
+            b.apply(seq, doc.as_ref());
         }
 
         let next = b.finish();
@@ -995,17 +1003,25 @@ impl View {
                 }
             };
 
-            match decode_map(raw) {
+            if is_stored_null(raw) {
+                return true;
+            }
+
+            match api::decode_bytes(d, raw) {
                 Ok(Some(doc)) => {
                     b.apply(d.seq(), Some(&doc));
                     true
                 }
-                _ => true,
+                Ok(None) => true,
+                Err(err) => {
+                    failed = Some(err.to_string());
+                    false
+                }
             }
         });
 
         if let Some(err) = failed {
-            return Err(ViewErr::Other(err));
+            return Err(self.unreadable(err));
         }
 
         b.next.built = b.next.table.count();
@@ -1052,6 +1068,7 @@ impl View {
         self.bytes.fetch_add(b.delta, Ordering::SeqCst);
         memory::HOOK_RESULTS.add(b.delta);
         self.state.store(Some(Arc::new(b.next)));
+        self.unreadable.store(false, Ordering::SeqCst);
 
         Ok(())
     }
@@ -2466,6 +2483,17 @@ pub(crate) struct ViewToken {
     pub(crate) filters: Filters,
     pub(crate) core: bool,
     pub(crate) key: Vec<u8>,
+    pub(crate) generation: u64,
+    pub(crate) version: u64,
+    pub(crate) stale: Cell<bool>,
+}
+
+impl ViewToken {
+    fn check_age(&self, st: &ViewState) {
+        if st.generation != self.generation || st.lsn < self.version {
+            self.stale.set(true);
+        }
+    }
 }
 
 impl GoMethods for ViewToken {
@@ -2573,8 +2601,10 @@ impl Request {
         };
 
         if !h.bypass_acl
-            && acl::read_mode_for(self.username().as_bytes(), tok.target.as_bytes())
-                != ReadMode::ReadAll
+            && !matches!(
+                acl::read_mode_for(self.username().as_bytes(), tok.target.as_bytes()),
+                Ok(ReadMode::ReadAll)
+            )
         {
             return Ok(Ok(None));
         }
@@ -2621,6 +2651,7 @@ impl Request {
             let start = Instant::now();
             match self.pinned_view(&v, &e) {
                 Ok((st, cold)) => {
+                    tok.check_age(&st);
                     return self.fold_with(rt, h, run, def, &v, &st, "", regs, free, cold, start);
                 }
                 Err((ViewErr::Refused, _)) => {}
@@ -2646,6 +2677,7 @@ impl Request {
             return Ok(Ok(None));
         }
 
+        tok.check_age(&st);
         self.fold_with(rt, h, run, def, &v, &st, &part_key, regs, free, cold, start)
     }
 
@@ -2701,6 +2733,7 @@ pub fn views_ready() -> bool {
     for v in VIEWS.list() {
         if v.pinned.load(Ordering::SeqCst)
             && v.state.load().is_none()
+            && !v.unreadable.load(Ordering::SeqCst)
             && unix_now() >= v.refused.load(Ordering::SeqCst)
         {
             return false;

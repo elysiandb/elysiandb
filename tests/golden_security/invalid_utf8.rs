@@ -285,21 +285,27 @@ fn invalid_utf8_usernames_behave_as_in_go() {
         b"admin::e\xfc",
         br#"{"entity":"e\ufffd","id":"admin::e\ufffd","permissions":{"create":true,"delete":true,"owning_delete":true,"owning_read":true,"owning_update":true,"owning_write":true,"read":true,"update":true},"username":"admin"}"#,
     );
-    let raw = acl::get_acl_entity_for_username(RAW_ENTITY, b"admin").expect("raw acl");
+    let raw = acl::get_acl_entity_for_username(RAW_ENTITY, b"admin")
+        .unwrap()
+        .expect("raw acl");
     assert_eq!(raw.entity, "e\u{fffd}".as_bytes());
-    assert!(acl::can_create_entity(b"admin", RAW_ENTITY));
+    assert!(acl::can_create_entity(b"admin", RAW_ENTITY).unwrap());
 
     let mut read_only = acl::new_permissions();
     read_only[Permission::Read as usize] = true;
     acl::update_acl_entity_for_username(RAW_ENTITY, b"admin", read_only).expect("update");
-    let raw = acl::get_acl_entity_for_username(RAW_ENTITY, b"admin").expect("raw acl");
+    let raw = acl::get_acl_entity_for_username(RAW_ENTITY, b"admin")
+        .unwrap()
+        .expect("raw acl");
     assert!(raw.can(Permission::Read) && raw.can(Permission::Create));
     let replaced = acl::get_acl_entity_for_username("e\u{fffd}".as_bytes(), b"admin")
+        .unwrap()
         .expect("acl under the replacement character");
     assert!(replaced.can(Permission::Read) && !replaced.can(Permission::Create));
 
     acl::reset_acl_entity_to_default(RAW_ENTITY, b"admin").expect("reset");
     let replaced = acl::get_acl_entity_for_username("e\u{fffd}".as_bytes(), b"admin")
+        .unwrap()
         .expect("acl under the replacement character");
     assert!(replaced.can(Permission::Create));
 
@@ -389,8 +395,12 @@ fn invalid_utf8_names_are_written_as_in_go() {
         ),
     ];
     assert_eq!(acl_documents(), expected);
-    assert!(acl::get_acl_entity_for_username(RAW_ENTITY, b"admin").is_some());
-    assert!(acl::can_create_entity(b"admin", RAW_ENTITY));
+    assert!(
+        acl::get_acl_entity_for_username(RAW_ENTITY, b"admin")
+            .unwrap()
+            .is_some()
+    );
+    assert!(acl::can_create_entity(b"admin", RAW_ENTITY).unwrap());
 
     acl::init_acl().expect("init acl again");
     assert_eq!(acl_documents(), expected);

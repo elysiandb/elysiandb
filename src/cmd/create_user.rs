@@ -1,7 +1,7 @@
 use crate::globals::{self, GOLD, RED, RESET};
 use crate::security::{self, BasicUser, Role, SecurityError};
 
-use super::cmd::{print, printf, println, read_password, scanln_int, scanln_word};
+use super::cmd::{mark_failed, print, printf, println, read_password, scanln_int, scanln_word};
 
 pub fn create_user() {
     let Some(cfg) = globals::config() else {
@@ -11,6 +11,7 @@ pub fn create_user() {
         printf(format!(
             "{GOLD}Authentication is disabled in the configuration.{RESET}\n"
         ));
+        mark_failed();
         return;
     }
 
@@ -19,6 +20,7 @@ pub fn create_user() {
         printf(format!(
             "{GOLD}Create user command only supports basic and user authentication modes.{RESET}\n"
         ));
+        mark_failed();
         return;
     }
 
@@ -26,6 +28,7 @@ pub fn create_user() {
         Ok(user) => user,
         Err(message) => {
             println(message);
+            mark_failed();
             return;
         }
     };
@@ -56,6 +59,7 @@ fn failed_to_create(err: &SecurityError) {
     out.extend_from_slice(RESET.as_bytes());
     out.push(b'\n');
     printf(out);
+    mark_failed();
 }
 
 fn get_user_input() -> Result<BasicUser, String> {

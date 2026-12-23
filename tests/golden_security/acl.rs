@@ -68,7 +68,8 @@ fn acl_rows_match_go() {
     let found = acl::get_acl_entity_for_username(
         str_field(lookup, "entity").as_bytes(),
         str_field(lookup, "username").as_bytes(),
-    );
+    )
+    .unwrap();
     assert_eq!(
         String::from_utf8_lossy(&json::marshal(&found).expect("marshal")),
         str_field(lookup, "acl_json"),

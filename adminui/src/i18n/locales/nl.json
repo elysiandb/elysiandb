@@ -12,6 +12,7 @@
         "updating": "Bijwerken...",
         "error": "Fout: {message}",
         "unknownError": "Onbekende fout",
+        "unmanageableName": "Deze naam kan niet via de interface worden beheerd: er is niets gewijzigd. De documentatie legt deze beperking uit.",
         "username": "Gebruikersnaam",
         "password": "Wachtwoord",
         "role": "Rol",
@@ -26,7 +27,8 @@
         "label": "Taal"
     },
     "login": {
-        "submit": "Inloggen"
+        "submit": "Inloggen",
+        "logoutNotSaved": "U bent uitgelogd, maar de server kon dit niet opslaan. Zodra de schijf is hersteld, logt u opnieuw in voordat u de server herstart, of wijzigt u uw wachtwoord."
     },
     "nav": {
         "toggle": "Navigatie tonen",
@@ -91,7 +93,10 @@
         "roleChanged": "Rol van de gebruiker gewijzigd",
         "roleChangeFailed": "Rol van de gebruiker wijzigen mislukt",
         "deleted": "Gebruiker verwijderd",
-        "deleteFailed": "Gebruiker verwijderen mislukt"
+        "deleteFailed": "Gebruiker verwijderen mislukt",
+        "unmanageableAccount": "Dit account kan niet via de interface worden beheerd: er is niets gewijzigd. Stop ElysianDB en voer daarna ‘elysiandb change-password’ of ‘elysiandb delete-user’ uit.",
+        "spacedAccount": "Dit account kan niet via de interface worden beheerd: er is niets gewijzigd. Stop ElysianDB, voer daarna ‘elysiandb change-password’ of ‘elysiandb delete-user’ uit en zet de naam tussen rechte dubbele aanhalingstekens (\").",
+        "ambiguousAccount": "Dit account kan niet via de interface worden beheerd: een ander account heet zoals de gecodeerde naam ervan, dus is er niets gewijzigd. Stop ElysianDB en voer daarna ‘elysiandb change-password’ of ‘elysiandb delete-user’ uit, of roep de API aan met elk teken van de naam gecodeerd, bijvoorbeeld PUT /api/security/user/{account}/password."
     },
     "acl": {
         "searchEntity": "Entiteit zoeken…",
@@ -102,6 +107,8 @@
         "updateFailed": "ACL's voor ‘{username}’ bijwerken mislukt",
         "restored": "Standaard-ACL's hersteld voor ‘{username}’",
         "restoreFailed": "Standaard-ACL's voor ‘{username}’ herstellen mislukt",
+        "refusedTypes": "Toegangsrechten van ‘{username}’ niet gewijzigd voor deze typen: {types}. De interface kan hun namen niet beheren. De API decodeert typenamen niet: verstuur PUT /api/acl/{account}/<type>, of PUT /api/acl/{account}/<type>/default om te herstellen, met <type> precies zoals het is. Een naam die . of .. is, of een spatie, /, # of ? bevat, kan niet worden verzonden.",
+        "loadFailed": "ACL's voor ‘{username}’ laden mislukt",
         "overview": "Overzicht van rechten",
         "permissions": {
             "read": "Staat het lezen van alle records van de entiteit toe.",

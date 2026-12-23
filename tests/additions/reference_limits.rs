@@ -927,7 +927,17 @@ fn test_restore_refuses_an_archive_over_the_reference_limits_and_keeps_the_data(
     let reply = send_bytes("POST", "/api/restore", "application/gzip", &data);
     assert_eq!(reply.status, 400, "{}", reply.body);
     assert!(reply.body.contains("too many references"), "{}", reply.body);
-    for hidden in ["users", "r1", "u0", "@entity"] {
+    assert!(
+        reply.body.contains("in the original database"),
+        "{}",
+        reply.body
+    );
+    assert!(
+        reply.body.contains(r#"document \"r1\" of \"items\""#),
+        "{}",
+        reply.body
+    );
+    for hidden in ["users", "u0", "@entity"] {
         assert!(!reply.body.contains(hidden), "{hidden}: {}", reply.body);
     }
 
@@ -1227,7 +1237,7 @@ fn test_import_checks_nested_entities_of_an_entity_it_replaces() {
         (b"aaa".to_vec(), vec![item("a1")]),
         (b"owners".to_vec(), vec![fresh.clone()]),
     ]);
-    assert_eq!(api::import_reference_rejections(&before).len(), 1);
+    assert!(api::import_reference_rejections(&before).is_empty());
 
     let after: BTreeMap<Vec<u8>, Vec<Map>> = BTreeMap::from([
         (b"owners".to_vec(), vec![fresh]),
@@ -1238,15 +1248,59 @@ fn test_import_checks_nested_entities_of_an_entity_it_replaces() {
 
 fn import_refused(dump: &mut BTreeMap<Vec<u8>, Vec<Map>>) -> bool {
     api::take_write_failure();
-    let rejected = api::import_all(dump);
-    assert!(rejected.is_empty(), "{rejected:?}");
-    matches!(
+    let listed = api::ListedIds::of(dump);
+    let (rejected, _, _) = api::try_import_listed(dump, &listed).expect("the dump is readable");
+    let refused = matches!(
         api::take_write_failure(),
         Some(WriteFailure::ReferencePathTooLong | WriteFailure::TooManyReferences)
-    )
+    );
+    assert_eq!(!rejected.is_empty(), refused, "{rejected:?}");
+    for rejection in &rejected {
+        let messages: Vec<&str> = rejection
+            .errors
+            .iter()
+            .map(|e| e.message.as_str())
+            .collect();
+        assert!(
+            messages == ["reference path too long"] || messages == ["too many references"],
+            "{rejected:?}"
+        );
+    }
+    refused
 }
 
-const SCHEMA_CASE: &str = "a nested entity that breaks a manual schema, then another one";
+#[test]
+fn test_import_checks_and_imports_refuse_the_same_nested_document() {
+    let _setup = crate::hook::setup_with(|cfg| {
+        open_config(cfg);
+        cfg.api.schema.enabled = true;
+    });
+    api::update_entity_schema(b"owners", &map(r#"{"name":"string"}"#));
+    let item = map(&body("i1", "x", &owner_link("o1", "name", "5")));
+    let mut dump: BTreeMap<Vec<u8>, Vec<Map>> = BTreeMap::from([(ENTITY.to_vec(), vec![item])]);
+
+    let checked = api::import_reference_rejections(&dump);
+    assert_eq!(checked.len(), 1, "{checked:?}");
+    assert!(
+        checked[0].errors.iter().any(|e| e.field == "x.name"),
+        "{checked:?}"
+    );
+
+    api::take_write_failure();
+    let listed = api::ListedIds::of(&dump);
+    let (rejected, _, _) =
+        api::try_import_listed(&mut dump, &listed).expect("the dump is readable");
+    assert_eq!(rejected.len(), 1, "{rejected:?}");
+    assert!(
+        rejected[0].errors.iter().any(|e| e.field == "name"
+            && e.message
+                .starts_with(r#"nested document of entity "owners": "#)),
+        "{rejected:?}"
+    );
+    assert_eq!(api::take_write_failure(), None);
+    assert!(stored(ENTITY, "i1").is_none());
+    assert!(stored(b"owners", "o1").is_none());
+}
 
 #[test]
 fn test_import_checks_and_imports_agree_with_stored_documents() {
@@ -1289,7 +1343,7 @@ fn test_import_checks_and_imports_agree_with_stored_documents() {
             true,
         ),
         (
-            "an entity imported later keeps its stored documents until then",
+            "a listed document wins over its copy in an earlier entity",
             MAX_REFERENCES,
             vec![
                 (
@@ -1298,10 +1352,10 @@ fn test_import_checks_and_imports_agree_with_stored_documents() {
                 ),
                 (b"owners".to_vec(), vec![body("o1", "name", r#""fresh""#)]),
             ],
-            true,
+            false,
         ),
         (
-            "an entity imported earlier is replaced first",
+            "a listed document wins over its copy in a later entity",
             MAX_REFERENCES,
             vec![
                 (b"owners".to_vec(), vec![body("o1", "name", r#""fresh""#)]),
@@ -1313,7 +1367,7 @@ fn test_import_checks_and_imports_agree_with_stored_documents() {
             false,
         ),
         (
-            "a document written earlier in the same entity",
+            "a listed document wins over its copy in the same entity",
             0,
             vec![(
                 b"owners".to_vec(),
@@ -1322,7 +1376,7 @@ fn test_import_checks_and_imports_agree_with_stored_documents() {
                     body("o2", "peer", &owner_link("o1", "extra", &extra())),
                 ],
             )],
-            true,
+            false,
         ),
         (
             "a stored document of an entity the import empties",
@@ -1410,29 +1464,10 @@ fn test_import_checks_and_imports_agree_with_stored_documents() {
             )],
             true,
         ),
-        (
-            SCHEMA_CASE,
-            0,
-            vec![(
-                ENTITY.to_vec(),
-                vec![format!(
-                    r#"{{"id":"i1","x":{{"@entity":"owners","id":"o1","name":5,"a":{}}},"y":{}}}"#,
-                    references(half + 1),
-                    owner_link("o1", "b", &references(MAX_REFERENCES - half))
-                )],
-            )],
-            false,
-        ),
     ];
 
     for (name, stored_friends, entities, refused) in cases {
-        let _setup = crate::hook::setup_with(|cfg| {
-            open_config(cfg);
-            cfg.api.schema.enabled = name == SCHEMA_CASE;
-        });
-        if name == SCHEMA_CASE {
-            api::update_entity_schema(b"owners", &map(r#"{"name":"string"}"#));
-        }
+        let _setup = crate::hook::setup_with(open_config);
         if stored_friends > 0 {
             write_owner("o1", stored_friends);
         }
@@ -1538,4 +1573,86 @@ fn test_migrating_an_old_folder_keeps_documents_over_the_reference_limits() {
     if let Err(err) = storage::close() {
         panic!("cannot close the store: {err}");
     }
+}
+
+#[test]
+fn test_a_very_long_id_is_cut_in_the_refusal() {
+    let _setup = crate::hook::setup_with(open_config);
+    let long = "\u{e9}".repeat(100);
+    write_unlimited(ENTITY, &long, &map(&many(&long, MAX_REFERENCES + 1)));
+
+    let mut data = Vec::new();
+    if let Err(err) = backup::create(&mut data, elysiandb::gocompat::time::Time::now()) {
+        panic!("cannot create the archive: {err}");
+    }
+    let err = match backup::verify_restore(Cursor::new(data)) {
+        Ok(_) => panic!("the archive was accepted"),
+        Err(err) => err.to_string(),
+    };
+
+    let cut = format!(r#"document "{}"... of "items": "#, "\u{e9}".repeat(64));
+    assert!(err.contains(&cut), "{err}");
+}
+
+#[test]
+fn test_the_refusal_names_ten_documents_and_counts_them_all() {
+    let _setup = crate::hook::setup_with(open_config);
+    for n in 0..12 {
+        let id = format!("r{n:02}");
+        let doc = format!(
+            r#"{{"id":"{id}","{}":{}}}"#,
+            "k".repeat(MAX_REFERENCE_PATH + 1),
+            reference("users", "u0")
+        );
+        write_unlimited(ENTITY, &id, &map(&doc));
+    }
+    let mut data = Vec::new();
+    if let Err(err) = backup::create(&mut data, elysiandb::gocompat::time::Time::now()) {
+        panic!("cannot create the archive: {err}");
+    }
+
+    let err = match backup::verify_restore(Cursor::new(data)) {
+        Ok(_) => panic!("the archive was accepted"),
+        Err(err) => err.to_string(),
+    };
+
+    assert!(
+        err.contains("12 documents are over the reference limits: "),
+        "{err}"
+    );
+    assert!(
+        err.contains(r#"document "r00" of "items": reference path too long"#),
+        "{err}"
+    );
+    assert_eq!(err.matches(r#"document "r"#).count(), 10, "{err}");
+    assert!(err.contains("; and 2 more. Remove references"), "{err}");
+    assert!(err.contains("in the original database"), "{err}");
+}
+
+#[test]
+fn test_a_backup_that_a_restore_would_refuse_is_not_kept() {
+    let _setup = crate::hook::setup_with(open_config);
+    write_plain("r0");
+    write_unlimited(ENTITY, "r1", &map(&many("r1", MAX_REFERENCES + 1)));
+    let out = TempDir::new();
+
+    let err = match backup::write_file(out.path(), elysiandb::gocompat::time::Time::now()) {
+        Ok(_) => panic!("the backup was written"),
+        Err(err) => err.to_string(),
+    };
+
+    assert!(
+        err.starts_with("invalid backup archive: 1 document is over the reference limits: "),
+        "{err}"
+    );
+    assert!(err.contains("too many references"), "{err}");
+    assert!(
+        err.contains("shorten their path in these documents, then make a new backup"),
+        "{err}"
+    );
+    assert!(err.contains(r#"document "r1" of "items": "#), "{err}");
+    assert_eq!(
+        std::fs::read_dir(out.path()).map(|d| d.count()).ok(),
+        Some(0)
+    );
 }

@@ -6,6 +6,7 @@ use crate::kv;
 use crate::security;
 use crate::transport::http::observe;
 
+use super::put_schema::report_unsaved;
 use super::response::cache_enabled;
 
 pub fn destroy_controller(ctx: &mut RequestCtx) {
@@ -17,15 +18,17 @@ pub fn destroy_controller(ctx: &mut RequestCtx) {
         return;
     }
 
-    engine::delete_all_entities(&entity);
-    let _ = acl::delete_acl_for_entity_type(&entity);
-    observe::audit(
-        ctx,
-        "entities destroyed",
-        kv!["entity" => entity.as_slice()],
-    );
-
-    ctx.set_status_code(STATUS_NO_CONTENT);
+    if engine::try_delete_all_entities(&entity) {
+        let _ = acl::delete_acl_for_entity_type(&entity);
+        observe::audit(
+            ctx,
+            "entities destroyed",
+            kv!["entity" => entity.as_slice()],
+        );
+        ctx.set_status_code(STATUS_NO_CONTENT);
+    } else {
+        report_unsaved(ctx);
+    }
 
     if cache_enabled()
         && let Some(store) = cache::cache_store()

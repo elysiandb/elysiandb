@@ -7,7 +7,7 @@ use crate::gocompat::json::Value;
 
 use super::backlog::{SETTLE_INLINE_OPS, change_ops};
 use super::engine::Engine;
-use super::entity::{DocRef, Entity, Root, Slot, decode_doc};
+use super::entity::{DocRef, Entity, Root, Slot, decode_map};
 use super::indexkey::seq_key;
 
 #[derive(Clone)]
@@ -50,9 +50,10 @@ impl Engine {
 
     pub(crate) fn warm_old(&self, s: &Slot, gen_: u64) -> Option<Warm> {
         let doc = match self.cache.peek(s.lsn) {
-            Some(b) => decode_doc(&b),
-            None => decode_doc(&self.journal().read_value(s.loc).ok()?),
+            Some(b) => decode_map(&b),
+            None => decode_map(&self.journal().read_value(s.loc).ok()?),
         };
+        let doc = doc.ok()?.map(|m| Arc::new(Value::Object(m)));
 
         Some(Warm {
             lsn: s.lsn,

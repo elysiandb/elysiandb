@@ -642,6 +642,8 @@ fn test_requests_that_may_wait_for_a_slot_are_classified_on_arrival() {
         "GET /api/hooked/1?fields=a HTTP/1.1",
         "GET /api/hook%65d/1 HTTP/1.1",
         "GET http://h/api/books HTTP/1.1",
+        "GET HTTPS://h/api/books HTTP/1.1",
+        "POST http://h/api/query HTTP/1.1",
         "HEAD /api/books HTTP/1.1",
         "POST /api/query HTTP/1.1",
         "POST /api/query?x=1 HTTP/1.1",
@@ -664,6 +666,11 @@ fn test_requests_that_may_wait_for_a_slot_are_classified_on_arrival() {
         "GET /ready HTTP/1.1",
         "GET /monitoring/series HTTP/1.1",
         "POST /api/queryx HTTP/1.1",
+        "GET //x/api/books HTTP/1.1",
+        "HEAD //x/api/books HTTP/1.1",
+        "POST //x/api/query HTTP/1.1",
+        "GET //x/api/books?u=https://y HTTP/1.1",
+        "GET ftp://h/api/books HTTP/1.1",
     ] {
         assert!(!route(line), "{line:?} never waits for a slot");
     }

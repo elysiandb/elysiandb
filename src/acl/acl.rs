@@ -1,4 +1,5 @@
 use crate::api;
+use crate::ariane::Unreadable;
 use crate::engine;
 use crate::globals::CORE_FIELDS_PREFIX;
 use crate::gocompat::json::{Map, Value};
@@ -10,32 +11,30 @@ use super::init::{
     init_acl,
 };
 
-pub fn can_create_entity(username: &[u8], entity: &[u8]) -> bool {
+pub fn can_create_entity(username: &[u8], entity: &[u8]) -> Result<bool, Unreadable> {
     if !security::user_authentication_is_enabled() {
-        return true;
+        return Ok(true);
     }
 
-    if let Some(acl) = get_acl_entity_for_username(entity, username) {
-        return acl.can(Permission::Create);
+    if let Some(acl) = get_acl_entity_for_username(entity, username)? {
+        return Ok(acl.can(Permission::Create));
     }
 
     if entity.starts_with(CORE_FIELDS_PREFIX.as_bytes()) {
-        return false;
+        return Ok(false);
     }
 
     if !engine::entity_type_exists(entity) {
-        return role_can_create(username);
+        return Ok(role_can_create(username));
     }
 
     if init_acl().is_err() {
-        return false;
+        return Ok(false);
     }
 
-    if let Some(acl) = get_acl_entity_for_username(entity, username) {
-        return acl.can(Permission::Create);
-    }
+    let acl = get_acl_entity_for_username(entity, username)?;
 
-    false
+    Ok(acl.is_some_and(|acl| acl.can(Permission::Create)))
 }
 
 fn role_can_create(username: &[u8]) -> bool {
@@ -62,17 +61,21 @@ fn owner_of(data: &Map) -> Option<&str> {
     string_of(data, USERNAME_FIELD).filter(|owner| !owner.is_empty())
 }
 
-pub fn can_write_entity(username: &[u8], entity: &[u8], data: &Map) -> bool {
+pub fn can_write_entity(username: &[u8], entity: &[u8], data: &Map) -> Result<bool, Unreadable> {
     can_write_list_of_entities(username, entity, std::slice::from_ref(data))
 }
 
-pub fn can_write_list_of_entities(username: &[u8], entity: &[u8], list: &[Map]) -> bool {
+pub fn can_write_list_of_entities(
+    username: &[u8],
+    entity: &[u8],
+    list: &[Map],
+) -> Result<bool, Unreadable> {
     if !security::user_authentication_is_enabled() {
-        return true;
+        return Ok(true);
     }
 
-    if !can_create_entity(username, entity) {
-        return false;
+    if !can_create_entity(username, entity)? {
+        return Ok(false);
     }
 
     for item in list {
@@ -81,21 +84,24 @@ pub fn can_write_list_of_entities(username: &[u8], entity: &[u8], list: &[Map]) 
             _ => continue,
         };
 
-        if !can_update_entity(username, entity, id.as_bytes(), item) {
-            return false;
+        if !can_update_entity(username, entity, id.as_bytes(), item)? {
+            return Ok(false);
         }
     }
 
-    true
+    Ok(true)
 }
 
-pub fn can_write_nested_entities(username: &[u8], data: &Map) -> bool {
+pub fn can_write_nested_entities(username: &[u8], data: &Map) -> Result<bool, Unreadable> {
     can_write_nested_entities_of_list(username, std::slice::from_ref(data))
 }
 
-pub fn can_write_nested_entities_of_list(username: &[u8], list: &[Map]) -> bool {
+pub fn can_write_nested_entities_of_list(
+    username: &[u8],
+    list: &[Map],
+) -> Result<bool, Unreadable> {
     if !security::user_authentication_is_enabled() {
-        return true;
+        return Ok(true);
     }
 
     for item in list {
@@ -107,16 +113,16 @@ pub fn can_write_nested_entities_of_list(username: &[u8], list: &[Map]) -> bool 
             };
             sub.remove(USERNAME_FIELD);
 
-            if !can_write_nested_entity(username, entity.as_bytes(), &sub) {
-                return false;
+            if !can_write_nested_entity(username, entity.as_bytes(), &sub)? {
+                return Ok(false);
             }
         }
     }
 
-    true
+    Ok(true)
 }
 
-fn can_write_nested_entity(username: &[u8], entity: &[u8], sub: &Map) -> bool {
+fn can_write_nested_entity(username: &[u8], entity: &[u8], sub: &Map) -> Result<bool, Unreadable> {
     match string_of(sub, "id") {
         Some(id) if !id.is_empty() && engine::entity_exists(entity, id.as_bytes()) => {
             can_update_entity(username, entity, id.as_bytes(), sub)
@@ -125,123 +131,167 @@ fn can_write_nested_entity(username: &[u8], entity: &[u8], sub: &Map) -> bool {
     }
 }
 
-pub fn can_delete_entity(username: &[u8], entity: &[u8], data: &Map) -> bool {
+pub fn can_delete_entity(username: &[u8], entity: &[u8], data: &Map) -> Result<bool, Unreadable> {
     if !security::user_authentication_is_enabled() {
-        return true;
+        return Ok(true);
     }
 
-    let Some(acl) = get_acl_entity_for_username(entity, username) else {
-        return false;
+    let Some(acl) = get_acl_entity_for_username(entity, username)? else {
+        return Ok(false);
     };
 
     if acl.can(Permission::Delete) {
-        return true;
+        return Ok(true);
     }
 
     let Some(owner) = owner_of(data) else {
-        return false;
+        return Ok(false);
     };
 
-    acl.can(Permission::OwningDelete) && owner.as_bytes() == username
+    Ok(acl.can(Permission::OwningDelete) && owner.as_bytes() == username)
 }
 
-pub fn can_update_entity(username: &[u8], entity: &[u8], id: &[u8], updates: &Map) -> bool {
+pub fn can_delete_unreadable(
+    username: &[u8],
+    entity: &[u8],
+    document: Unreadable,
+) -> Result<bool, Unreadable> {
     if !security::user_authentication_is_enabled() {
-        return true;
+        return Ok(true);
     }
 
-    let Some(acl) = get_acl_entity_for_username(entity, username) else {
-        return false;
+    let Some(acl) = get_acl_entity_for_username(entity, username)? else {
+        return Ok(false);
+    };
+
+    if acl.can(Permission::Delete) {
+        return Ok(true);
+    }
+
+    if acl.can(Permission::OwningDelete) {
+        return Err(document);
+    }
+
+    Ok(false)
+}
+
+pub fn can_update_entity(
+    username: &[u8],
+    entity: &[u8],
+    id: &[u8],
+    updates: &Map,
+) -> Result<bool, Unreadable> {
+    if !security::user_authentication_is_enabled() {
+        return Ok(true);
+    }
+
+    let Some(acl) = get_acl_entity_for_username(entity, username)? else {
+        return Ok(false);
     };
 
     if acl.can(Permission::Update) {
-        return true;
+        return Ok(true);
     }
 
     can_owning_update(&acl, entity, id, username, updates)
 }
 
-pub fn can_update_list_of_entities(username: &[u8], entity: &[u8], updates: &[Map]) -> bool {
+pub fn can_update_list_of_entities(
+    username: &[u8],
+    entity: &[u8],
+    updates: &[Map],
+) -> Result<bool, Unreadable> {
     if !security::user_authentication_is_enabled() {
-        return true;
+        return Ok(true);
     }
 
-    let Some(acl) = get_acl_entity_for_username(entity, username) else {
-        return false;
+    let Some(acl) = get_acl_entity_for_username(entity, username)? else {
+        return Ok(false);
     };
 
     if acl.can(Permission::Update) {
-        return true;
+        return Ok(true);
     }
 
     for item in updates {
         let Some(id) = string_of(item, "id").filter(|id| !id.is_empty()) else {
-            return false;
+            return Ok(false);
         };
 
-        if !can_owning_update(&acl, entity, id.as_bytes(), username, item) {
-            return false;
+        if !can_owning_update(&acl, entity, id.as_bytes(), username, item)? {
+            return Ok(false);
         }
     }
 
-    true
+    Ok(true)
 }
 
-fn can_owning_update(acl: &Acl, entity: &[u8], id: &[u8], username: &[u8], updates: &Map) -> bool {
+fn can_owning_update(
+    acl: &Acl,
+    entity: &[u8],
+    id: &[u8],
+    username: &[u8],
+    updates: &Map,
+) -> Result<bool, Unreadable> {
     if !acl.can(Permission::OwningUpdate) {
-        return false;
+        return Ok(false);
     }
 
-    let existing = engine::read_entity_by_id(entity, id).unwrap_or_default();
-    match owner_of(&existing) {
-        Some(owner) if owner.as_bytes() == username => {}
-        _ => return false,
-    }
-
-    match updates.get(USERNAME_FIELD) {
+    let keeps_the_owner = match updates.get(USERNAME_FIELD) {
         None => true,
         Some(Value::String(new_owner)) => new_owner.as_bytes() == username,
         Some(_) => false,
+    };
+    if !keeps_the_owner {
+        return Ok(false);
     }
+
+    let existing = api::read_document(entity, id)?.unwrap_or_default();
+
+    Ok(owner_of(&existing).is_some_and(|owner| owner.as_bytes() == username))
 }
 
-pub fn can_read_entity(username: &[u8], entity: &[u8], data: &Map) -> bool {
+pub fn can_read_entity(username: &[u8], entity: &[u8], data: &Map) -> Result<bool, Unreadable> {
     if !security::user_authentication_is_enabled() {
-        return true;
+        return Ok(true);
     }
 
-    let Some(acl) = get_acl_entity_for_username(entity, username) else {
-        return false;
+    let Some(acl) = get_acl_entity_for_username(entity, username)? else {
+        return Ok(false);
     };
 
     if acl.can(Permission::Read) {
-        return true;
+        return Ok(true);
     }
 
     let Some(owner) = owner_of(data) else {
-        return false;
+        return Ok(false);
     };
 
-    acl.can(Permission::OwningRead) && owner.as_bytes() == username
+    Ok(acl.can(Permission::OwningRead) && owner.as_bytes() == username)
 }
 
-pub fn filter_list_of_entities(username: &[u8], entity: &[u8], data: Vec<Map>) -> Vec<Map> {
+pub fn filter_list_of_entities(
+    username: &[u8],
+    entity: &[u8],
+    mut data: Vec<Map>,
+) -> Result<Vec<Map>, Unreadable> {
     if !security::user_authentication_is_enabled() {
-        return data;
+        return Ok(data);
     }
 
-    let Some(acl) = get_acl_entity_for_username(entity, username) else {
-        return Vec::new();
+    let Some(acl) = get_acl_entity_for_username(entity, username)? else {
+        return Ok(Vec::new());
     };
 
     if acl.can(Permission::Read) {
-        return data;
+        return Ok(data);
     }
 
     let owning_read = acl.can(Permission::OwningRead);
-    data.into_iter()
-        .filter(|item| owning_read && owner_of(item).is_some_and(|o| o.as_bytes() == username))
-        .collect()
+    data.retain(|item| owning_read && owned_by(item, username));
+
+    Ok(data)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -251,24 +301,24 @@ pub enum ReadMode {
     ReadOwned,
 }
 
-pub fn read_mode_for(username: &[u8], entity: &[u8]) -> ReadMode {
+pub fn read_mode_for(username: &[u8], entity: &[u8]) -> Result<ReadMode, Unreadable> {
     if !security::user_authentication_is_enabled() {
-        return ReadMode::ReadAll;
+        return Ok(ReadMode::ReadAll);
     }
 
-    let Some(acl) = get_acl_entity_for_username(entity, username) else {
-        return ReadMode::ReadNone;
+    let Some(acl) = get_acl_entity_for_username(entity, username)? else {
+        return Ok(ReadMode::ReadNone);
     };
 
     if acl.can(Permission::Read) {
-        return ReadMode::ReadAll;
+        return Ok(ReadMode::ReadAll);
     }
 
     if acl.can(Permission::OwningRead) {
-        return ReadMode::ReadOwned;
+        return Ok(ReadMode::ReadOwned);
     }
 
-    ReadMode::ReadNone
+    Ok(ReadMode::ReadNone)
 }
 
 pub fn owned_by(data: &Map, username: &[u8]) -> bool {

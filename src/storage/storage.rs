@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwapOption;
 
-use crate::ariane::{self, Engine};
+use crate::ariane::{self, Engine, KvUnreadable, has_expired};
 use crate::configuration::{Config, normalized};
 use crate::globals;
 use crate::gocompat::errors::{self, BoxError};
@@ -42,6 +42,7 @@ pub const MODE_TOOL: OpenMode = OpenMode::Tool;
 pub type CacheBytes = Arc<dyn Fn(&Config) -> i64 + Send + Sync>;
 pub type ApiKeyResolver = Arc<dyn Fn(&Engine, &[u8]) -> Option<Vec<u8>> + Send + Sync>;
 pub type GetJsonByKey = Arc<dyn Fn(&[u8]) -> Result<Map, BoxError> + Send + Sync>;
+pub type ExpiredKeyRead = Arc<dyn Fn(&[u8]) + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub struct Hooks {
@@ -52,6 +53,10 @@ pub struct Hooks {
     pub api_key_resolver: Option<ApiKeyResolver>,
     pub get_json_by_key: Option<GetJsonByKey>,
     pub fs: Option<Arc<dyn crate::durable::Fs>>,
+    pub retired_file_grace: Option<Duration>,
+    pub segment_size: Option<i64>,
+    #[doc(hidden)]
+    pub expired_key_read: Option<ExpiredKeyRead>,
 }
 
 static HOOKS: RwLock<Hooks> = RwLock::new(Hooks {
@@ -62,6 +67,9 @@ static HOOKS: RwLock<Hooks> = RwLock::new(Hooks {
     api_key_resolver: None,
     get_json_by_key: None,
     fs: None,
+    retired_file_grace: None,
+    segment_size: None,
+    expired_key_read: None,
 });
 
 pub fn hooks() -> Hooks {
@@ -111,6 +119,8 @@ pub fn options(cfg: &Config, mode: OpenMode) -> ariane::Options {
     let page_cache_bytes = page_cache_bytes(cfg);
     let dirty_flush_bytes = dirty_flush_bytes(cfg);
     let min_free_bytes = min_free_bytes(cfg);
+    let retired_file_grace = HOOKS.read().retired_file_grace.unwrap_or_default();
+    let segment_size = HOOKS.read().segment_size.unwrap_or_default();
 
     ariane::Options {
         folder: PathBuf::from(&cfg.store.folder),
@@ -144,6 +154,8 @@ pub fn options(cfg: &Config, mode: OpenMode) -> ariane::Options {
         min_free_bytes,
         free_space: HOOKS.read().free_space_probe.clone(),
         fs: HOOKS.read().fs.clone(),
+        retired_file_grace,
+        segment_size,
         ..ariane::Options::default()
     }
 }
@@ -446,7 +458,8 @@ pub fn get_by_key(key: &[u8]) -> Result<Vec<u8>, BoxError> {
     }
 
     match e.kv_get(key) {
-        Some((v, _)) => Ok(v.unwrap_or_default()),
+        Some((Ok(v), _)) => Ok(v.unwrap_or_default()),
+        Some((Err(unreadable), _)) => Err(Box::new(unreadable)),
         None => Err(key_not_found(key)),
     }
 }
@@ -457,37 +470,51 @@ fn api_key_value(e: &Engine, key: &[u8]) -> Option<Vec<u8>> {
     resolver(e, key)
 }
 
-pub fn get_by_wildcard_key_with_limit(pattern: &[u8], limit: i64) -> BTreeMap<Vec<u8>, Vec<u8>> {
+pub fn get_by_wildcard_key_with_limit(
+    pattern: &[u8],
+    limit: i64,
+) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, KvUnreadable> {
     let mut out = BTreeMap::new();
     let Some(e) = CURRENT.load_full() else {
-        return out;
+        return Ok(out);
     };
 
     let now = Time::now().unix();
-    let mut expired: Vec<Vec<u8>> = Vec::new();
+    let mut expired: Vec<(Vec<u8>, i64)> = Vec::new();
+    let mut unreadable = None;
     e.kv_match(pattern, limit, |key| {
         let Some((value, exp)) = e.kv_get(key) else {
             return true;
         };
 
-        if exp > 0 && now >= exp {
-            expired.push(key.to_vec());
+        if has_expired(exp, now) {
+            expired.push((key.to_vec(), exp));
             return true;
         }
 
-        out.insert(key.to_vec(), value.unwrap_or_default());
-
-        true
+        match value {
+            Ok(value) => {
+                out.insert(key.to_vec(), value.unwrap_or_default());
+                true
+            }
+            Err(err) => {
+                unreadable = Some(err);
+                false
+            }
+        }
     });
 
-    for key in &expired {
-        delete_by_key(key);
+    for (key, exp) in &expired {
+        delete_expired_key(&e, key, *exp);
     }
 
-    out
+    match unreadable {
+        Some(err) => Err(err),
+        None => Ok(out),
+    }
 }
 
-pub fn get_by_wildcard_key(pattern: &[u8]) -> BTreeMap<Vec<u8>, Vec<u8>> {
+pub fn get_by_wildcard_key(pattern: &[u8]) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, KvUnreadable> {
     get_by_wildcard_key_with_limit(pattern, -1)
 }
 
@@ -562,7 +589,7 @@ fn store_key_value(
 fn stage_key_value(
     key: &[u8],
     value: &[u8],
-    mut expires_at: i64,
+    expires_at: i64,
     keep_ttl: bool,
 ) -> Result<Option<KeyWrite>, BoxError> {
     if globals::is_api_key(key) {
@@ -573,11 +600,7 @@ fn stage_key_value(
         return Err(errors::new("storage is not open"));
     };
 
-    if keep_ttl && let Some(exp) = e.kv_expiration(key) {
-        expires_at = exp;
-    }
-
-    let ticket = e.kv_put_ticket(key, value, expires_at)?;
+    let ticket = e.kv_put_ticket(key, value, expires_at, keep_ttl)?;
     Ok(Some(KeyWrite { engine: e, ticket }))
 }
 
@@ -649,11 +672,34 @@ pub fn get_key_expiration(key: &[u8]) -> Option<i64> {
 }
 
 pub fn key_has_expired(key: &[u8]) -> bool {
-    let Some(exp) = get_key_expiration(key) else {
+    get_key_expiration(key).is_some_and(|exp| has_expired(exp, Time::now().unix()))
+}
+
+pub fn drop_expired_key(key: &[u8]) -> bool {
+    let Some(e) = CURRENT.load_full() else {
         return false;
     };
+    let Some(exp) = e.kv_expiration(key) else {
+        return false;
+    };
+    if !has_expired(exp, Time::now().unix()) {
+        return false;
+    }
 
-    Time::now().unix() >= exp
+    delete_expired_key(&e, key, exp);
+
+    true
+}
+
+fn delete_expired_key(e: &Engine, key: &[u8], expires_at: i64) {
+    let hook = HOOKS.read().expired_key_read.clone();
+    if let Some(hook) = hook {
+        hook(key);
+    }
+
+    if !globals::is_api_key(key) {
+        e.kv_delete_expired(key, expires_at);
+    }
 }
 
 pub fn clean_expirated_keys(now: i64) {

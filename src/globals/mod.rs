@@ -19,6 +19,7 @@ pub use format::{BLUE, BOLD, FAINT, GOLD, GRAY, RED, RESET, VIOLET};
 pub use procs::{PROCS_ENV, parse_procs, procs};
 
 pub const VERSION: &str = env!("ELYSIANDB_BUILD_VERSION");
+pub const SHOW_KEYS_HINT: &str = "To print their names, stop ElysianDB, then run `elysiandb backup --show-keys` with the same configuration";
 
 static VERSION_OVERRIDE: crate::sync::RwLock<Option<String>> = crate::sync::RwLock::new(None);
 

@@ -769,11 +769,14 @@ impl Engine {
             *postponed = true;
             return Ok(false);
         }
+        let Ok(value) = entry.value.clone() else {
+            return Ok(false);
+        };
 
         let mut recs = vec![Record {
             kind: journal::KIND_KV_MOVE,
             key: rec.key.clone(),
-            value: entry.value.clone().unwrap_or_default(),
+            value: value.unwrap_or_default(),
             expires_at: entry.expires_at,
             ..Record::default()
         }];

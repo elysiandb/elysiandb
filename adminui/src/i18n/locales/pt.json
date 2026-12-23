@@ -12,6 +12,7 @@
         "updating": "Atualizando...",
         "error": "Erro: {message}",
         "unknownError": "Erro desconhecido",
+        "unmanageableName": "Este nome não pode ser gerenciado pela interface: nada foi alterado. A documentação explica essa limitação.",
         "username": "Nome de usuário",
         "password": "Senha",
         "role": "Função",
@@ -26,7 +27,8 @@
         "label": "Idioma"
     },
     "login": {
-        "submit": "Entrar"
+        "submit": "Entrar",
+        "logoutNotSaved": "Você saiu, mas o servidor não conseguiu salvar isso. Depois que o disco for reparado, entre novamente antes de reiniciar o servidor, ou altere sua senha."
     },
     "nav": {
         "toggle": "Mostrar a navegação",
@@ -91,7 +93,10 @@
         "roleChanged": "Função do usuário alterada com sucesso",
         "roleChangeFailed": "Falha ao alterar a função do usuário",
         "deleted": "Usuário excluído com sucesso",
-        "deleteFailed": "Falha ao excluir o usuário"
+        "deleteFailed": "Falha ao excluir o usuário",
+        "unmanageableAccount": "Esta conta não pode ser gerenciada pela interface: nada foi alterado. Pare o ElysianDB e execute “elysiandb change-password” ou “elysiandb delete-user”.",
+        "spacedAccount": "Esta conta não pode ser gerenciada pela interface: nada foi alterado. Pare o ElysianDB, execute “elysiandb change-password” ou “elysiandb delete-user” e escreva o nome entre aspas retas (\").",
+        "ambiguousAccount": "Esta conta não pode ser gerenciada pela interface: outra conta tem como nome o nome codificado dela, por isso nada foi alterado. Pare o ElysianDB e execute “elysiandb change-password” ou “elysiandb delete-user”, ou chame a API com cada caractere do nome codificado, por exemplo PUT /api/security/user/{account}/password."
     },
     "acl": {
         "searchEntity": "Pesquisar entidade…",
@@ -102,6 +107,8 @@
         "updateFailed": "Falha ao atualizar as ACLs de “{username}”",
         "restored": "ACLs padrão restauradas para “{username}”",
         "restoreFailed": "Falha ao restaurar as ACLs padrão de “{username}”",
+        "refusedTypes": "Direitos de acesso de “{username}” não alterados para estes tipos: {types}. A interface não pode gerenciar esses nomes. A API não decodifica nomes de tipos: envie PUT /api/acl/{account}/<type>, ou PUT /api/acl/{account}/<type>/default para restaurar, com <type> escrito como está. Um nome que seja . ou .., ou que contenha um espaço, /, # ou ?, não pode ser enviado.",
+        "loadFailed": "Falha ao carregar as ACLs de “{username}”",
         "overview": "Visão geral das permissões",
         "permissions": {
             "read": "Permite ler todos os registros da entidade.",

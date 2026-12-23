@@ -12,6 +12,7 @@
         "updating": "Mise à jour...",
         "error": "Erreur : {message}",
         "unknownError": "Erreur inconnue",
+        "unmanageableName": "Ce nom ne peut pas être géré depuis l'interface : rien n'a été modifié. La documentation explique cette limite.",
         "username": "Nom d'utilisateur",
         "password": "Mot de passe",
         "role": "Rôle",
@@ -26,7 +27,8 @@
         "label": "Langue"
     },
     "login": {
-        "submit": "Se connecter"
+        "submit": "Se connecter",
+        "logoutNotSaved": "Vous êtes déconnecté, mais le serveur n'a pas pu l'enregistrer. Une fois le disque réparé, reconnectez-vous avant de redémarrer le serveur, ou changez votre mot de passe."
     },
     "nav": {
         "toggle": "Afficher la navigation",
@@ -91,7 +93,10 @@
         "roleChanged": "Rôle de l'utilisateur modifié avec succès",
         "roleChangeFailed": "Échec de la modification du rôle de l'utilisateur",
         "deleted": "Utilisateur supprimé avec succès",
-        "deleteFailed": "Échec de la suppression de l'utilisateur"
+        "deleteFailed": "Échec de la suppression de l'utilisateur",
+        "unmanageableAccount": "Ce compte ne peut pas être géré depuis l'interface : rien n'a été modifié. Arrêtez ElysianDB, puis lancez « elysiandb change-password » ou « elysiandb delete-user ».",
+        "spacedAccount": "Ce compte ne peut pas être géré depuis l'interface : rien n'a été modifié. Arrêtez ElysianDB, puis lancez « elysiandb change-password » ou « elysiandb delete-user », et écrivez le nom entre guillemets droits (\").",
+        "ambiguousAccount": "Ce compte ne peut pas être géré depuis l'interface : un autre compte porte le nom encodé de celui-ci, rien n'a donc été modifié. Arrêtez ElysianDB, puis lancez « elysiandb change-password » ou « elysiandb delete-user », ou appelez l'API en encodant chaque caractère du nom, par exemple PUT /api/security/user/{account}/password."
     },
     "acl": {
         "searchEntity": "Rechercher une entité…",
@@ -102,6 +107,8 @@
         "updateFailed": "Échec de la mise à jour des ACL pour « {username} »",
         "restored": "ACL par défaut restaurées pour « {username} »",
         "restoreFailed": "Échec de la restauration des ACL par défaut pour « {username} »",
+        "refusedTypes": "Droits d'accès de « {username} » non modifiés pour ces types : {types}. L'interface ne peut pas gérer leurs noms. L'API ne décode pas les noms de types : envoyez PUT /api/acl/{account}/<type>, ou PUT /api/acl/{account}/<type>/default pour restaurer, avec <type> écrit tel quel. Un nom égal à . ou .., ou contenant une espace, /, # ou ?, ne peut pas être envoyé.",
+        "loadFailed": "Échec du chargement des ACL pour « {username} »",
         "overview": "Aperçu des permissions",
         "permissions": {
             "read": "Permet de lire tous les enregistrements de l'entité.",

@@ -73,10 +73,40 @@ const MARKERS: [(&str, &str, &str); 15] = [
     ("restore not gzip", GO_GZIP, "invalid gzip header"),
 ];
 
+const EXIT_ONE: [&str; 4] = [
+    "create-user off",
+    "create-user user mode",
+    "change-password user mode",
+    "delete-user user mode",
+];
+
 const RESET_HELP: &str = "\x1b[1mreset\x1b[0m  Reset the database";
 const REPAIR_LOG_AND_RESET_HELP: &str = "\x1b[1mrepair-log\x1b[0m  Check that the log replays, or skip a batch of the log that cannot be applied: elysiandb repair-log --check | --lsn <first>-<last>\n  \x1b[1mreset\x1b[0m  Reset the database";
 
-const GO_TEXTS: [(&str, &str, &str, &str); 4] = [
+const BACKUP_HELP: &str = "elysiandb backup [--output <folder>] [--url <address of a live instance> [--user <name>] [--token <token>]]";
+const SKIP_BACKUP_HELP: &str = "elysiandb backup [--output <folder>] [--skip-unreadable] [--url <address of a live instance> [--user <name>] [--token <token>]], or elysiandb backup --show-keys to print the names of the KV keys that block it, which can be secrets, without writing an archive";
+
+const GO_TEXTS: [(&str, &str, &str, &str); 9] = [
+    (
+        "delete-user user mode",
+        "stdout",
+        "User 'ghost' deleted successfully.",
+        "user \"ghost\" not found",
+    ),
+    ("unknown command", "stdout", BACKUP_HELP, SKIP_BACKUP_HELP),
+    ("help command", "stdout", BACKUP_HELP, SKIP_BACKUP_HELP),
+    (
+        "config equals form",
+        "stdout",
+        BACKUP_HELP,
+        SKIP_BACKUP_HELP,
+    ),
+    (
+        "backup bad arg",
+        "stdout",
+        "usage: elysiandb backup [--output <folder>] [--url <address>]",
+        "usage: elysiandb backup [--output <folder>] [--skip-unreadable] [--url <address>]",
+    ),
     (
         "restore missing file",
         "stdout",
@@ -393,11 +423,14 @@ fn check(name: &str, row: &Value, got: &Run, stdout: &str, stderr: &str) {
         with_durability_shown(&with_crash_recovery_shown(stderr, true), "fsync"),
         "{name}: stderr"
     );
-    assert_eq!(
-        Some(got.exit),
-        row.get("exit").and_then(Value::as_i64),
-        "{name}: exit code"
-    );
+    let go = row.get("exit").and_then(Value::as_i64);
+    let expected = if EXIT_ONE.contains(&name) {
+        assert_eq!(go, Some(0), "{name}: the Go exit code is not 0");
+        Some(1)
+    } else {
+        go
+    };
+    assert_eq!(Some(got.exit), expected, "{name}: exit code");
 }
 
 fn expected_rows() -> BTreeMap<String, Value> {
@@ -405,6 +438,53 @@ fn expected_rows() -> BTreeMap<String, Value> {
         .into_iter()
         .map(|row| (format!("archives/{}", str_field(&row, "file")), row))
         .collect()
+}
+
+const ADMIN_STAYS_MISSING: &str = "The admin account is missing: none was created. Switch to basic or user mode and start once with ELYSIANDB_ADMIN_PASSWORD set to at least 8 characters.\n";
+
+fn without_the_admin_line(name: &str, data: &[u8], stdout: &str) -> String {
+    let reached = (stdout.contains("The restore replaces all the data")
+        || stdout.contains("Restore completed."))
+        && !elysiandb::backup::verify(data)
+            .unwrap_or_else(|e| panic!("{name}: {e}"))
+            .entities
+            .iter()
+            .any(|e| e.name.as_bytes() == b"_elysiandb_core_user");
+    assert_eq!(
+        stdout.matches(ADMIN_STAYS_MISSING).count(),
+        usize::from(reached),
+        "{name}: {stdout}"
+    );
+    stdout.replacen(ADMIN_STAYS_MISSING, "", 1)
+}
+
+const ACCEPTED_SINCE_GO: &str = "archives/invalid/kv-empty-key.tar.gz";
+const RESTORED_SINCE_GO: &str = "\u{1b}[38;5;220mRestore completed.\u{1b}[0m\n  books: 2 documents\n  schemas: 1\n  KV keys: 1 (0 expired and skipped)\n";
+
+fn restored_since_go(name: &str, row: &Value, got: &Run) {
+    let golden = str_field(row, "stdout");
+    let refusal = golden
+        .lines()
+        .find(|l| l.contains("Restore failed: "))
+        .unwrap_or_else(|| panic!("{name}: no failure line"));
+    let before = golden.split(refusal).next().unwrap_or_default();
+    let stdout = format!("{before}{RESTORED_SINCE_GO}");
+
+    assert_eq!(
+        without_the_admin_line(
+            name,
+            &archive(
+                ACCEPTED_SINCE_GO
+                    .strip_prefix("archives/")
+                    .expect("archives/ prefix")
+            ),
+            &got.stdout
+        ),
+        with_durability_shown(&with_crash_recovery_shown(&stdout, true), "fsync"),
+        "{name}: stdout"
+    );
+    assert_eq!(got.exit, 0, "{name}: exit code");
+    assert_eq!(got.stderr, "", "{name}: stderr");
 }
 
 fn invalid_restore(name: &str, row: &Value, expected: &BTreeMap<String, Value>) -> String {
@@ -443,6 +523,7 @@ fn cli_golden_matches_go() {
     let expected = expected_rows();
 
     let (mut local, mut invalid, mut remote) = (0usize, 0usize, Vec::new());
+    let mut exit_one = 0usize;
     for (i, row) in rows.iter().enumerate() {
         let name = str_field(row, "name");
         let args = strings(row, "args");
@@ -465,8 +546,12 @@ fn cli_golden_matches_go() {
                 &archive(file.strip_prefix("archives/").expect("archives/ prefix")),
             );
             let got = run_cli(&path, &args, stdin, &env_of(row));
-            let stdout = invalid_restore(name, row, &expected);
-            check(name, row, &got, &stdout, str_field(row, "stderr"));
+            if file == ACCEPTED_SINCE_GO {
+                restored_since_go(name, row, &got);
+            } else {
+                let stdout = invalid_restore(name, row, &expected);
+                check(name, row, &got, &stdout, str_field(row, "stderr"));
+            }
             invalid += 1;
             continue;
         }
@@ -477,9 +562,11 @@ fn cli_golden_matches_go() {
         let stderr = resolve(name, "stderr", str_field(row, "stderr"));
         check(name, row, &got, &stdout, &stderr);
         local += 1;
+        exit_one += usize::from(EXIT_ONE.contains(&name));
     }
 
     assert_eq!(local, LOCAL_ROWS);
+    assert_eq!(exit_one, EXIT_ONE.len());
     assert_eq!(invalid, INVALID_ROWS);
     assert_eq!(replay_remote(&remote), REMOTE_ROWS);
     assert_eq!(local + invalid + remote.len(), ROWS);
@@ -617,12 +704,13 @@ fn restore_rows_print_the_boot_lines_of_go() {
             &archive(str_field(row, "file")),
         );
 
-        let got = run_cli(
+        let mut got = run_cli(
             &path,
             &strings(row, "args"),
             str_field(row, "stdin"),
             &env_of(row),
         );
+        got.stdout = without_the_admin_line(name, &archive(str_field(row, "file")), &got.stdout);
         check(
             name,
             row,
@@ -722,7 +810,7 @@ fn a_closed_stdout_ends_the_cli_with_sigpipe() {
 #[test]
 fn password_prompt_at_the_end_of_input_fails() {
     let (seen, exit) = create_user_on_terminal(b"\x04", None);
-    assert_eq!(exit, 0);
+    assert_eq!(exit, 1);
     assert!(
         contains(
             &seen,

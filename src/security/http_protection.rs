@@ -20,7 +20,7 @@ pub fn security_headers(next: Handler) -> Handler {
     Arc::new(move |ctx: &mut RequestCtx| {
         next(ctx);
 
-        let admin_ui = is_admin_ui_path(ctx.path());
+        let admin_ui = is_admin_ui_path(ctx.uri().path_original());
         let header = &mut ctx.response.header;
         header.set("X-Content-Type-Options", "nosniff");
         header.set("X-Frame-Options", "DENY");
@@ -84,7 +84,9 @@ pub fn cross_origin_write_is_rejected(ctx: &RequestCtx) -> bool {
     }
 
     match url::parse(origin) {
-        Ok(parsed) if !parsed.host.is_empty() => !strings::equal_fold(&parsed.host, ctx.host()),
+        Ok(parsed) if !parsed.host.is_empty() => {
+            !strings::equal_fold(&parsed.host, ctx.request.header.host())
+        }
         _ => true,
     }
 }

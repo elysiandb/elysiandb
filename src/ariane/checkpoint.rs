@@ -740,7 +740,7 @@ impl Engine {
                 &mut sh,
                 &key,
                 KvEntry {
-                    value: Some(v),
+                    value: Ok(Some(v)),
                     expires_at,
                     lsn,
                     loc,

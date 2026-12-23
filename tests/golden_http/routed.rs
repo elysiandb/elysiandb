@@ -95,11 +95,36 @@ const HOST_MASK: &str = "<host>";
 
 const D17_PPROF: &str = ",\"Pprof\":{\"Enabled\":false}";
 
-const DECIDED_STATUS: [(&str, &str, &str); 1] = [(
-    "095-admin-dotdot-panic",
-    "HTTP/1.1 500 Internal Server Error\r\n",
-    "HTTP/1.1 404 Not Found\r\n",
-)];
+const DECIDED_CHANGES: [(&str, &str, &str); 5] = [
+    (
+        "095-admin-dotdot-panic",
+        "HTTP/1.1 500 Internal Server Error\r\n",
+        "HTTP/1.1 404 Not Found\r\n",
+    ),
+    (
+        "095-admin-dotdot-panic",
+        "Content-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\nCache-Control: no-store\r\n",
+        "Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'\r\n",
+    ),
+    (
+        "024-user-delete-unknown",
+        "HTTP/1.1 200 OK\r\n",
+        "HTTP/1.1 404 Not Found\r\n",
+    ),
+    (
+        "024-user-delete-unknown",
+        "Content-Length: 0\r\n",
+        "Content-Length: 34\r\n",
+    ),
+    (
+        "024-user-delete-unknown",
+        "\r\n\r\n",
+        "\r\n\r\n{\"error\":\"user 'ghost' not found\"}",
+    ),
+];
+
+const ANSWERED_NOT_FOUND_BY_DECISION: [(&str, &str); 2] =
+    [("off", "082-case-redirect"), ("off", "084-dot-segment")];
 
 static INDEX: Once = Once::new();
 
@@ -359,7 +384,13 @@ fn with_host_mask(response: &[u8]) -> Vec<u8> {
 }
 
 fn compare(case: &Case, norm: &mut Normalizer, raw: &[u8], closed: bool, logs: &str) {
-    let mut want = common::read_golden(&format!("http/{}/{}.resp", case.scenario, case.id));
+    let key = (case.scenario.as_str(), case.id.as_str());
+    let recorded = if ANSWERED_NOT_FOUND_BY_DECISION.contains(&key) {
+        "072-not-found"
+    } else {
+        case.id.as_str()
+    };
+    let mut want = common::read_golden(&format!("http/{}/{recorded}.resp", case.scenario));
     if case.compare == "json-shape" {
         want = with_d17_names(&want);
     }
@@ -368,7 +399,7 @@ fn compare(case: &Case, norm: &mut Normalizer, raw: &[u8], closed: bool, logs: &
         let body = text.replace(D17_PPROF, "");
         want = common::with_limit_keys(&body).into_bytes();
     }
-    for (id, before, after) in DECIDED_STATUS {
+    for (id, before, after) in DECIDED_CHANGES {
         if case.id == id {
             want = String::from_utf8_lossy(&want)
                 .replacen(before, after, 1)

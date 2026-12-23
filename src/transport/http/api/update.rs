@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::acl;
 use crate::api::{self, ByteFields, encode_document};
-use crate::engine;
+use crate::ariane::Unreadable;
 use crate::globals;
 use crate::gocompat::json::{self, Map, Value};
 use crate::httpd::{RequestCtx, STATUS_BAD_REQUEST, STATUS_FORBIDDEN, STATUS_NOT_FOUND, STATUS_OK};
@@ -11,6 +11,7 @@ use crate::security;
 
 use super::core_entity::{references_core_entity, send_core_entity_forbidden};
 use super::create::{nested_entity_types_in_body, owner, purge_cache, send_validation_errors};
+use super::guard::{refuse_unreadable_write, write_allowed};
 
 fn strict_schema() -> bool {
     globals::config().is_some_and(|cfg| cfg.api.schema.strict)
@@ -36,9 +37,16 @@ pub fn update_by_id_controller(ctx: &mut RequestCtx) {
         return;
     }
 
-    let Some(stored) = engine::read_entity_by_id(&entity, &id) else {
-        send_entity_not_found(ctx, None);
-        return;
+    let stored = match api::read_document(&entity, &id) {
+        Ok(Some(stored)) => stored,
+        Ok(None) => {
+            send_entity_not_found(ctx, None);
+            return;
+        }
+        Err(document) => {
+            refuse_unreadable_update(ctx, &entity, &id, &body, document);
+            return;
+        }
     };
 
     if strict_schema()
@@ -90,7 +98,13 @@ pub fn update_list_controller(ctx: &mut RequestCtx) {
         return;
     };
 
-    let (stored, missing) = read_entities_to_update(&entity, &list);
+    let (stored, missing) = match read_entities_to_update(&entity, &list) {
+        Ok(read) => read,
+        Err(document) => {
+            refuse_unreadable_list(ctx, &entity, &list, document);
+            return;
+        }
+    };
     if !missing.is_empty() {
         send_entity_not_found(ctx, Some(&missing));
         return;
@@ -115,7 +129,9 @@ pub fn update_list_controller(ctx: &mut RequestCtx) {
     purge_cache(&entity, &nested_types);
 }
 
-fn read_entities_to_update(entity: &[u8], list: &[Map]) -> (BTreeMap<String, Map>, Vec<String>) {
+type EntitiesToUpdate = (BTreeMap<String, Map>, Vec<String>);
+
+fn read_entities_to_update(entity: &[u8], list: &[Map]) -> Result<EntitiesToUpdate, Unreadable> {
     let mut stored: BTreeMap<String, Map> = BTreeMap::new();
     let mut missing: Vec<String> = Vec::new();
 
@@ -127,7 +143,7 @@ fn read_entities_to_update(entity: &[u8], list: &[Map]) -> (BTreeMap<String, Map
             continue;
         }
 
-        match engine::read_entity_by_id(entity, id.as_bytes()) {
+        match api::read_document(entity, id.as_bytes())? {
             None => missing.push(id.clone()),
             Some(data) => {
                 stored.insert(id.clone(), data);
@@ -135,7 +151,37 @@ fn read_entities_to_update(entity: &[u8], list: &[Map]) -> (BTreeMap<String, Map
         }
     }
 
-    (stored, missing)
+    Ok((stored, missing))
+}
+
+fn refuse_unreadable_update(
+    ctx: &mut RequestCtx,
+    entity: &[u8],
+    id: &[u8],
+    body: &[u8],
+    document: Unreadable,
+) {
+    let Ok(updates) = decode_object(body) else {
+        send_bad_request(ctx);
+        return;
+    };
+
+    let username = security::get_current_username(ctx);
+    let allowed = acl::can_update_entity(&username, entity, id, &updates)
+        .and_then(|allowed| Ok(allowed && acl::can_write_nested_entities(&username, &updates)?));
+    if write_allowed(ctx, allowed, refuse_update) {
+        refuse_unreadable_write(ctx, document);
+    }
+}
+
+fn refuse_unreadable_list(ctx: &mut RequestCtx, entity: &[u8], list: &[Map], document: Unreadable) {
+    let username = security::get_current_username(ctx);
+    let allowed = acl::can_update_list_of_entities(&username, entity, list).and_then(|allowed| {
+        Ok(allowed && acl::can_write_nested_entities_of_list(&username, list)?)
+    });
+    if write_allowed(ctx, allowed, refuse_update) {
+        refuse_unreadable_write(ctx, document);
+    }
 }
 
 fn handle_single_update(ctx: &mut RequestCtx, entity: &[u8], id: &[u8], body: &[u8]) -> bool {
@@ -148,12 +194,9 @@ fn handle_single_update(ctx: &mut RequestCtx, entity: &[u8], id: &[u8], body: &[
     };
 
     let username = security::get_current_username(ctx);
-    if !acl::can_update_entity(&username, entity, id, &single)
-        || !acl::can_write_nested_entities(&username, &single)
-    {
-        ctx.set_status_code(STATUS_FORBIDDEN);
-        ctx.set_body(br#"{"error":"forbidden"}"#);
-
+    let allowed = acl::can_update_entity(&username, entity, id, &single)
+        .and_then(|allowed| Ok(allowed && acl::can_write_nested_entities(&username, &single)?));
+    if !write_allowed(ctx, allowed, refuse_update) {
         return true;
     }
 
@@ -170,18 +213,21 @@ fn handle_single_update(ctx: &mut RequestCtx, entity: &[u8], id: &[u8], body: &[
 
 fn handle_batch_update(ctx: &mut RequestCtx, entity: &[u8], list: &[Map]) {
     let username = security::get_current_username(ctx);
-    if !acl::can_update_list_of_entities(&username, entity, list)
-        || !acl::can_write_nested_entities_of_list(&username, list)
-    {
-        ctx.set_status_code(STATUS_FORBIDDEN);
-        ctx.set_body(br#"{"error":"forbidden"}"#);
-
+    let allowed = acl::can_update_list_of_entities(&username, entity, list).and_then(|allowed| {
+        Ok(allowed && acl::can_write_nested_entities_of_list(&username, list)?)
+    });
+    if !write_allowed(ctx, allowed, refuse_update) {
         return;
     }
 
     let data = api::update_list_of_entities_as(entity, list, owner(&username));
     let response = json::marshal(&data).unwrap_or_default();
     send_json_response(ctx, response);
+}
+
+fn refuse_update(ctx: &mut RequestCtx) {
+    ctx.set_status_code(STATUS_FORBIDDEN);
+    ctx.set_body(br#"{"error":"forbidden"}"#);
 }
 
 fn send_entity_not_found(ctx: &mut RequestCtx, ids: Option<&[String]>) {

@@ -313,7 +313,7 @@ Use them as follows:
 
 * the Docker `HEALTHCHECK` and the Kubernetes `startupProbe` and `livenessProbe`: `/health`;
 * load balancers and the Kubernetes `readinessProbe`: `/ready`. A load balancer never uses `/health`;
-* supervision and alerts: `/monitoring/status`, `/metrics` and the critical problems.
+* supervision and alerts: `/monitoring/overview`, `/metrics` and the critical problems.
 
 While the log is replayed at startup, the HTTP server is not listening yet: neither route answers, and a probe gets a refused connection rather than a `503`. The replay lasts as long as the log written since the last checkpoint (see Crash recovery limits). The `HEALTHCHECK` of the image gives a container 6 minutes (`--start-period=6m`) before failed probes count; give a Kubernetes `startupProbe` the same room.
 
@@ -373,6 +373,31 @@ For some requests, there is a `X-Elysian-Cache` header with values : `HIT` or `M
 | `PUT`    | `/api/acl/<user_name>/<entity>`           | Update ACL for username and entity type                     |
 | `PUT`    | `/api/acl/<user_name>/<entity>/default`   | restore default ACL for username and entity type            |
 
+A document that cannot be read has no known owner: only `delete` allows deleting it, `owning_delete` does not.
+
+A redirect only adds or removes `/` at the start or the end of an address, and `DELETE` is never redirected. An address that differs in letter case, in `.` or `..` segments, in repeated `/` in the middle, or in the way characters are encoded is not corrected: it answers `404` or `405`, unless it matches another address of the API. Send the exact address given in this documentation.
+
+| Sent                        | Answer | Send instead                                                                          |
+| --------------------------- | ------ | ------------------------------------------------------------------------------------- |
+| `GET /HEALTH`               | `404`  | `/health`                                                                             |
+| `GET /./health`             | `404`  | `/health`                                                                             |
+| `POST /api/author/../book`  | `404`  | `/api/book`                                                                           |
+| `GET /api//book/1`          | `404`  | `/api/book/1`                                                                         |
+| `POST /api//book`           | `405`  | `/api/book`                                                                           |
+| `PUT //kv/a(1)`             | `404`  | `/kv/a(1)`, without the extra `/`                                                     |
+| `GET /api/author/a%40b.c/`  | `404`  | `/api/author/a@b.c`: send `$`, `&`, `+`, `,`, `:`, `;`, `=` and `@` without `%`       |
+| `GET /api/book/caf%c3%a9/`  | `404`  | `/api/book/caf%C3%A9`: uppercase hexadecimal digits, without the extra `/`            |
+
+Check a value that comes from a user before you put it in an address. Most clients resolve `.` and `..` before they send the request, and ElysianDB reads the entity and the `id` of an address without decoding them. Accept only ASCII letters, digits, `-`, `_` and `.`, and refuse an empty value, `.` and `..`. For an `id`, also refuse `count` and `schema`. These characters need no encoding. `@` and `:` also work when they are sent as they are, not as `%40` and `%3A`. Take the entity from a fixed list in your application, never from a user, and do not give an entity the name of a route, such as `query` or `tx`. This check does not replace access control: your application must still check that the user may use this document.
+
+To read a document with any other `id`, send `POST /api/query` with `"filters": {"id": {"eq": "<id>"}}` next to `"entity"`. `eq` is not an exact comparison: it ignores case, compares dates as dates, and reads `*` as any text, so `*` alone returns every document. Write `\` before each `*` and each `\` of the value, then keep only the document whose `id` is exactly the one you want. Build the body with a JSON library, not by joining strings: it writes each `\` as `\\` for you.
+
+The same check is safe for a KV key, which must not be `mget` either. `GET` and `DELETE` decode the key and treat a key with `*` or `?` as a pattern, while `PUT` stores it as it is written.
+
+A `DELETE` request whose address contains `#` answers `404` and deletes nothing.
+
+A `DELETE` request must use the exact address. For example, `DELETE /api/<entity>/`, with a trailing slash, answers `404` and deletes nothing. If your base URL ends with `/`, remove it: `//api/<entity>/<id>` also answers `404`.
+
 When a document is created without an `id`, including a nested sub-entity, the server generates a UUID v7 (RFC 9562, 36 lowercase characters). It starts with its creation time, so generated ids sort roughly by creation date, but that order is not guaranteed, and in an entity that holds older UUID v4 ids, sorting by id interleaves old and new ids.
 
 ### Entity Types
@@ -395,11 +420,23 @@ Core entity types (`_elysiandb_core_*`, which hold users, ACLs, hooks and schema
 
 The `_elysiandb_core_*` entity types (users with their password hashes, ACLs, hooks and schemas) are managed by ElysianDB itself. They cannot be read or written through the generic routes (`/api/<entity>...`, `POST /api/query` and the transaction routes), whatever the authentication mode: these requests return `403`. Use the dedicated endpoints instead (User Management, ACL and Hooks APIs).
 
-The same applies to nested objects: a create, update or transactional write whose payload contains `"@entity": "_elysiandb_core_..."` at any depth is rejected with `403`, and `includes` never resolve a link to a core entity.
+The same applies to nested objects: a create, update, migration or transactional write whose payload contains `"@entity": "_elysiandb_core_..."` at any depth is rejected with `403`, and `includes` never resolve a link to a core entity.
 
 ### Partial Updates
 
 `PUT /api/<entity>/<id>` and `PUT /api/<entity>` merge the body into the stored document: fields absent from the body keep their stored value. To unset a field, send it with `null`; the field is then stored as `null`, which filters treat like a missing field.
+
+Only top-level fields are merged: a nested object in the body replaces the stored one. With `{"address": {"city": "Paris", "zip": "75001"}}` stored, sending `{"address": {"city": "Lyon"}}` leaves `{"address": {"city": "Lyon"}}`.
+
+A field sent with the value already stored is not written again, and neither are the nested documents it holds. Access rights and the schema of the updated document are still checked on the whole body. A document can hold a full copy of a linked document, for example inside a list. The next update of this document replaces the copy with a link when the linked document can be read, even when the copy holds other values: the linked document is the reference. The other values of the copy are not kept. The copy is kept as it is when it has no `id`, when its linked document cannot be read, or when this is true of a copy inside it. To compare them first, make a backup before you update ElysianDB, and read these documents without `includes`. A plain link (`@entity` and `id` only) inside a copy holds no data and does not keep it. To remove a kept copy, replace the field with a plain link or with `null`; for a list, send the whole list with plain links. Plain links are the recommended form.
+
+When one element of a list changes, the whole list is written again, including the nested documents it holds, with the values you send. The same can happen when the same full document is sent twice, for example by an automatic retry. A `POST` with an existing `id` always writes them. To avoid this, send only the fields you change, and plain links (`@entity` and `id`) inside lists.
+
+For example, `PUT /api/team/t1` with this body sets the members of a team and writes none of the linked documents:
+
+```json
+{ "members": [{ "@entity": "person", "id": "p1" }, { "@entity": "person", "id": "p2" }] }
+```
 
 An update never creates a document. The target is checked before schema validation and ACLs:
 
@@ -414,7 +451,9 @@ An update never creates a document. The target is checked before schema validati
 [[], [{ "Field": "a", "Message": "expected type string but got number" }]]
 ```
 
-A list stopped by one of the write errors below is not written either.
+A POST with the id of an existing document replaces the whole document. A nested document with `@entity` is merged into the stored one instead.
+
+The write errors below apply to a list as a whole: none of its items is written or, in the case described under the table, all of them are applied.
 
 ### Write errors
 
@@ -422,18 +461,32 @@ A document write (`POST`, `PUT` or `DELETE` under `/api/<entity>`, or `POST /api
 
 | Status | Body | When | What is written |
 | ------ | ---- | ---- | --------------- |
-| `503` | `{"error":"server shutting down"}`, with `Retry-After: 1` | The write arrives while the server shuts down | Nothing of the request |
+| `503` | `{"error":"server shutting down"}`, with `Retry-After: 1` | The server shuts down | Nothing of the request, except as said below |
 | `500` | `{"error":"cannot encode the document"}` | A document of the request cannot be encoded | Nothing of the request |
+| `500` | `{"error":"Error processing request"}` | A stored document or schema needed by the write cannot be read; the log names it | Nothing of the request. An import checks the schemas and the nested documents it updates before it erases anything, so one that cannot be read then changes nothing; a read that starts failing during the import can leave it partial |
 | `507` | `{"error":"entity cannot hold more documents"}`, without `Retry-After` | A document is created in an entity that has no sequence numbers left | Nothing of the request. Updates of the existing documents of that entity still work |
-| `503` | `{"error":"storage write failed"}`, with `Retry-After: 30` | Checkpoints are stopped and one of their bounds is reached (see Stopped checkpoints), or a disk error on the log lasts (see Degraded cases). Deletions are refused as well | Nothing of the request |
+| `503` | `{"error":"storage write failed"}`, with `Retry-After: 30` | Checkpoints are stopped and one of their bounds is reached (see Stopped checkpoints), or a disk error on the log lasts (see Degraded cases). Deletions are refused as well | Nothing of the request, except as said below |
 
-An import is not all or nothing: each entity of the dump is emptied, then written in batches of 1,000 documents, each batch on its own. An import refused with one of these answers can leave entities replaced, partly replaced or emptied, and the answer gives the first error met. On a `500` or a `507`, the import goes on with the other batches and entities. On a `503`, nothing more is written once the storage has closed for the shutdown: the entities written before stay replaced, the entity in progress can be left emptied or partly written, and the next ones are left as they were. Run the import again once the cause is gone.
+**A `503` or a `507` does not always mean that nothing changed.** With crash recovery on, or `store.durability: fsync`, a write is applied first, then written to the log, and answered once the log has it. If writing the log fails and still fails after 2 seconds of retries, the answer is `503` `storage write failed` or `507` `disk full` (see Degraded cases); if the server shuts down during those retries, it is `503` `server shutting down`. The write has then been applied: reads already return it, and it may or may not still be there after a restart (the server keeps trying to write it while it runs). The answer is the same as for a write refused before being applied, so read the data back before concluding that it failed or sending it again: a `POST` without an `id` sent twice can create two documents.
+
+An import replaces the documents of each collection it contains. If it fails, or if the server stops before it ends, the previous documents of a collection may be lost: make a backup first.
+
+An import is not all or nothing: each entity of the dump is written in batches of 1,000 documents, each batch on its own. The previous documents of an entity are deleted by the same write as the first batch that has a document to write. If that write is refused before being applied, nothing of the entity is replaced: it keeps its previous documents. If it fails with `503`, or with `507` `disk full`, it may still have been applied (see Write errors): the entity then holds the first batch only. Once it is written, the previous documents are gone: if a later batch is refused, or if the server stops before the end, the entity holds only the batches already written, and nothing marks it as incomplete. If no document of an entity is valid, the entity keeps its previous documents and all of its documents are rejected. An entity with an empty list in the dump is emptied.
+
+An import refused with one of these answers can leave entities replaced or partly replaced, and the answer gives the first error met. When the disk is full, a write fails, or the storage is closed for the shutdown, the import stops: the entities written before stay replaced, the entity in progress can be left partly written, and the next ones are left as they were. Any other refusal skips its batch, or its whole entity when it is the first batch, and the import goes on with the other batches and entities. When part of the dump may already have been written, the answer also holds `"warning": "the import may be partial"`. Each batch is a write of its own, and so is the erase of an entity with an empty list: one that failed with `503`, or with `507` `disk full`, may already have been applied. Run the import again once the cause is gone.
 
 A full disk and a failing log disk refuse writes as well (see Degraded cases). Deletions are served while free space is under `store.minFreeDiskMB`, and refused during a disk error on the log. Stopped checkpoints that reach one of their bounds refuse both writes and deletions: `DELETE` under `/api/` and `/kv/` gets the same `503` as a write, and TCP answers `ERR` to `SET`, `DEL` and `RESET` (see Stopped checkpoints).
 
 ### Export and Import
 
-`GET /api/export` returns the documents of every entity type as `{ "<entity>": [ <document>, ... ] }`, hooks (`_elysiandb_core_hook`) included. `POST /api/import` takes the same format. Its body is limited by `api.import.maxBodyMB`, by default the 4 MB of `server.http.maxRequestBodyMB`: a larger dump is answered `400` with the plain-text body `request body too large`, and nothing is written.
+`GET /api/export` returns the documents of every entity type as `{ "<entity>": [ <document>, ... ] }`, hooks (`_elysiandb_core_hook`) included. It also returns the documents of an entity that is missing from the list of entity types, and names it in a `WARN`; an import adds it to the list. `POST /api/import` takes the same format. Its body is limited by `api.import.maxBodyMB`, by default the 4 MB of `server.http.maxRequestBodyMB`: a larger dump is answered `400` with the plain-text body `request body too large`, and nothing is written.
+
+A document stored as `null` is left out of the export. An export started while a restore or an import is running can hold part of the data. Only import a file that was received in full.
+
+If a document cannot be read, the export stops there: the connection is closed before the end of the response, even when the status was already `200`. Check that the download completed (`curl` exits with a non-zero code) and discard the partial file. The log names the entity and, when it is known, the document. Only the first one is named: export again until it completes.
+For a hook, delete it with `DELETE /api/hook/<entity>/<id>`, then create it again with the same `id`.
+
+An export keeps the log and page files of its instant until it ends. On an almost full disk, a very long export can therefore cause writes to be refused with `507`. Stopping it frees that space a few minutes later, once no other export or backup is running.
 
 **Export and import are not a backup.** They exchange documents, and never include:
 
@@ -469,6 +522,30 @@ The other entities of the dump are imported as usual. Every document is checked 
 
 A `null` document in the list of an entity rejects the whole import with `400` `{"error":"cannot write a null document"}`, and nothing is written.
 
+The whole import is also rejected with `400`, and nothing is written, when an entity name is empty or is not valid Unicode, when an entity appears twice in the dump, or when an entity is `null` instead of a list: send `[]` to empty an entity. It is rejected in the same way as for a manual schema, with the documents listed in `rejected`, when an entity lists the same `id` twice. An entity whose name is empty or is not valid Unicode has to be removed from the file before it is imported.
+
+When a document is both listed and nested in the same dump, the listed document is kept as is and the nested copy becomes a link to it. The values of the copy are not imported, even for a field that the listed document does not have. The copy is kept instead when it holds, at any depth, a nested document that is missing from the list of its entity while the dump holds that entity, or one placed in a list inside a list and missing from the dump. It is also kept when it nests more than 32 documents one inside another. A kept copy stays as it is, so that no data is lost, it is listed in `kept_copies`, and nothing inside it is created. A document nested in a copy that becomes a link is still imported when the dump does not hold its entity. When the dump does not hold the entity of a nested document, that document is created or updated. When the dump does not hold the entity of a nested document and the document appears several times with different values, only one value is kept for each field. To choose it, list the document in its own entity, with every other document of that entity that must be kept: the import replaces the documents of an entity that the dump holds. When only one value is kept, `kept_copies` can still list a copy that a later value replaced.
+
+When the dump contains the entity of a nested document but not the document itself, the nested document is not created: it is kept as it is, inside the document that holds it, and listed in `kept_copies`:
+
+```json
+{
+  "status": "import completed",
+  "kept_copies": [
+    { "entity": "book", "id": "b1", "field": "authors.2", "target": { "entity": "author", "id": "a9" } }
+  ],
+  "kept_copies_total": 1
+}
+```
+
+A kept document that is missing from its entity can be read only through the document that holds it: `GET /api/author/a9` answers `404`. Each entry gives the document that holds the copy (`entity`, `id`), the place of the copy in it (`field`, where `authors.2` is the third item of the list `authors`) and `target`, the entity of the nested document with its `id` when it has one. When `target` is in the list of its entity, the copy was kept because of the documents nested inside it. `kept_copies` holds 100 entries at most, `kept_copies_total` gives the number of all kept copies, and the texts of the entries are cut at 200 characters. Both are absent when nothing was kept. An import that stops on an error can answer without them.
+
+A plain link elsewhere in the dump to a document that only stayed inside a kept copy leads nowhere, unless that document is already stored and the dump does not hold its entity.
+
+To create such a document, add it to the list of its own entity. Nothing nested inside a kept document is created either. A later update of another field leaves it as it is, or, when it has an `id`, replaces it with a link under the same conditions as any update. A document that was deleted stays visible where a copy of it remains: to remove it, replace the field with plain links or with `null`. The import does create such documents when their whole entity was destroyed before the export, since the dump no longer contains it.
+
+A nested document that the import creates or updates is checked against the manual schema of its entity. If it does not match, the whole import is rejected with `400` and nothing is written: `rejected` gives the document of the dump that holds it, `Field` the place of the value, and `Message` names the entity of the nested document.
+
 Then, for each entity present in the dump:
 
 * the documents of that entity are replaced: documents that are not in the dump are deleted, then every listed document is written as it appears in the dump
@@ -500,7 +577,7 @@ From the command line, on a running server, through its address. The password co
 ELYSIANDB_PASSWORD=... elysiandb backup --url http://localhost:8089 --user admin --output /backups
 ```
 
-The command needs no configuration and no access to the data folder. It writes a temporary file in the folder, syncs it, checks it as a restore would (`--no-verify` skips this check), then gives it its final name, so that a file with the final name is always a whole archive.
+The command needs no configuration and no access to the data folder. It writes a temporary file in the folder, syncs it, checks it as a restore would (`--no-verify` skips this check), then gives it its final name, so that a file with the final name is always a whole archive. Before and after the download, the command reads `GET /api/entity/types/name` and warns about the entities that have documents in the archive but are in neither list. Internal collections (`_elysiandb_core_*`) are not checked. A server that does not answer this request can add up to 20 seconds; the command then says that the list was not checked.
 
 From the command line, while ElysianDB is stopped. A command cannot open a data folder that a running server holds:
 
@@ -509,9 +586,9 @@ elysiandb backup --output /backups
 elysiandb restore /backups/elysiandb-backup-20261101T091400Z.tar.gz
 ```
 
-`backup` writes `<folder>/elysiandb-backup-<date>.tar.gz` (the current folder without `--output`) and refuses to overwrite an existing file. `restore` checks the archive, then asks for a typed `yes`; `--force` skips the question. Both use the configuration given with `--config`, before the command: `elysiandb --config elysian.yaml backup`.
+`backup` writes `<folder>/elysiandb-backup-<date>.tar.gz` (the current folder without `--output`) and refuses to overwrite an existing file. `restore` checks the archive, then asks for a typed `yes`; `--force` skips the question. `--skip-unreadable` leaves out the documents that cannot be read (see Documents that cannot be read). `backup` exits with code `0` after a complete archive, `1` when it writes none and `3` after an incomplete one. Both use the configuration given with `--config`, before the command: `elysiandb --config elysian.yaml backup`.
 
-Periodic backups are off by default. With `store.backup.folder` and `store.backup.everyMinutes` set, a running server writes an archive to the folder at that period and keeps the last `store.backup.keep` ones.
+Periodic backups are off by default. With `store.backup.folder` and `store.backup.everyMinutes` set, a running server writes an archive to the folder at that period and keeps the last `store.backup.keep` ones. An archive dated after the one just written, left by a clock that went back, is kept and not counted: a `WARN` gives the number of these archives and the newest one, and you can delete them by hand.
 
 ### Hot backup
 
@@ -527,11 +604,11 @@ The reads go through the disk at a limited rate, at the lowest disk and CPU prio
 
 **Disk space.** On the server, a backup needs no temporary file. It only keeps the log and page segments of its instant until it ends, even when compaction retires them: the additional space is at most what is rewritten during the backup. The destination needs the size of the archive.
 
-### Production procedure
+### Backup procedure
 
 1. Back up without stopping anything, from another machine or a mounted folder, and check the exit code:
    `ELYSIANDB_PASSWORD=... elysiandb backup --url http://<host>:8089 --user admin --output /backups`
-2. Follow `backup_last_ok` and `backup_age_seconds` in the monitoring.
+2. Follow `backup_last_ok` and `backup_age_seconds` in the monitoring. Alert on `backup_last_ok`: `backup_age_seconds` also restarts after a failed backup.
 3. To restore: stop the clients that write, run `curl -b cookies --data-binary @<archive> http://<host>:8089/api/restore`, log in again with the accounts of the archive, then restart the clients. On a stopped instance, or for the fastest restore of a large archive, use `elysiandb restore <archive> --force`.
 4. Space for a restore: the compressed size of the archive in the data folder for `POST /api/restore`, plus the restored data. The replaced data is given back by compaction after the restore.
 
@@ -541,14 +618,15 @@ The date is UTC, in ISO 8601 basic format (`20261101T091400Z`), so names are val
 
 ```
 manifest.json            format, format version, ElysianDB version, created_at, engine,
-                         documents per entity, schemas, KV key count, SHA-256 of every file
+                         documents per entity, schemas, KV key count, SHA-256 of every file,
+                         and `skipped` in incomplete archives only
 security/users.key       the key that verifies password hashes
 schemas/<entity>.json    every schema, manual or inferred
 entities/<entity>.jsonl  one document per line, in list order
 kv/keys.jsonl            {"key", "value", "encoding", "expires_at"} for every KV key
 ```
 
-Entity names are escaped in paths: characters other than letters, digits, `_`, `-` and `.` become `%XX`. A KV value that is not valid UTF-8 is stored in base64, with `"encoding": "base64"`. `expires_at` is a Unix timestamp, absent for keys without TTL. Keys under `api:entity:`, which hold the REST API indexes, are rebuilt from the documents instead of being saved. Sessions are not saved.
+Entity names are escaped in paths: characters other than letters, digits, `_`, `-` and `.` become `%XX`. A KV value that is not valid UTF-8 is stored in base64, with `"encoding": "base64"`. A KV key that is not valid UTF-8 cannot be saved: the backup fails and gives their number, see [KV keys that block a backup](#kv-keys-that-block-a-backup). An archive that holds an empty KV key or an entity with an empty name needs ElysianDB 0.5.0 or later to be restored: an older version refuses it before it changes anything. Other archives are not affected by this. Update `elysiandb backup --url` together with the server, or it refuses such an archive. `expires_at` is a Unix timestamp, absent for keys without TTL. Keys under `api:entity:`, which hold the REST API indexes, are rebuilt from the documents instead of being saved. Sessions are not saved.
 
 Two backups of the same data hold the same files; only `created_at` in the manifest differs.
 
@@ -559,15 +637,69 @@ Two backups of the same data hold the same files; only `created_at` in the manif
 * The order is: `users.key`, then schemas, then documents, then KV keys. Keys that have already expired are skipped; the others keep their expiration date.
 * Documents are written as they are stored in the archive, without schema validation: the checksums guarantee that they are the documents of the backup.
 * Every session ends, the session that ran the restore included. Log in again with the accounts and passwords of the backup: the previous `admin` is replaced by the one in the archive.
+* After `POST /api/restore`, check that you can log in as `admin` before you restart ElysianDB. If you cannot, see [Missing or damaged admin account](#missing-or-damaged-admin-account).
+* In `basic` and `user` modes, an archive without an `admin` account is refused before anything is changed, unless `ELYSIANDB_ADMIN_PASSWORD` holds a password of at least 8 characters: the `admin` account is then created with it. `POST /api/restore` reads the variable of the running server, so restart the server after setting it. In the other modes, the restore creates no account.
 * The answer reports what was restored:
 
 ```json
 { "status": "restore completed", "entities": { "book": 2, "empty": 0 }, "schemas": 3, "kv_keys": 12, "kv_keys_expired": 0 }
 ```
 
-If the data cannot be written once the restore has started (a full disk), the answer is `500` and the instance is left partly restored: run the restore again. A restore stopped by a crash leaves a mark in the data folder, and a panic during a restore stops the process with the same mark. Until `elysiandb restore` completes, every command that opens the storage, the server included, refuses to run: it logs the `ERROR` `` a restore was interrupted, run `elysiandb restore` again before starting `` and exits with code 1. `elysiandb help` and `elysiandb backup --url` still run. A `POST /api/restore` that failed can be run again while the server runs; after a restart, only `elysiandb restore <file>` repairs the data, so keep the archive as a file.
+If the data cannot be written once the restore has started (a full disk), the answer is `500` and the instance is left partly restored: run the restore again. If `users.key` cannot be written, no document is changed and the answer is `500`: remove the cause and run the restore again. If your login is then refused, stop the server and run `elysiandb restore <file>`. A restore stopped by a crash leaves a mark in the data folder, and a panic during a restore stops the process with the same mark. Until `elysiandb restore` completes, every command that opens the storage, the server included, refuses to run: it logs the `ERROR` `` a restore was interrupted, run `elysiandb restore` again before starting `` and exits with code 1. `elysiandb help` and `elysiandb backup --url` still run. A `POST /api/restore` that failed can be run again while the server runs; after a restart, only `elysiandb restore <file>` repairs the data, so keep the archive as a file.
 
 Stop the clients that write to ElysianDB during a restore: their writes would be lost or mixed with the restored data.
+
+### Documents that cannot be read
+
+When a list, a query, a count or a read by id needs a stored document that cannot be read, it answers `500`, and an `ERROR` names its entity and its id, at most once a minute. A list, or a filter or a sort that uses an index, can return a document as it is stored, without checking its content: if the disk damaged that content, the response can be a `200` with invalid JSON. A count that does not need to read the document still counts it; a count that has to read it answers `500`.
+
+An ACL that cannot be read refuses the request with `500`. Write the rights again with `PUT /api/acl/<user_name>/<entity>`: it replaces the whole set, and a right left out of the body is denied. `PUT /api/acl/<user_name>/<entity>/default` restores the rights of the role, which may be more than the ACL granted.
+
+A document stored as `null` is treated as absent. Only a count that does not read the documents, such as the number of documents of an entity, still includes it, until you replace it with a complete `POST /api/<entity>` with the same id.
+
+A backup fails when a stored document cannot be read or is no longer a JSON object, and writes no archive. It names every such document in the log with its entity and its id, never its content, after reading everything. `GET /api/backup` closes the connection before any data of the archive is sent: `curl` reports an error and can leave a partial file, delete it. It can also answer `500` `{"error":"unable to create the backup"}` before anything is sent.
+
+An inferred schema nested too deep to be read does not fail the backup: it is left out with a `WARN`, and a later write builds it again. A manual schema in that state fails the backup.
+
+A document is also unreadable when its part of the log is cut or missing, or when the disk refuses to read it. Any other error, such as a denied permission, stops the backup. When the disk returns a read error, the backup stops at that document without reading further, unless `--skip-unreadable` is used.
+
+A document stored as `null` is not one of them: it counts as absent, the backup leaves it out, names it in a `WARN` and stays complete. To end the warning, send the complete document again with `POST /api/<entity>` and the same id. An access rule stored as `null` is the exception: it counts as a document that cannot be read, so that a restore never gives more rights than before.
+
+A backup also saves the documents of an entity that is missing from the list of entity types, and names it in a `WARN`; a restore adds the entity to the list.
+
+A backup also fails when an entity name is not valid UTF-8, and `--skip-unreadable` leaves that entity out. An entity with such a name, no documents and a manual schema does not make it fail: the backup leaves it out, names it in a `WARN` and stays complete. It fails when `users.key` is missing or empty while accounts exist: no new key is created.
+
+The log shows such a name with its bytes escaped, for example `"a\xffb"`. `DELETE /api/<entity>` removes the entity and all its documents; the name must be sent as raw bytes, not percent-encoded. `elysiandb backup` prints the command for each name. On a running server, with `\377` standing for the byte `ff`:
+
+```bash
+curl -b cookies -X DELETE --request-target "/api/$(printf 'a\377b')" "http://localhost:8089"
+```
+
+Delete the document with `DELETE /api/<entity>/<id>`, or replace it with a complete `POST /api/<entity>` with the same id. The document then belongs to the user who sent the request. Delete all the documents that cannot be read of an entity one after the other, preferably in a single transaction: each deletion can make the indexes of the entity rebuild. For the internal entities: delete the user and create it again (for `admin`, see [Missing or damaged admin account](#missing-or-damaged-admin-account)): its permissions go back to the defaults of its role, so set them before you give out its password; write the rights again with `PUT /api/acl/<user_name>/<entity>`; delete the hook; or send the schema again with `PUT /api/<entity>/schema`, which makes it manual. If a data page is damaged and the write is answered `500`, restore a backup.
+
+A single unreadable document prevents any new index on its entity. A request that needs to read it answers `500` until you delete or replace it. Other requests still work.
+
+`elysiandb backup --skip-unreadable`, on a stopped instance only, leaves these documents out. The archive is named `elysiandb-backup-<date>-incomplete.tar.gz`, has format version 2 and lists the number of documents missing per entity in `skipped`. The exit code is `3`. Older versions and `POST /api/restore` refuse it. `elysiandb restore` says what is missing, shows the first ids and asks to type `incomplete`; `--force` is refused. Restore an incomplete archive into a new data folder, and keep the old folder and the archive: what is left of the missing documents is only in the old folder. Incomplete archives are never removed automatically, and `store.backup.keep` does not count them.
+
+A skipped account has no access. If you create it again, it gets the default permissions of its role (an admin gets every permission), even if its previous permissions were restored, and it owns the documents stored under its name. Set its permissions before you give out its password. After `elysiandb create-user`, start the server first: the default permissions are created at that start.
+
+`--skip-unreadable` reads each document once, tries again twice after a disk error, and no longer does so after 20 errors. `skipped` lists up to 1,000 ids per entity, within 64 KB per entity and 8 MB in all; `ids_truncated` says that a list is cut, while `documents` stays exact. Ids that are not valid UTF-8 are in `ids_percent_encoded`. The output folder needs room for the uncompressed documents plus the archive. An interrupted command can leave a `.elysiandb-backup-parts-*` folder there, which holds your data: delete it.
+
+If the disk returns errors, first copy the data folder to a healthy disk with a recovery tool and run the command on the copy, because opening a data folder writes to it. Write the archive to another disk. When many documents are lost, restore the incomplete archive into a new data folder instead of deleting them one by one. When a nested document is lost, repair it before its parent.
+
+A document whose own id is missing or different is saved under the id it is stored with, and a `WARN` names it.
+
+### KV keys that block a backup
+
+A backup fails when a KV key is not valid UTF-8, and gives the number of such keys.
+
+1. List their names, on a stopped instance only: `elysiandb backup --show-keys`. It writes no archive: it prints the names of the KV keys that cannot be saved, encoded for an address, and exits with an error. These names can contain secrets: protect this output.
+2. Delete them. Start the server and send, with an administrator account, `DELETE /kv/` followed by the printed name. For a key printed as `%FFabc`, that is `DELETE /kv/%FFabc`. `GET` on the same path shows the value as text; to keep an exact copy, stop the server and copy the data folder. A name too long for the request line needs a larger `server.http.max_header_kb`.
+3. A name that holds `*` or `?` gets no address, because such a name is deleted by pattern. Never send `%2A` alone: `DELETE /kv/%2A` deletes every key. To delete such a key:
+    1. Stop ElysianDB, copy the data folder and start it again.
+    2. Write the name in its protected form: `%5C` before each `*` and each `\`, and `%XX` for every byte that is not a letter or a digit. The key made of `a*` and the byte `F6` is `a%5C%2A%F6`, and the key made of `a?` and the byte `F6` is `a%3F%F6`.
+    3. Send `GET /kv/<protected form>`: it shows the keys that will be deleted. The search by pattern ignores case and reads every byte that is not UTF-8 as the same character: the keys that differ from the name only in that way are deleted too, so expect them in this answer. Keep this answer: you need the other keys and their values in the next step.
+    4. If `GET` answers an error, or shows a key you did not expect, do not send `DELETE`. Without `%5C`, `DELETE /kv/a%2A%F6` can delete every key that starts with `a` and ends with such a byte, and `DELETE /kv/a%2A` deletes every key that starts with `a`. If the answer shows only the keys you expect, send `DELETE /kv/<protected form>`, for instance `DELETE /kv/a%5C%2A%F6` or `DELETE /kv/a%3F%F6`, then write these other keys again with `PUT /kv/<name>`. `PUT` takes the name as it is and does not decode `%XX`, so use a client that sends the name unencoded, such as `curl --globoff`. A name that holds `/`, `?`, `#`, a space or a control character, or a value that is not valid UTF-8, cannot be written again this way: keep the copy of the data folder. `GET` does not show an expiry: add `?ttl=<seconds>` for a key that must expire.
 
 ### Security
 
@@ -581,7 +713,7 @@ The manifest records the engine and the ElysianDB version. The format version le
 
 `GET /api/backup` and `POST /api/restore` have no size limit and do not follow the 4 MB (`server.http.maxRequestBodyMB`) and 3-second limits of the other routes. `POST /api/restore` stops when the client sends nothing for 5 minutes. It writes the archive received to a temporary file in the data folder, checks it, and only then replaces the data, so a bad archive leaves the data as it was; such files left by a crash are removed at the next start.
 
-Other routes keep their limits. On a stopped instance, `elysiandb backup` reads the data folder directly, and needs no temporary folder.
+Other routes keep their limits. On a stopped instance, `elysiandb backup` reads the data folder directly, and needs no temporary folder unless `--skip-unreadable` is used.
 
 `GET /api/backup` and `POST /api/restore` take precedence over the generic routes: an entity named `backup` cannot be listed, and documents cannot be created in an entity named `restore`, as with `export`, `import` and `query`.
 
@@ -599,7 +731,7 @@ At the first start on a 0.2.4 data folder (`elysiandb.json`, `elysiandbjson.json
 4. it reads the result back and compares every document, KV key and expiration date; any difference stops the start and leaves the folder untouched;
 5. it switches to the new files, moves the 0.2.4 files to `legacy-0.2.4/` (they are never deleted), and logs `storage migrated` with the counts.
 
-`users.key` and `sessions.json` keep their place and format. Backup archives keep format v1: archives of 0.2.4 restore on this version, and archives of this version restore on 0.2.4.
+`users.key` and `sessions.json` keep their place and format. Complete archives keep format v1: archives of 0.2.4 restore on this version, and archives of this version restore on 0.2.4, except one that holds an empty KV key or an entity with an empty name, which needs 0.5.0 or later.
 
 The first start announces the migration and its estimated duration in the logs, and refuses to start if the disk does not have the space the first step asks for. An interruption at any step leaves the 0.2.4 files in place, and the next start finishes the job.
 
@@ -630,7 +762,7 @@ All of them but the last two fix defects of 0.2.4:
 * The `elysiandb` commands open the data folder without background work and close it cleanly, so the next start no longer reports an unclean shutdown. They cannot run on the folder of a running server.
 * The REST API filters through references (for example `filter[author.name]`) and the sort indexes use the referenced documents' current values.
 * Under overload, heavy requests beyond `api.query.maxQueued`, or waiting longer than `api.query.queueTimeoutMs`, are answered `503` `{"error":"server busy"}` with `Retry-After: 1` instead of waiting; set both to `-1` to wait as 0.2.4 did. The work of a request whose client left is stopped (`api.query.cancelOnDisconnect`). With an explicit `store.memory.limitMB`, a request that the memory budget cannot hold gets the same answer.
-* A write is answered only once the log has accepted it: on a full disk, it is refused with `507` instead of being acknowledged with a change that a crash would lose (see Degraded cases).
+* A write is answered only once the log has accepted it: on a full disk, it is answered `507` instead of being acknowledged with a change that a crash would lose (see Degraded cases).
 * `store.crashRecovery.enabled` defaults to `true` when absent from the configuration.
 * After an interrupted restore, every command that opens the storage, the server included, refuses to run until `elysiandb restore` completes.
 
@@ -691,7 +823,7 @@ It offers:
 
 See Storage engine internals below.
 
-This engine is **production-ready**. It is well suited for prototyping, embedded deployments, internal tools, and high-performance read-heavy workloads.
+ElysianDB is in active development and **not yet recommended for production**. It is well suited for prototyping, embedded deployments, internal tools, and high-performance read-heavy workloads.
 
 ---
 
@@ -751,7 +883,7 @@ Every batch of the log has a checksum and its position, every page has a checksu
 * a record of a type this version does not know stops the start with `unknown record type <n>`: nothing in the log is changed, start the version that wrote it, or restore a backup into an empty folder. `elysiandb repair-log` refuses it too, with exit code `1`. Only the part of the log that the start replays is checked;
 * a partly written page or an interrupted checkpoint is never read as valid: the start falls back on the previous complete checkpoint, or on the log.
 
-Limits to know: the documents in the log are checked at the replay, not at each read, so a disk that corrupts data at rest after the checkpoint is not noticed until the data is copied elsewhere. A corrupt page is detected when it is read: the request fails with `500` and an `ERROR` is logged, and only a restore repairs it. `fsync` relies on the disk honouring its flushes: a controller with a volatile write cache without battery can lose data whatever the software does.
+Limits to know: the documents in the log are checked at the replay, not at each read, so a disk that corrupts data at rest after the checkpoint is not noticed until the data is copied elsewhere. A corrupt page is detected when it is read: the request fails with `500` and an `ERROR` is logged, and only a restore repairs it. A backup notices a damaged document only when it is no longer a JSON object. `fsync` relies on the disk honouring its flushes: a controller with a volatile write cache without battery can lose data whatever the software does.
 
 These guarantees are tested by cutting the process and the power at every write, sync and rename of a mixed workload with a simulated file system that loses what was not synced, and by killing the real server under load.
 
@@ -789,7 +921,7 @@ The API cache keeps its own limit, `api.cache.maxMB` (128 MB by default), and re
 
 **During a disk error on the log, keep the server running.** Do not stop it, restart it, or let an orchestrator or a supervisor replace it while the problem `recovery_write_failing` is raised. This error does not change the answers of `/health` and `/ready`, since reads are served. Repair the storage instead (free space, quota, volume): the log write is retried by itself, and writes resume without a restart. With `store.durability: write`, the last confirmed writes that were not synced yet are held in memory until that retry succeeds, so stopping the server at that point has the effect of a power cut. With the default durability, or `fsync`, a stop loses no confirmed write.
 
-A write answered `507` or `503` while it was being written can still appear later, when the disk answers again or after the next start. With `store.crashRecovery.enabled` on, the opposite, a write answered as done that is lost, happens only in two cases, both with `store.durability: write`: a power cut, and a stop of the server during a disk error on the log.
+A write or a deletion answered `507` or `503`, or a TCP `SET` answered `ERR`, while it was being written to the log has been applied: reads already see it, and it may or may not still be there after a restart (see Write errors). Read the data back before sending it again. With `store.crashRecovery.enabled` on, a write answered as done can be lost in two cases, both with `store.durability: write`: a power cut, and a stop of the server during a disk error on the log.
 
 ### Stopped checkpoints
 
@@ -846,7 +978,7 @@ Before it asks, the command replays the whole log without the batches to skip, a
 
 Once the log replays, both commands read every data page that the next start uses, without writing anything, which can take time on a large folder. A page that cannot be read is named by its entity, its kind (`documents`, `ids` or `index`) and its place in `pages/`, never by its content. `--check` then exits with code `1`. `--lsn` refuses with code `4` when the server would stop at the start anyway, on a damaged page of documents without `store.memory.limitMB`, and when the server can stop at the start, on any damaged page of the accounts, ACLs, hooks or schemas. Otherwise it warns before it asks: the server starts, and answers `500` to the requests that read the page, and the page cleaning of each checkpoint can fail with an `ERROR` `a background task failed, it will run again`, so the space of old pages is not given back. The documents themselves are in the log, and are not read by this check. An index that the replay cannot bring up to date is rebuilt from the documents when a request needs it, and its old pages are not checked.
 
-Skipping a batch does not repair a page. Keep a copy of the data folder first. When only pages of `ids` or `index` are damaged, outside the accounts, ACLs, hooks and schemas, no document is lost: make a backup with `elysiandb backup`, then restore it, which rebuilds these pages. Before restoring it, check that each entity has as many documents in the backup as in the database: the `documents` of each entity in the `manifest.json` of the archive, and `GET /api/<entity>/count` on the server started on the damaged folder. Count with an account that can read every document, and write nothing between the two counts. This does not cover the accounts and the ACLs, which have no count. Otherwise, restore a backup made before the damage. After the restore, every session ends, and the indexes are built again as requests use them, so the first requests can be slower.
+Skipping a batch does not repair a page. Keep a copy of the data folder first. When only pages of `ids` or `index` are damaged, outside the accounts, ACLs, hooks and schemas, no document is lost: make a backup with `elysiandb backup`, then restore it, which rebuilds these pages. The backup fails if a document cannot be read. Otherwise, restore a backup made before the damage. After the restore, every session ends, and the indexes are built again as requests use them, so the first requests can be slower.
 
 If the root page of a tree is damaged, the data folder cannot be opened: the server does not start, and `--check` and `--lsn` exit with code `1` without changing anything. Keep a copy of the data folder, and restore a backup made before the damage into an empty folder.
 
@@ -1146,6 +1278,8 @@ ElysianDB converts this payload into a **manual schema** for the entity.
 
 #### Behavior
 
+A request refused with a `4xx` changes nothing. The type and its schema are saved together: if they cannot be saved, the answer is one of the write errors (see Write errors, including what a `503` or a `507` can leave behind) or `500` `{"error":"Error processing request"}`.
+
 On success:
 
 * The entity type is registered.
@@ -1175,7 +1309,7 @@ Example response:
 * the `fields` property is missing or invalid
 * the entity type already exists
 
-In all error cases, nothing is created.
+In all these cases, nothing is created.
 
 ---
 
@@ -1243,6 +1377,8 @@ Each write **extends** the inferred schema; it never replaces it:
 * Writes that are not checked against an inferred schema update the type of the fields they write: partial updates (`PUT`), migrations, sub-entities written through nested `@entity` objects, and imports. The schema always describes the last value written to each field.
 * `null` is accepted for any field and does not set its type. A field first seen with `null` takes the type of the first non-null value written later.
 * `DELETE /api/<entity>` also removes the inferred schema of the entity. A manual schema is kept.
+* When the stored schema of an entity cannot be read, every request that creates or updates a document of that entity answers `500` and writes nothing. `PUT /api/<entity>/schema` writes a new schema and lets writes through again. `DELETE /api/<entity>` still works when the content of the schema is damaged: it removes the type and that schema, even a manual one. On any other read error, it answers `500` and removes nothing.
+* A schema that would be stored deeper than 10000 levels is refused with `400`, by `PUT /api/<entity>/schema` and by the creation of a type. A document too deep for its inferred schema is accepted and leaves the schema unchanged.
 
 This applies whatever the value of `api.schema.strict`. Strict mode (rejecting unknown fields and reporting missing `required` fields) only applies to **manual** schemas: with `strict = true`, inferred fields are recorded as `required = true`, but this flag is only enforced once the schema becomes manual, for example after `PUT /api/<entity>/schema`.
 
@@ -1410,6 +1546,8 @@ The **Migration API** allows you to apply **global data updates** declaratively 
 POST /api/<entity>/migrate
 ```
 
+Give access to this route to administrators only. Make a backup before you run a migration.
+
 ### Supported Actions
 
 | Action | Description                                       |
@@ -1439,6 +1577,23 @@ curl -X POST http://localhost:8089/api/accounts/migrate \
 ```
 
 ElysianDB automatically traverses the JSON hierarchy, creating intermediate maps if needed, and updates nested fields like `profile.city` for every record.
+
+### Links in a migration
+
+A path can go through a link: `{ "set": [{ "author.name": "X" }] }` changes the `name` of the linked author and keeps its other fields. The document that holds the link is not changed. A document that has no `author` gets an ordinary object with that field. A path that goes through a list, a `null` or another plain value fails the request with `500`.
+
+* When the linked document does not exist, nothing is written for that path. The migration still answers `200` and logs one `WARN` with the entity and the number of paths skipped.
+* To change a link, replace it as a whole: `{ "set": [{ "author": { "@entity": "author", "id": "p2" } }] }`. The linked document is not read or changed, and does not have to exist. Other fields in the object are written to the linked document, as in a nested write.
+* `id`, any `@entity` segment, and `id` or `@id` on a link are refused with `400`. A field named `id` in an ordinary object, such as `meta.id`, can be set. A value that turns its own path into a link is refused with `400`.
+* The owner of a linked document cannot be changed: `_elysiandb_core_username` through a link, or in an object with `@entity`, is refused with `400`.
+* A value or a link that targets a core entity is refused with `403`.
+* A value that does not match the manual schema of a linked document is refused with `400`. The document that is migrated is not checked against its own manual schema.
+
+### What a migration guarantees
+
+A migration is not all or nothing. Each document is migrated in its own transaction, and writes made by other requests during the migration are kept. An object in `set` is one operation, even with several fields; a list of objects holds one operation per object, and two `set` entries in the request body are two operations. With several operations, each one is applied to every document before the next one starts: if one fails, the changes already made by the earlier ones stay. The whole body is checked on every document before anything is written. The check looks at each document on its own. A request that replaces a field and also writes inside that field through a link can still fail with `500` after some documents are updated. Check the documents before you send anything again, then send the two changes in two separate requests: if the second one cannot be applied, it is refused before anything is written. A path and its value that would make a document deeper than 10000 levels are refused with `400`. If a migration fails or is interrupted, some documents may already be updated: read the next paragraph before you send it again. Documents created while an operation runs may not be migrated. A document deleted and created again during the migration may be migrated. The migration stops at the first write that the database refuses.
+
+Running the same request again once the cause of a failure is fixed is safe, with two exceptions. A value that creates a nested document without an `id` creates another one each time. A request that replaces a link and also sets a field through that link can change the newly linked document: check the documents before you run it again.
 
 ### Expected Response
 
@@ -1513,6 +1668,8 @@ ElysianDB automatically assigns IDs when missing and replaces nested objects wit
 
 This mechanism also works recursively and supports **arrays of sub-entities**, allowing a document to include multiple nested or shared linked entities.
 
+An update only writes the nested documents that its body contains. A body read with `includes` and sent back contains the linked documents, so it writes them too: send only the fields to change.
+
 ### Query Parameters
 
 * `countOnly` — If true, returns only the count
@@ -1530,7 +1687,7 @@ Filters, `search` and pagination combine: the documents that match every filter 
 
 * `search=zebra` matches documents where any string value contains `zebra`, whatever the case (`Zebra crossing` matches).
 * If the value contains `*`, it is a glob matched against whole string values: `search=Zeb*` matches values that start with `Zeb`, `search=*ing` values that end with `ing`.
-* Only the content of the document is searched. `id` keys (including the `id` of a reference), `@entity` markers and core fields such as the owner field `_elysiandb_core_username` are skipped, at any depth. Use `filter[id][eq]=...` to look up a document by id.
+* Only the content of the document is searched. `id` keys (including the `id` of a reference), `@entity` markers and core fields such as the owner field `_elysiandb_core_username` are skipped, at any depth. Use `filter[id][eq]=...` to look up a document by id. `eq` is not an exact comparison: see [CRUD Operations](#crud-operations) for how to read a document by its exact `id`.
 * Documents expanded with `includes` are searched too, with the same rules: `search=scott&includes=directors` matches a film whose included director is named `Ridley Scott`, while `search=scott` alone does not match a reference such as `{"@entity":"director","id":"ridley-scott"}`.
 
 ### Filtering Operators
@@ -1611,7 +1768,7 @@ Using `includes=all` expands all linked entities recursively.
 ## Authentication
 
 ElysianDB supports optional authentication to protect all REST, KV and TCP endpoints. Three modes are available: `basic`, `user` and `token`.
-When you boot Elysiandb, a default user (username: "admin", password: "admin") is created if it does not exist.
+When you boot ElysianDB on a data folder that has no account, a default user (username: "admin", password: "admin") is created.
 
 ### Default admin password
 
@@ -1622,6 +1779,12 @@ To log in remotely, change the password first, from the Admin UI opened on the m
 ```bash
 ELYSIANDB_ADMIN_PASSWORD='a-long-password' elysiandb --config elysian.yaml
 ```
+
+### Missing or damaged admin account
+
+If accounts exist but `admin` is missing, for example after damage or a restore, ElysianDB does not create it again by itself. With `basic` or `user` authentication, it refuses to start: restore a backup, or start once with `ELYSIANDB_ADMIN_PASSWORD` set to at least 8 characters. The other accounts keep their passwords and permissions. When accounts exist, `admin` is missing, `ELYSIANDB_ADMIN_PASSWORD` is set and ElysianDB cannot write the `admin` account, for example because the disk fails, it does not start. Once `admin` is created again, remove `ELYSIANDB_ADMIN_PASSWORD`.
+
+If the `admin` account is damaged, or if the accounts cannot be read, ElysianDB does not create it again by itself, even with `ELYSIANDB_ADMIN_PASSWORD`. With `basic` or `user` authentication, it logs an `ERROR` and refuses to start, and `create-user`, `delete-user` and `export-legacy` refuse to run. One exception: with `basic` authentication and `store.memory.limitMB` set, if `admin` can be read and only other accounts cannot, ElysianDB logs an `ERROR` and starts. Requests that need one of these accounts fail with an error. These commands and `change-password` still refuse to run as long as the accounts cannot be read. In the other modes, it logs the error and starts. Stop ElysianDB and copy the data folder first. If the account is damaged, run `elysiandb change-password` for `admin`: the account is written again with the new password, its role is `admin` and its sessions are closed. `change-password` needs `basic` or `user` authentication: in the other modes, switch to one of them first. With Docker, stop and remove the container, run `docker run --rm -it -v elysian-data:/data -v "$(pwd)/elysian.yaml:/app/elysian.yaml:ro" taymour/elysiandb:latest change-password`, then start the server again. If the accounts cannot be read, `change-password` refuses to run too: check the disk and the permissions of the data folder and try again. If it still fails, restore a backup with `elysiandb restore <file>`. With `basic` or `user` authentication, a restore of an archive whose `admin` account has no password or no role completes and logs the same `ERROR`: set a new password for `admin` as above.
 
 ### Configuration
 
@@ -1757,6 +1920,10 @@ Sessions are stored in `sessions.json` in the store folder, which only holds a h
 * when its account is deleted, or its role changes;
 * when the password of its account changes. When users change their own password, the session they used for it stays open and their other sessions end.
 
+When the disk is completely full, `POST /api/security/login` answers `500`: free some space on the server first.
+
+If logging out answers `507` or `503`, the session is closed, but it could be accepted again after a restart, until it expires (24 hours at most). Once the disk is repaired, log in again before restarting the server, or change the password.
+
 ### Reverse proxy
 
 When ElysianDB runs behind a reverse proxy, every request comes from the proxy address. List the proxies in `server.http.trustedProxies` (addresses or CIDR ranges):
@@ -1844,6 +2011,10 @@ Requests must include a valid session cookie obtained via the Admin UI login flo
 ---
 
 ## Endpoints
+
+The account name in an address, here and under `/api/acl/<user_name>`, is percent-decoded once: write `%` as `%25`. A name that cannot be decoded into a valid username is used as written. If decoding changes the name and an account is named exactly as written in the address, the request answers `409 Conflict` and changes nothing. When two accounts clash this way, for example `bob#1` and `bob%231`, stop ElysianDB and use `elysiandb change-password` or `elysiandb delete-user`: both take the name as you type it.
+
+The commands `delete-user` and `change-password` read only the first word of the name you type: typing `bob smith` acts on the user `bob`. A user name that contains a space cannot be reached, by a command or by the API.
 
 ### List Users
 
@@ -1985,7 +2156,9 @@ Deletes a user.
 **Errors**
 
 * `403 Forbidden` if access is not allowed, or for the default `admin` user (`{"error":"the default admin user cannot be deleted"}`)
+* `404 Not Found` if the user does not exist
 * `409 Conflict` for the last admin user (`{"error":"at least one admin user must remain"}`)
+* `503 Service Unavailable` if the account or one of its access rights cannot be read from disk (`{"error":"the account could not be read: nothing was deleted, check the disk and try again, or restore a backup"}`). An account whose content is read but is damaged or incomplete can be deleted, with its sessions and access rights. Before you delete an unreadable account, check whether a backup still holds it.
 
 ---
 
@@ -2090,6 +2263,8 @@ In `user` mode, ElysianDB sets this field to the current user when a document is
   * allowed if `delete`
   * otherwise allowed only if `owning_delete` and ownership matches
 
+A document that cannot be read has no known owner: only `delete` allows deleting it, `owning_delete` does not.
+
 For list queries, results are automatically filtered to only include readable documents.
 
 ---
@@ -2122,6 +2297,8 @@ ElysianDB includes an optional, built‑in **Admin UI** that allows you to visua
 The Admin UI is served directly by the ElysianDB HTTP server and requires no external frontend stack once built.
 
 The first start creates an `admin` account with the password `admin`, or with the value of `ELYSIANDB_ADMIN_PASSWORD` when it is set. The default password only works from the machine that runs ElysianDB, for example at `http://localhost:8089/admin`: log in there, or through an SSH tunnel, and change it from the Users page before opening the Admin UI from another machine (see Default admin password).
+
+The admin UI only manages entity names and document ids that a browser sends unchanged in an address. It refuses an empty name, `.`, `..` and their encoded forms such as `%2e`, and any name with a space, a control character, `/`, `\`, `#`, `?`, `"`, `<`, `>`, `^`, a backtick, `{`, `}` or a character outside plain ASCII; some browsers, Chrome among them, also refuse `|`. The REST API does not decode entity names and document ids: a document whose id holds `/`, `#`, `?`, or a character that the client percent-encodes, such as a space or an accented letter, cannot be read, updated or deleted at `/api/<entity>/<id>`. It can still be read with a filter on `id`, and `PUT /api/<entity>` with a list, which takes ids from the body, can still update it. No route deletes it on its own. Account names are encoded by the admin UI, except that it refuses a name that the server would not decode: one that needs encoding and contains a space, a control character or `/`, or is longer than 128 bytes. When the Admin UI saves or restores the access rights of an account, it skips an entity type whose name it refuses, goes on with the others, and names the skipped types.
 
 ---
 
@@ -2603,6 +2780,8 @@ POST /api/tx/{txId}/commit
 
 Checks all queued operations, then executes them in order. If any write validation fails or an update targets a non-existing document, the commit aborts, returns `400` with `{"error":"validation error"}` or `{"error":"update failed"}`, and no operation is applied.
 
+A commit can also be answered with one of the errors listed under Write errors. Its operations are written together: none is applied or, in the case described there, all of them are. Read the data back before running the transaction again.
+
 #### Rollback
 
 ```
@@ -2663,6 +2842,8 @@ The KV API is a minimal interface for basic key–value operations.
 | `GET`    | `/health`                 | Liveness check, no credentials needed |
 | `GET`    | `/ready`                  | Readiness check, no credentials needed |
 
+`PUT` stores the key exactly as it is written in the URL, while `GET` and `DELETE` decode percent-encoded characters first. Use keys that need no encoding: `user:1` works with all three, but a value stored with `PUT /kv/user%3A1` is not found by `GET /kv/user%3A1`.
+
 ### Example
 
 ```bash
@@ -2675,6 +2856,8 @@ curl http://localhost:8089/kv/foo
 # Store with TTL=10 seconds
 curl -X PUT "http://localhost:8089/kv/foo?ttl=10" -d 'bar'
 ```
+
+A `PUT` without `ttl` (or with `ttl=0`) on a key that has not expired yet replaces the value and keeps the expiration date; once the key has expired, it is stored as a new key without expiration.
 
 ---
 
@@ -2696,6 +2879,8 @@ RESET               → OK (deletes every KV key, REST API documents are kept)
 SAVE                → OK (flush to disk)
 EXIT                → Goodbye! (closes the connection)
 ```
+
+`SET` without `TTL=` (or with `TTL=0`) on a key that has not expired yet keeps its expiration date; once the key has expired, it is stored as a new key without expiration.
 
 A command line is at most `server.tcp.maxLineKB` long, 128 KB by default, newline included. A longer line closes the connection, and is logged at `warn` as `connection error` with `err="line longer than 131072 bytes"`, the number being the limit in bytes.
 
@@ -2939,7 +3124,7 @@ Deletes an existing user.
 elysiandb delete-user
 ```
 
-The command prompts for the username to remove. The default `admin` user and the last admin user cannot be deleted.
+The command prompts for the username to remove. The default `admin` user and the last admin user cannot be deleted. If the user does not exist, the command says so. A user and their access rights are always removed together. After a disk write error, check whether the user still exists: the deletion can still be saved once the disk accepts writes again.
 
 ---
 
@@ -2963,7 +3148,7 @@ Writes a full backup archive (see Backup and Restore).
 elysiandb backup --output /backups
 ```
 
-The archive is written to `<folder>/elysiandb-backup-<UTC date>.tar.gz`, in the current folder without `--output`. Run it while ElysianDB is stopped, or use `GET /api/backup` on a running instance. The archive holds `users.key` and the password hashes: store it like the data folder.
+The archive is written to `<folder>/elysiandb-backup-<UTC date>.tar.gz`, in the current folder without `--output`. Run it while ElysianDB is stopped, or use `GET /api/backup` on a running instance. The archive holds `users.key` and the password hashes: store it like the data folder. `--skip-unreadable` leaves out the documents that cannot be read (see Documents that cannot be read). The exit code is `0` after a complete archive, `1` when none is written and `3` after an incomplete one.
 
 ---
 
@@ -3007,6 +3192,8 @@ elysiandb export-legacy --output /tmp/elysiandb-0.2.4
 
 The folder must be empty or not exist. It receives `elysiandb.json`, `elysiandbjson.json`, `elysiandb.expiration.json`, `users.key` and `sessions.json`. Run it while ElysianDB is stopped.
 
+A 0.2.4 data folder cannot hold a KV key that is not valid UTF-8: its invalid bytes are replaced, and the command gives the number of such keys. When two keys would get the same name, nothing is exported and the command gives the number of such pairs. `elysiandb backup --show-keys` prints the names of these keys, see [KV keys that block a backup](#kv-keys-that-block-a-backup). Two documents that would get the same name stop the export too, and the error names both. A document stored as `null` is left out, with a `WARN`.
+
 ---
 
 ### 9. `help`
@@ -3030,7 +3217,7 @@ security:
     mode: basic # or user
 ```
 
-These commands are not available when using the `token` authentication mode.
+These commands are not available when using the `token` authentication mode. They exit with code `1` when they fail.
 
 ---
 

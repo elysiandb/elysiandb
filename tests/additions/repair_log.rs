@@ -1230,7 +1230,10 @@ fn test_compaction_leaves_a_skipped_batch_out() {
 
     let e = open(dir.path(), &fs);
     assert_eq!(body_of(&e, "d1").as_deref(), Some("first"));
-    assert_eq!(e.kv_get(b"k1").and_then(|v| v.0), Some(b"old".to_vec()));
+    assert_eq!(
+        e.kv_get(b"k1").and_then(|v| v.0.ok().flatten()),
+        Some(b"old".to_vec())
+    );
     let others: Vec<String> = names("d", 50).into_iter().filter(|d| d != "d1").collect();
     put(&e, &others, "moved");
     for round in 0..40 {
@@ -1245,12 +1248,18 @@ fn test_compaction_leaves_a_skipped_batch_out() {
         panic!("{err}");
     }
     assert_eq!(body_of(&e, "d1").as_deref(), Some("first"));
-    assert_eq!(e.kv_get(b"k1").and_then(|v| v.0), Some(b"old".to_vec()));
+    assert_eq!(
+        e.kv_get(b"k1").and_then(|v| v.0.ok().flatten()),
+        Some(b"old".to_vec())
+    );
     close(e);
 
     let e = open(dir.path(), &fs);
     assert_eq!(body_of(&e, "d1").as_deref(), Some("first"));
-    assert_eq!(e.kv_get(b"k1").and_then(|v| v.0), Some(b"old".to_vec()));
+    assert_eq!(
+        e.kv_get(b"k1").and_then(|v| v.0.ok().flatten()),
+        Some(b"old".to_vec())
+    );
     close(e);
 }
 
@@ -1532,7 +1541,7 @@ fn update(
 
 fn kv_text(e: &Engine, key: &[u8]) -> Option<String> {
     e.kv_get(key)
-        .and_then(|(v, _)| v)
+        .and_then(|(v, _)| v.ok().flatten())
         .map(|v| String::from_utf8_lossy(&v).into_owned())
 }
 

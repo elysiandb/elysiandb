@@ -430,7 +430,8 @@ fn start(e: &Engine, dir: &Path) {
 fn check(label: &str, e: &Engine, keys: &Keys, docs: &Docs) {
     for (k, v) in keys {
         assert_eq!(
-            e.kv_get(k).map(|(got, _)| got.unwrap_or_default()),
+            e.kv_get(k)
+                .map(|(got, _)| got.ok().flatten().unwrap_or_default()),
             Some(v.clone()),
             "{label}: key {}",
             String::from_utf8_lossy(k)
@@ -834,7 +835,11 @@ fn upkeep_with_a_held_point() {
     eprintln!("{report}");
     assert_eq!(point.kv.len(), keys.len(), "{report}");
     for item in &point.kv {
-        assert_eq!(item.value.as_ref(), keys.get(&item.key), "{report}");
+        assert_eq!(
+            item.value.as_ref().ok().and_then(Option::as_ref),
+            keys.get(&item.key),
+            "{report}"
+        );
     }
     point.release();
     assert_eq!(disk.unlinked_but_open(), 0, "files stayed open: {report}");

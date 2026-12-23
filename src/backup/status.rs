@@ -46,6 +46,17 @@ pub fn current_status() -> Status {
     out
 }
 
+pub(super) fn note_failure(err: &BoxError) {
+    let mut status = STATUS.lock();
+    status.last_at = Some(Moment::now());
+    status.last_ok = false;
+    status.duration = Duration::ZERO;
+    status.bytes = 0;
+    status.documents = 0;
+    status.failed += 1;
+    status.last_error = err.to_string();
+}
+
 pub(super) fn begin() -> impl FnOnce(&Manifest, i64, Option<&BoxError>) {
     RUNNING.fetch_add(1, Ordering::SeqCst);
     let start = Instant::now();

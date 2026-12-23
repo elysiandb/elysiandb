@@ -384,3 +384,30 @@ fn test_multipart_reader() {
         .unwrap_or_default();
     assert!(err.starts_with("cannot use form boundary"), "{err}");
 }
+
+#[test]
+fn request_target_parsing() {
+    let cases: [(&str, &str, &str, &str); 10] = [
+        ("h", "//other/x?y=://", "h", "//other/x"),
+        ("", "//other/x?y=://", "", "//other/x"),
+        ("", "//other/x", "", "//other/x"),
+        ("h", "ftp://other/x", "h", "ftp://other/x"),
+        ("h", "http:/other/x?y=://", "h", "http:/other/x"),
+        ("h", "xhttp://other/x", "h", "xhttp://other/x"),
+        ("h", "http://Other/x", "other", "/x"),
+        ("h", "https://Other/x", "other", "/x"),
+        ("h", "HTTP://Other/x", "other", "/x"),
+        ("h", "HtTpS://Other/x?y=://", "other", "/x"),
+    ];
+    for (header, target, host, path) in cases {
+        let mut req = Request::new();
+        req.header.set_host(header);
+        req.set_request_uri(target);
+        assert_eq!(req.uri().host(), host.as_bytes(), "{header:?} {target}");
+        assert_eq!(
+            req.uri().path_original(),
+            path.as_bytes(),
+            "{header:?} {target}"
+        );
+    }
+}

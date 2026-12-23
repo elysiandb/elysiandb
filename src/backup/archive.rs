@@ -3,14 +3,18 @@ use std::error::Error as StdError;
 use std::fmt;
 use std::io::Write;
 
+use crate::globals;
 use crate::gocompat::errors::BoxError;
 use crate::gocompat::json::{self, Encode, Encoder, Value};
 use crate::gocompat::time::Time;
 use crate::json_struct;
 use crate::security::ByteString;
+use crate::wildcard::key_contains_wildcard;
 
 pub const FORMAT: &str = "elysiandb-backup";
 pub const FORMAT_VERSION: i64 = 1;
+pub const INCOMPLETE_FORMAT_VERSION: i64 = 2;
+pub const SUPPORTED_FORMAT_VERSION: i64 = 2;
 
 pub const MANIFEST_PATH: &str = "manifest.json";
 pub const KEY_PATH: &str = "security/users.key";
@@ -24,6 +28,8 @@ const ENTITIES_FOLDER: &str = "entities/";
 pub(super) const FILE_NAME_PREFIX: &str = "elysiandb-backup-";
 const FILE_NAME_LAYOUT: &str = "20060102T150405Z";
 pub const FILE_NAME_EXTENSION: &str = ".tar.gz";
+pub(super) const INCOMPLETE_SUFFIX: &str = "-incomplete";
+const NAMED_ENTITIES: usize = 10;
 
 json_struct! {
     #[derive(Clone, Debug, Default, PartialEq)]
@@ -36,6 +42,8 @@ json_struct! {
         pub entities: Vec<EntityManifest> => "entities",
         pub schemas: Vec<ByteString> => "schemas",
         pub kv_keys: i64 => "kv_keys",
+        pub skipped: Vec<EntityManifest> => "skipped" [omitempty],
+        pub skipped_kv_keys: i64 => "skipped_kv_keys" [omitempty],
         pub files: BTreeMap<String, String> => "files",
     }
 }
@@ -45,6 +53,9 @@ json_struct! {
     pub struct EntityManifest {
         pub name: ByteString => "name",
         pub documents: i64 => "documents",
+        pub ids: Vec<ByteString> => "ids" [omitempty],
+        pub ids_percent_encoded: Vec<String> => "ids_percent_encoded" [omitempty],
+        pub ids_truncated: bool => "ids_truncated" [omitempty],
     }
 }
 
@@ -61,6 +72,7 @@ json_struct! {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArchiveError {
     pub reason: String,
+    pub over_reference_limits: bool,
 }
 
 impl fmt::Display for ArchiveError {
@@ -70,6 +82,153 @@ impl fmt::Display for ArchiveError {
 }
 
 impl StdError for ArchiveError {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnreadableDocumentsError {
+    pub entities: Vec<EntityManifest>,
+    pub entity_names: Vec<String>,
+    pub raw_entity_names: Vec<Vec<u8>>,
+}
+
+impl fmt::Display for UnreadableDocumentsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut parts = Vec::new();
+        if !self.entities.is_empty() {
+            parts.push(format!(
+                "{}, their ids are in the log",
+                counted_documents(&self.entities, "cannot be read")
+            ));
+        }
+        if !self.entity_names.is_empty() {
+            parts.push(format!(
+                "entity names that are not valid UTF-8: {} ({})",
+                self.entity_names.len(),
+                named(&self.entity_names)
+            ));
+        }
+
+        f.write_str(&parts.join("; "))
+    }
+}
+
+fn named(names: &[String]) -> String {
+    let mut text = names
+        .iter()
+        .take(NAMED_ENTITIES)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    if names.len() > NAMED_ENTITIES {
+        text.push_str(&format!(" and {} more", names.len() - NAMED_ENTITIES));
+    }
+
+    text
+}
+
+impl StdError for UnreadableDocumentsError {}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NonTextKeysError {
+    pub count: usize,
+    pub wildcard: bool,
+}
+
+impl NonTextKeysError {
+    pub(super) fn add(&mut self, key: &[u8]) {
+        self.count += 1;
+        self.wildcard |= key_contains_wildcard(key);
+    }
+}
+
+impl fmt::Display for NonTextKeysError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (subject, them) = if self.count == 1 {
+            ("KV key is", "it")
+        } else {
+            ("KV keys are", "them")
+        };
+        write!(
+            f,
+            "{} {subject} not valid UTF-8 and cannot be saved: delete {them}, then make a new backup, see the documentation",
+            self.count
+        )?;
+        if self.wildcard {
+            f.write_str(". Deleting a key whose name holds * or ? can also delete other keys")?;
+        }
+
+        write!(f, ". {}", globals::SHOW_KEYS_HINT)
+    }
+}
+
+impl StdError for NonTextKeysError {}
+
+impl EntityManifest {
+    pub fn listed_ids(&self) -> i64 {
+        (self.ids.len() + self.ids_percent_encoded.len()) as i64
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadStoppedError {
+    pub entity: String,
+    pub id: String,
+    pub cause: String,
+    pub disk: bool,
+}
+
+impl fmt::Display for ReadStoppedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "document {} of {} cannot be read: {}",
+            self.id, self.entity, self.cause
+        )
+    }
+}
+
+impl StdError for ReadStoppedError {}
+
+pub fn documents_total(entities: &[EntityManifest]) -> i64 {
+    entities.iter().map(|e| e.documents).sum()
+}
+
+pub fn shown_entity(name: &[u8]) -> String {
+    let quoted = crate::gocompat::strconv::quote(name);
+    let text = String::from_utf8_lossy(name);
+    let plain = format!("\"{}\"", text.replace('\\', r"\\").replace('"', r#"\""#));
+    if text.len() >= 2 && text.starts_with('"') && text.ends_with('"') && quoted == plain {
+        return text.into_owned();
+    }
+
+    quoted
+}
+
+pub fn documents_per_entity(entities: &[EntityManifest]) -> String {
+    let mut text = entities
+        .iter()
+        .take(NAMED_ENTITIES)
+        .map(|e| format!("{}: {}", shown_entity(e.name.as_bytes()), e.documents))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    if entities.len() > NAMED_ENTITIES {
+        text.push_str(&format!(
+            " and {} more entities",
+            entities.len() - NAMED_ENTITIES
+        ));
+    }
+
+    text
+}
+
+pub(crate) fn counted_documents(entities: &[EntityManifest], what: &str) -> String {
+    format!(
+        "{} documents {what} ({})",
+        documents_total(entities),
+        documents_per_entity(entities)
+    )
+}
 
 #[derive(Debug)]
 pub struct IncompleteRestoreError {
@@ -92,13 +251,53 @@ impl StdError for IncompleteRestoreError {
     }
 }
 
+#[derive(Debug)]
+pub struct AdminMissingError;
+
+impl fmt::Display for AdminMissingError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            "the admin account is missing from this archive. Set ELYSIANDB_ADMIN_PASSWORD to a new password of at least 8 characters, then restore it again. The data was not changed.",
+        )
+    }
+}
+
+impl StdError for AdminMissingError {}
+
+#[derive(Debug)]
+pub struct UnfinishedRestoreError {
+    pub err: BoxError,
+}
+
+impl fmt::Display for UnfinishedRestoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the restore did not finish, run it again: {}", self.err)
+    }
+}
+
+impl StdError for UnfinishedRestoreError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        Some(self.err.as_ref())
+    }
+}
+
 pub(super) fn invalid_archive(reason: String) -> BoxError {
-    Box::new(ArchiveError { reason })
+    Box::new(ArchiveError {
+        reason,
+        over_reference_limits: false,
+    })
 }
 
 pub fn file_name(t: &Time) -> String {
     format!(
         "{FILE_NAME_PREFIX}{}{FILE_NAME_EXTENSION}",
+        t.utc().format(FILE_NAME_LAYOUT)
+    )
+}
+
+pub fn incomplete_file_name(t: &Time) -> String {
+    format!(
+        "{FILE_NAME_PREFIX}{}{INCOMPLETE_SUFFIX}{FILE_NAME_EXTENSION}",
         t.utc().format(FILE_NAME_LAYOUT)
     )
 }
@@ -112,6 +311,25 @@ pub fn entity_path(entity: &[u8]) -> String {
 }
 
 impl Manifest {
+    pub fn is_incomplete(&self) -> bool {
+        !self.skipped.is_empty() || self.skipped_kv_keys > 0
+    }
+
+    pub fn missing_summary(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.skipped.is_empty() {
+            parts.push(counted_documents(&self.skipped, "are missing"));
+        }
+        if self.skipped_kv_keys > 0 {
+            parts.push(format!(
+                "KV keys that could not be read are missing: {}",
+                self.skipped_kv_keys
+            ));
+        }
+
+        parts.join("; ")
+    }
+
     pub(super) fn paths(&self) -> Vec<String> {
         let mut paths = Vec::with_capacity(self.schemas.len() + self.entities.len() + 2);
         paths.push(KEY_PATH.to_string());
@@ -129,7 +347,7 @@ impl Manifest {
     }
 }
 
-fn escape_name(name: &[u8]) -> String {
+pub(super) fn escape_name(name: &[u8]) -> String {
     let mut b = String::with_capacity(name.len());
     for &c in name {
         if is_safe_name_byte(c) {

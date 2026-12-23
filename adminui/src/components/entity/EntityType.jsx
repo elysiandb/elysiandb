@@ -23,7 +23,7 @@ export default function EntityType({ entityType, onDropSuccess }) {
         setLocalData(entityTypeData);
     }, [entityTypeData]);
 
-    if (!localData) return null;
+    if (!localData || localData.id !== entityType) return null;
 
     const updateField = (key, updated, rename) => {
         if (!rename) {
@@ -54,7 +54,11 @@ export default function EntityType({ entityType, onDropSuccess }) {
     const onDrop = async () => {
         if (!confirm(t("schema.confirmDrop", { entity: localData.id }))) return;
 
-        await dropEntityType(localData.id);
+        try {
+            await dropEntityType(localData.id);
+        } catch {
+            return;
+        }
 
         if (onDropSuccess) {
             onDropSuccess();

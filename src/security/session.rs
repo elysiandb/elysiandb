@@ -1,7 +1,8 @@
-use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions, Permissions};
-use std::io::{self, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::collections::{BTreeSet, HashMap};
+use std::fs::{self, File, Permissions};
+use std::io::{self, Read};
+use std::os::unix::fs::PermissionsExt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -11,6 +12,8 @@ use crate::engine;
 use crate::gocompat::json::{self, Decoder};
 use crate::httpd::RequestCtx;
 use crate::json_struct;
+use crate::kv;
+use crate::log::{self, Logger};
 use crate::sync::{Mutex, RwLock};
 
 use super::authentication::{
@@ -20,11 +23,13 @@ use super::basic_user::{
     BasicHashedUser, ByteString, Role, SESSIONS_FILENAME, SecurityError, USER_ENTITY,
     check_basic_authentication, hex_string,
 };
+use super::private_file::{remove_private_file, write_private_file};
 use super::token::check_token_authentication;
 use super::user_auth::{SESSION_COOKIE_NAME, USERNAME_KEY};
 use super::{config, text};
 
 pub const SESSION_TTL: Duration = Duration::from_secs(24 * 3600);
+const SECURITY_LOG: Logger = log::for_component("security");
 
 json_struct! {
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -110,11 +115,14 @@ struct SessionsCacheEntry {
     path: String,
     file: SessionsFile,
     by_hash: HashMap<String, usize>,
+    unsaved: bool,
 }
 
 static SESSIONS_CACHE: RwLock<Option<Arc<SessionsCacheEntry>>> = RwLock::new(None);
 
 static SESSIONS_MU: Mutex<()> = Mutex::new(());
+
+static REVOKED_SESSIONS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 fn sessions_path() -> String {
     format!("{}/{}", config().store.folder, SESSIONS_FILENAME)
@@ -129,7 +137,7 @@ fn copy_sessions(sf: &SessionsFile) -> SessionsFile {
     SessionsFile { sessions }
 }
 
-fn new_sessions_cache_entry(path: String, sf: &SessionsFile) -> SessionsCacheEntry {
+fn new_sessions_cache_entry(path: String, sf: &SessionsFile, unsaved: bool) -> SessionsCacheEntry {
     let file = copy_sessions(sf);
     let mut by_hash = HashMap::new();
     for (i, s) in file.sessions.iter().flatten().enumerate() {
@@ -142,25 +150,59 @@ fn new_sessions_cache_entry(path: String, sf: &SessionsFile) -> SessionsCacheEnt
         path,
         file,
         by_hash,
+        unsaved,
     }
 }
 
-fn cached_sessions() -> Result<Arc<SessionsCacheEntry>, SecurityError> {
-    let path = sessions_path();
-
+fn cached_entry(path: &str) -> Option<Arc<SessionsCacheEntry>> {
     let cached = SESSIONS_CACHE.read().clone();
-    if let Some(cached) = cached
-        && cached.path == path
-    {
-        return Ok(cached);
+
+    cached.filter(|entry| entry.path == path)
+}
+
+fn cached_sessions() -> Result<Arc<SessionsCacheEntry>, SecurityError> {
+    if let Some(entry) = cached_entry(&sessions_path()) {
+        return Ok(entry);
     }
 
-    let sf = read_sessions_file(&path)?;
+    let _guard = SESSIONS_MU.lock();
 
-    let entry = Arc::new(new_sessions_cache_entry(path, &sf));
-    cache_sessions(Some(entry.clone()));
+    load_sessions()
+}
 
-    Ok(entry)
+fn load_sessions() -> Result<Arc<SessionsCacheEntry>, SecurityError> {
+    let path = sessions_path();
+    if let Some(entry) = cached_entry(&path) {
+        return Ok(entry);
+    }
+
+    let mut sf = match read_sessions_file(&path) {
+        Err(SecurityError::Json(err)) => {
+            SECURITY_LOG.warn(
+                "the sessions file is not valid, every session ends",
+                kv!["path" => path, "err" => log::display(&err), "hint" => "log in again"],
+            );
+
+            SessionsFile::default()
+        }
+        read => read?,
+    };
+
+    let unsaved = drop_revoked_sessions(&mut sf);
+
+    Ok(cache_sessions(path, &sf, unsaved))
+}
+
+fn drop_revoked_sessions(sf: &mut SessionsFile) -> bool {
+    let revoked = REVOKED_SESSIONS.lock();
+    let Some(list) = sf.sessions.as_mut() else {
+        return false;
+    };
+
+    let before = list.len();
+    list.retain(|s| !revoked.contains(&s.token_hash));
+
+    list.len() != before
 }
 
 pub fn read_sessions_file(path: &str) -> Result<SessionsFile, SecurityError> {
@@ -186,14 +228,11 @@ pub fn read_sessions_file(path: &str) -> Result<SessionsFile, SecurityError> {
     Ok(sf)
 }
 
-fn load_sessions() -> Result<SessionsFile, SecurityError> {
-    let entry = cached_sessions()?;
+fn cache_sessions(path: String, sf: &SessionsFile, unsaved: bool) -> Arc<SessionsCacheEntry> {
+    let entry = Arc::new(new_sessions_cache_entry(path, sf, unsaved));
+    *SESSIONS_CACHE.write() = Some(entry.clone());
 
-    Ok(copy_sessions(&entry.file))
-}
-
-fn cache_sessions(entry: Option<Arc<SessionsCacheEntry>>) {
-    *SESSIONS_CACHE.write() = entry;
+    entry
 }
 
 fn unix_now() -> i64 {
@@ -223,32 +262,42 @@ pub fn active_session_count() -> usize {
         .count()
 }
 
-fn save_sessions(sf: &SessionsFile) -> Result<(), SecurityError> {
-    let path = sessions_path();
-    let tmp_path = format!("{path}.tmp");
-
+fn write_sessions(path: &str, sf: &SessionsFile) -> Result<(), SecurityError> {
     let mut data = json::marshal(sf).unwrap_or_default();
     data.push(b'\n');
 
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp_path)
-        .map_err(|e| SecurityError::Fs(FsError::new("open", &tmp_path, e)))?;
-    file.write_all(&data)
-        .map_err(|e| SecurityError::Fs(FsError::new("write", &tmp_path, e)))?;
-    drop(file);
+    write_private_file(path, &data).map_err(SecurityError::Fs)
+}
 
-    let _ = fs::set_permissions(&tmp_path, Permissions::from_mode(0o600));
-
-    fs::rename(&tmp_path, &path)
-        .map_err(|e| SecurityError::Fs(FsError::new("rename", &tmp_path, e)))?;
-
-    cache_sessions(Some(Arc::new(new_sessions_cache_entry(path, sf))));
+fn save_new_session(sf: &SessionsFile) -> Result<(), SecurityError> {
+    let path = sessions_path();
+    write_sessions(&path, sf)?;
+    cache_sessions(path, sf, false);
 
     Ok(())
+}
+
+fn save_revocation(sf: &SessionsFile) -> Result<(), SecurityError> {
+    let path = sessions_path();
+    let saved = write_sessions(&path, sf);
+    cache_sessions(path, sf, saved.is_err());
+
+    saved
+}
+
+fn report_unsaved_revocation(saved: Result<(), SecurityError>) -> Result<(), SecurityError> {
+    if let Err(err) = &saved {
+        SECURITY_LOG.error(
+            "cannot save the sessions, a closed session can come back after a restart",
+            kv![
+                "path" => sessions_path(),
+                "err" => log::display(err),
+                "hint" => "stop the server and delete sessions.json before the next start, all sessions will end",
+            ],
+        );
+    }
+
+    saved
 }
 
 pub fn create_session(
@@ -262,7 +311,35 @@ pub fn create_session(
 
     let _guard = SESSIONS_MU.lock();
 
-    let mut sf = load_sessions()?;
+    add_session(username, role, &user.password, ttl)
+}
+
+pub fn create_verified_session(
+    verified: &BasicHashedUser,
+    ttl: Duration,
+) -> Result<Option<Session>, SecurityError> {
+    let _guard = SESSIONS_MU.lock();
+
+    let read = catch_unwind(AssertUnwindSafe(|| stored_user(&verified.username)));
+    let Ok(Some(current)) = read else {
+        return Ok(None);
+    };
+    if current.password != verified.password
+        || (verified.role.is_admin() && !current.role.is_admin())
+    {
+        return Ok(None);
+    }
+
+    add_session(&verified.username, current.role, &verified.password, ttl).map(Some)
+}
+
+fn add_session(
+    username: &[u8],
+    role: Role,
+    password_hash: &str,
+    ttl: Duration,
+) -> Result<Session, SecurityError> {
+    let mut sf = copy_sessions(&load_sessions()?.file);
 
     let now = unix_now();
     let mut active: Vec<Session> = sf
@@ -280,14 +357,14 @@ pub fn create_session(
         id,
         username: ByteString::from(username),
         role,
-        credentials: credentials_fingerprint(user.password.as_bytes()),
+        credentials: credentials_fingerprint(password_hash.as_bytes()),
         expires_at: now + i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX),
     };
 
     active.push(session.clone());
     sf.sessions = Some(active);
 
-    save_sessions(&sf)?;
+    save_new_session(&sf)?;
 
     Ok(session)
 }
@@ -317,16 +394,16 @@ pub fn get_session(id: &[u8]) -> Result<Option<Session>, SecurityError> {
     let Some(user) = stored_user(found.username.as_bytes()) else {
         return Ok(None);
     };
-    if subtle::constant_time_compare(
-        found.credentials.as_bytes(),
-        credentials_fingerprint(user.password.as_bytes()).as_bytes(),
-    ) != 1
+    if found.role != user.role
+        || subtle::constant_time_compare(
+            found.credentials.as_bytes(),
+            credentials_fingerprint(user.password.as_bytes()).as_bytes(),
+        ) != 1
     {
         return Ok(None);
     }
 
     found.id = text(id);
-    found.role = user.role;
 
     Ok(Some(found))
 }
@@ -338,21 +415,26 @@ pub fn protect_sessions_file() {
 pub fn delete_all_sessions() -> Result<(), SecurityError> {
     let _guard = SESSIONS_MU.lock();
 
-    cache_sessions(None);
-
     let path = sessions_path();
-    match fs::remove_file(&path) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => {
-            Err(SecurityError::Fs(FsError::new("remove", &path, e)))
-        }
-        _ => Ok(()),
-    }
+    let removed = remove_private_file(&path).map_err(SecurityError::Fs);
+    cache_sessions(path, &SessionsFile::default(), removed.is_err());
+
+    report_unsaved_revocation(removed)
 }
 
 pub fn delete_session(id: &[u8]) -> Result<(), SecurityError> {
     let _guard = SESSIONS_MU.lock();
 
-    let mut sf = load_sessions()?;
+    let removed = close_session(id);
+    if removed.is_err() {
+        REVOKED_SESSIONS.lock().insert(hash_session_id(id));
+    }
+
+    report_unsaved_revocation(removed)
+}
+
+fn close_session(id: &[u8]) -> Result<(), SecurityError> {
+    let mut sf = copy_sessions(&load_sessions()?.file);
 
     let hash = hash_session_id(id);
     let now = unix_now();
@@ -370,7 +452,7 @@ pub fn delete_session(id: &[u8]) -> Result<(), SecurityError> {
         Some(updated)
     };
 
-    save_sessions(&sf)
+    save_revocation(&sf)
 }
 
 pub fn delete_user_sessions(username: &[u8]) -> Result<(), SecurityError> {
@@ -384,7 +466,16 @@ pub(crate) fn delete_user_sessions_except(
 ) -> Result<(), SecurityError> {
     let _guard = SESSIONS_MU.lock();
 
-    let mut sf = load_sessions()?;
+    report_unsaved_revocation(close_user_sessions(username, kept_session_id, credentials))
+}
+
+fn close_user_sessions(
+    username: &[u8],
+    kept_session_id: &[u8],
+    credentials: &str,
+) -> Result<(), SecurityError> {
+    let entry = load_sessions()?;
+    let mut sf = copy_sessions(&entry.file);
 
     let kept_hash = if kept_session_id.is_empty() {
         String::new()
@@ -410,11 +501,18 @@ pub(crate) fn delete_user_sessions_except(
         changed = true;
     }
 
-    if !changed {
+    if !changed && !entry.unsaved {
         return Ok(());
     }
 
     sf.sessions = Some(updated);
 
-    save_sessions(&sf)
+    let saved = save_revocation(&sf);
+    if changed {
+        return saved;
+    }
+
+    let _ = report_unsaved_revocation(saved);
+
+    Ok(())
 }

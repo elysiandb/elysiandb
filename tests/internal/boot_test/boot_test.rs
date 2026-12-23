@@ -457,6 +457,7 @@ fn init_db_migrates_a024_folder_with_a_pending_recovery_log() {
     }
 
     if acl::get_acl_entity_for_username(b"books", security::DEFAULT_ADMIN_USERNAME.as_bytes())
+        .unwrap()
         .is_none()
     {
         panic!("the admin ACL of books should be created at startup");

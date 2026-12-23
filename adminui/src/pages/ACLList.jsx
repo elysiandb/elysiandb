@@ -15,6 +15,8 @@ import ACLTable from "../components/acl/ACLTable.jsx";
 import { useACL } from "../hooks/acl/useACL.js";
 import { useToast } from "../hooks/notification/useToast.js";
 import { useTranslation } from "../hooks/i18n/useTranslation.js";
+import { useAccountRefusal } from "../hooks/notification/useAccountRefusal.js";
+import { aclAddress, UnmanageableNameError } from "../utils/address.js";
 
 const PERMISSIONS = [
     "read",
@@ -33,6 +35,7 @@ export default function ACLList() {
     const { updateACL, restoreACL } = useACL();
     const { show } = useToast();
     const { t } = useTranslation();
+    const refusedAccount = useAccountRefusal();
 
     const [pending, setPending] = useState({});
     const [selectedUser, setSelectedUser] = useState(null);
@@ -63,6 +66,40 @@ export default function ACLList() {
             setSelectedUser(filteredUsers[0].username);
         }
     }, [filteredUsers, selectedUser]);
+
+    const selectedIsShown = filteredUsers.some(u => u.username === selectedUser);
+    const shownChanges = Object.entries(pending).filter(([entity]) => filteredEntities.includes(entity));
+    const forget = (names) => setPending(prev => Object.fromEntries(
+        Object.entries(prev).filter(([entity]) => !names.includes(entity))
+    ));
+    const showRefusedTypes = (types) => show("error", t("acl.refusedTypes", {
+        username: selectedUser,
+        account: encodeURIComponent(selectedUser),
+        types: types.join(", "),
+    }), 15000);
+    const applyToTypes = async (types, apply) => {
+        aclAddress(selectedUser);
+        const refusedTypes = [];
+
+        try {
+            for (const type of types) {
+                try {
+                    await apply(type);
+                } catch (err) {
+                    if (!(err instanceof UnmanageableNameError)) {
+                        throw err;
+                    }
+                    refusedTypes.push(type);
+                }
+            }
+        } finally {
+            if (refusedTypes.length) {
+                showRefusedTypes(refusedTypes);
+            }
+        }
+
+        return refusedTypes;
+    };
 
     if (loadingUsers || loadingEntities) {
         return (
@@ -110,7 +147,7 @@ export default function ACLList() {
                 </Col>
 
                 <Col xs={12} md={8} lg={9}>
-                    {selectedUser && (
+                    {selectedIsShown && (
                         <>
                             <Row className="align-items-center mb-3">
                                 <Col>
@@ -124,25 +161,31 @@ export default function ACLList() {
                                 <Col xs="auto" className="d-flex gap-2">
                                     <Button
                                         variant="primary"
-                                        disabled={!Object.keys(pending).length}
+                                        disabled={!shownChanges.length}
                                         onClick={async () => {
                                             try {
-                                                for (const [entity, permissions] of Object.entries(pending)) {
-                                                    await updateACL(entity, selectedUser, permissions);
+                                                const types = shownChanges.map(([entity]) => entity);
+                                                const refusedTypes = await applyToTypes(
+                                                    types,
+                                                    (entity) => updateACL(entity, selectedUser, pending[entity])
+                                                );
+
+                                                if (!refusedTypes.length) {
+                                                    show(
+                                                        "success",
+                                                        t("acl.updated", { username: selectedUser, count: types.length })
+                                                    );
                                                 }
 
-                                                show(
-                                                    "success",
-                                                    t("acl.updated", { username: selectedUser, count: Object.keys(pending).length })
-                                                );
-
-                                                setPending({});
+                                                forget(types.filter((type) => !refusedTypes.includes(type)));
                                                 setReloadKey(v => v + 1);
-                                            } catch {
-                                                show(
-                                                    "error",
-                                                    t("acl.updateFailed", { username: selectedUser })
-                                                );
+                                            } catch (err) {
+                                                if (!refusedAccount(err, selectedUser)) {
+                                                    show(
+                                                        "error",
+                                                        t("acl.updateFailed", { username: selectedUser })
+                                                    );
+                                                }
                                             }
                                         }}
                                     >
@@ -156,22 +199,27 @@ export default function ACLList() {
                                             }
 
                                             try {
-                                                for (const entity of filteredEntities) {
-                                                    await restoreACL(entity, selectedUser);
+                                                const refusedTypes = await applyToTypes(
+                                                    filteredEntities,
+                                                    (entity) => restoreACL(entity, selectedUser)
+                                                );
+
+                                                if (!refusedTypes.length) {
+                                                    show(
+                                                        "success",
+                                                        t("acl.restored", { username: selectedUser })
+                                                    );
                                                 }
 
-                                                show(
-                                                    "success",
-                                                    t("acl.restored", { username: selectedUser })
-                                                );
-
-                                                setPending({});
+                                                forget(filteredEntities.filter((type) => !refusedTypes.includes(type)));
                                                 setReloadKey(v => v + 1);
-                                            } catch {
-                                                show(
-                                                    "error",
-                                                    t("acl.restoreFailed", { username: selectedUser })
-                                                );
+                                            } catch (err) {
+                                                if (!refusedAccount(err, selectedUser)) {
+                                                    show(
+                                                        "error",
+                                                        t("acl.restoreFailed", { username: selectedUser })
+                                                    );
+                                                }
                                             }
                                         }}
                                     >
@@ -185,6 +233,7 @@ export default function ACLList() {
                                     key={reloadKey}
                                     username={selectedUser}
                                     entities={filteredEntities}
+                                    changes={pending}
                                     onUpdate={setPending}
                                 />
                             </div>

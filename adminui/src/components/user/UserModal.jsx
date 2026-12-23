@@ -54,6 +54,8 @@ export default function UserModal({ showModal, onHide, user, onSaved }) {
                 onSaved();
                 onHide();
             }
+        } catch {
+            return;
         } finally {
             setSaving(false);
         }

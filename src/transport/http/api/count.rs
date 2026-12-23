@@ -1,8 +1,9 @@
 use crate::acl::{self, ReadMode};
-use crate::api::{self, ListQuery};
+use crate::api::{self, GuardError, ListQuery};
 use crate::httpd::{RequestCtx, STATUS_OK};
 use crate::security;
 
+use super::guard::send_guard_error;
 use super::response::count_planned;
 
 pub fn count_controller(ctx: &mut RequestCtx) {
@@ -11,14 +12,22 @@ pub fn count_controller(ctx: &mut RequestCtx) {
 
     let username = security::get_current_username(ctx);
 
-    let count = match acl::read_mode_for(&username, &entity) {
+    let Ok(mode) = acl::read_mode_for(&username, &entity) else {
+        return send_guard_error(ctx, GuardError::Unreadable);
+    };
+
+    let count = match mode {
         ReadMode::ReadAll => api::count_entities(&entity),
-        mode => {
+        ReadMode::ReadNone => 0,
+        ReadMode::ReadOwned => {
             let res = api::plan(ListQuery {
                 entity: &entity,
                 ..ListQuery::default()
             });
-            count_planned(&res, true, mode, &username)
+            match count_planned(&res, true, mode, &username) {
+                Ok(count) => count,
+                Err(err) => return send_guard_error(ctx, err),
+            }
         }
     };
 

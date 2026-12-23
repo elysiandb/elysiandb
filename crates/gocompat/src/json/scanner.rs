@@ -1,6 +1,6 @@
 use std::fmt;
 
-const MAX_NESTING_DEPTH: usize = 10000;
+pub const MAX_NESTING_DEPTH: usize = 10000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scan {

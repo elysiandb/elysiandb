@@ -1,10 +1,12 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::Instant;
 
 use crate::durable::PAGE_HEADER_SIZE;
 use crate::gocompat::time::Time;
 use crate::sync::Mutex;
 
+use super::build::BUILD_RETRY_AFTER;
 use super::engine::{Engine, IndexView};
 use super::entity::{Entity, Index};
 use super::indexkey::{
@@ -20,6 +22,7 @@ pub(crate) struct IndexMeta {
     origin: Mutex<Vec<u8>>,
     pub(crate) uses: AtomicI64,
     pub(crate) bytes: AtomicI64,
+    failed_at: Mutex<Option<Instant>>,
 }
 
 impl IndexMeta {
@@ -29,6 +32,16 @@ impl IndexMeta {
 
     pub(crate) fn set_origin(&self, o: &[u8]) {
         *self.origin.lock() = o.to_vec();
+    }
+
+    pub(crate) fn build_failed(&self) {
+        *self.failed_at.lock() = Some(Instant::now());
+    }
+
+    pub(crate) fn failed_recently(&self) -> bool {
+        self.failed_at
+            .lock()
+            .is_some_and(|at| at.elapsed() < BUILD_RETRY_AFTER)
     }
 }
 
@@ -46,6 +59,7 @@ impl Entity {
                     origin: Mutex::new(ORIGIN_QUERY.as_bytes().to_vec()),
                     uses: AtomicI64::new(0),
                     bytes: AtomicI64::new(0),
+                    failed_at: Mutex::new(None),
                 })
             })
             .clone()

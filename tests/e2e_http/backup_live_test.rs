@@ -381,10 +381,10 @@ fn live_backup_holds_one_instant_under_writes() {
     }
 
     match engine.kv_get(b"counter") {
-        Some((Some(value), _)) if text(&value) == counter => {}
+        Some((Ok(Some(value)), _)) if text(&value) == counter => {}
         other => panic!(
             "key {:?} after the restore, {counter:?} in the archive",
-            other.and_then(|(v, _)| v).map(|v| text(&v))
+            other.and_then(|(v, _)| v.ok().flatten()).map(|v| text(&v))
         ),
     }
 

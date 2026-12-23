@@ -291,7 +291,7 @@ fn finish(ctx: &RequestCtx, start: Instant, request_id: &str) {
     let status = i64::from(ctx.response.status_code());
     let method = ctx.method();
     let route = route(ctx);
-    let excluded = excluded(ctx.path());
+    let excluded = excluded(ctx.uri().path_original());
     let user = security::get_current_username(ctx);
     let duration_ms = log::since(start);
 

@@ -1,6 +1,6 @@
 use std::sync::mpsc;
 
-use crate::ariane::{Doc, Snapshot, decode_map};
+use crate::ariane::{Doc, Snapshot, decode_map, is_stored_null};
 use crate::gocompat::errors::BoxError;
 use crate::gocompat::json::{self, Map, Value};
 use crate::sync::{Condvar, Mutex};
@@ -32,11 +32,11 @@ pub fn iterate_snapshot(
 ) -> Result<(), BoxError> {
     let mut result = Ok(());
     snap.ascend(0, |d: Doc| {
-        let Ok(data) = d.decode() else {
-            return true;
+        result = match d.decode() {
+            Ok(data) => f(data),
+            Err(_) if d.bytes().is_ok_and(|raw| is_stored_null(&raw)) => Ok(()),
+            Err(err) => Err(err),
         };
-
-        result = f(data);
 
         result.is_ok()
     });

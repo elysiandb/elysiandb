@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Once};
 
 use crate::gocompat::time::Time;
@@ -6,11 +6,12 @@ use crate::sync::MutexGuard;
 
 use super::engine::{Engine, Snapshot};
 use super::entity::EntityState;
+use super::kv::KvValue;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KvItem {
     pub key: Vec<u8>,
-    pub value: Option<Vec<u8>>,
+    pub value: KvValue,
     pub expires_at: i64,
 }
 
@@ -25,7 +26,25 @@ pub struct PointInTime {
     once: Once,
 }
 
+pub struct HeldFiles {
+    e: Arc<Engine>,
+}
+
+impl Drop for HeldFiles {
+    fn drop(&mut self) {
+        self.e.journal().release();
+        self.e.pages.release();
+    }
+}
+
 impl Engine {
+    pub fn hold_files(&self) -> HeldFiles {
+        self.journal().hold();
+        self.pages.hold();
+
+        HeldFiles { e: self.arc() }
+    }
+
     pub fn point_in_time(&self) -> PointInTime {
         self.journal().hold();
         self.pages.hold();
@@ -97,6 +116,19 @@ impl Engine {
             return p;
         }
     }
+}
+
+pub fn unlisted_entities(
+    types: &[Vec<u8>],
+    snapshots: &BTreeMap<Vec<u8>, Snapshot>,
+) -> Vec<Vec<u8>> {
+    let listed: HashSet<&[u8]> = types.iter().map(Vec::as_slice).collect();
+
+    snapshots
+        .iter()
+        .filter(|(name, snap)| !listed.contains(name.as_slice()) && !snap.is_empty())
+        .map(|(name, _)| name.clone())
+        .collect()
 }
 
 impl PointInTime {

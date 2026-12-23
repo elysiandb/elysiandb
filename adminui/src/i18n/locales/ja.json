@@ -12,6 +12,7 @@
         "updating": "更新中...",
         "error": "エラー：{message}",
         "unknownError": "不明なエラー",
+        "unmanageableName": "この名前は画面から管理できないため、何も変更されていません。この制限はドキュメントで説明しています。",
         "username": "ユーザー名",
         "password": "パスワード",
         "role": "ロール",
@@ -26,7 +27,8 @@
         "label": "言語"
     },
     "login": {
-        "submit": "ログイン"
+        "submit": "ログイン",
+        "logoutNotSaved": "ログアウトしましたが、サーバーはこれを保存できませんでした。ディスクが修復されたら、サーバーを再起動する前に再度ログインするか、パスワードを変更してください。"
     },
     "nav": {
         "toggle": "ナビゲーションを表示",
@@ -91,7 +93,10 @@
         "roleChanged": "ユーザーのロールを変更しました",
         "roleChangeFailed": "ユーザーのロールの変更に失敗しました",
         "deleted": "ユーザーを削除しました",
-        "deleteFailed": "ユーザーの削除に失敗しました"
+        "deleteFailed": "ユーザーの削除に失敗しました",
+        "unmanageableAccount": "このアカウントは画面から管理できないため、何も変更されていません。ElysianDB を停止してから、「elysiandb change-password」または「elysiandb delete-user」を実行してください。",
+        "spacedAccount": "このアカウントは画面から管理できないため、何も変更されていません。ElysianDB を停止してから、「elysiandb change-password」または「elysiandb delete-user」を実行し、名前を半角の二重引用符（\"）で囲んで入力してください。",
+        "ambiguousAccount": "このアカウントは画面から管理できません。名前をエンコードした文字列と同じ名前の別のアカウントがあるため、何も変更されていません。ElysianDB を停止してから「elysiandb change-password」または「elysiandb delete-user」を実行するか、名前のすべての文字をエンコードして API を呼び出してください。例：PUT /api/security/user/{account}/password"
     },
     "acl": {
         "searchEntity": "エンティティを検索…",
@@ -102,6 +107,8 @@
         "updateFailed": "「{username}」の ACL の更新に失敗しました",
         "restored": "「{username}」のデフォルトの ACL に戻しました",
         "restoreFailed": "「{username}」のデフォルトの ACL に戻せませんでした",
+        "refusedTypes": "「{username}」のアクセス権は、次の種類では変更されていません：{types}。これらの名前は画面から管理できません。API は種類の名前をデコードしません。<type> をそのまま書いて PUT /api/acl/{account}/<type> を、戻す場合は PUT /api/acl/{account}/<type>/default を送信してください。. や .. という名前、または空白、/、#、? を含む名前は送信できません。",
+        "loadFailed": "「{username}」の ACL の読み込みに失敗しました",
         "overview": "権限の概要",
         "permissions": {
             "read": "エンティティのすべてのレコードの読み取りを許可します。",

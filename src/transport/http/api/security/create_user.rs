@@ -67,7 +67,7 @@ pub fn create_user_controller(ctx: &mut RequestCtx) {
     }
 
     if let Err(err) = security::create_basic_user(&user.to_basic_user()) {
-        write_error(ctx, STATUS_NOT_FOUND, &err);
+        write_error(ctx, create_user_error_status(&err), &err);
         return;
     }
 
