@@ -82,7 +82,7 @@ pub fn get_available_commands() -> BTreeMap<&'static str, &'static str> {
         ),
         (
             REPAIR_LOG_COMMAND,
-            "Check that the log replays, or skip a batch of the log that cannot be applied: elysiandb repair-log --check | --lsn <first>-<last>",
+            "Check that the log replays, skip a batch of the log that cannot be applied, or accept a loss that stops the start: elysiandb repair-log --check | --lsn <first>-<last> | --accept-loss",
         ),
         (HELP_COMMAND, "List available commands"),
     ])

@@ -6,6 +6,7 @@ mod build;
 mod cache;
 mod changes;
 mod checkpoint;
+mod cited;
 mod compact;
 mod composite;
 mod dirty;

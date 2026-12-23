@@ -2,7 +2,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use super::journal::{BatchAt, segment_name};
-use super::record::{BATCH_HEADER_SIZE, Record, decode_batch};
+use super::record::{BATCH_HEADER_SIZE, Batch, Record, decode_batch, read_batch, recover_batch};
 use crate::durable::{self, Fs, FsError, filepath};
 use crate::gocompat::errors::{self, BoxError};
 use crate::hash::crc32c;
@@ -22,7 +22,10 @@ pub struct SkippedBatch {
 
 impl SkippedBatch {
     pub fn of(at: &BatchAt, recs: &[Record]) -> SkippedBatch {
-        let (first_lsn, last_lsn) = lsn_range(recs);
+        SkippedBatch::spanning(at, lsn_range(recs))
+    }
+
+    pub fn spanning(at: &BatchAt, (first_lsn, last_lsn): (u64, u64)) -> SkippedBatch {
         SkippedBatch {
             segment: at.segment,
             offset: at.offset,
@@ -159,7 +162,16 @@ fn header_crc(data: &[u8]) -> u32 {
 }
 
 fn check_batch(data: &[u8], segment: u32, offset: u32) -> Result<Vec<Record>, BoxError> {
-    let (recs, n) = decode_batch(data, segment, offset).map_err(|e| Box::new(e) as BoxError)?;
+    let (recs, n) = match decode_batch(data, segment, offset) {
+        Ok(decoded) => decoded,
+        Err(_) => match read_batch(data, segment, offset)? {
+            Batch::Read(recs, n) => (recs, n),
+            Batch::Recoverable(found) => {
+                (recover_batch(data, segment, offset, &found)?, found.size)
+            }
+            Batch::Damaged(err) => return Err(Box::new(err)),
+        },
+    };
     if n != data.len() || crc32c::checksum(&data[BATCH_HEADER_SIZE..]) != header_crc(data) {
         return Err(errors::new("not a whole batch of the log"));
     }

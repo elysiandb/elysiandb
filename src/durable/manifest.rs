@@ -31,31 +31,44 @@ pub(crate) struct Scanned {
     pub(crate) skipped: Vec<(&'static str, FsError)>,
 }
 
+pub(crate) struct Unscanned {
+    pub(crate) name: &'static str,
+    pub(crate) err: FsError,
+    pub(crate) previous: Option<Vec<u8>>,
+}
+
 impl Manifests {
     pub fn stored(&self) -> Result<Vec<StoredManifest>, FsError> {
-        self.scan().map(|s| s.stored)
+        self.scan().map(|s| s.stored).map_err(|u| u.err)
     }
 
-    pub(crate) fn scan(&self) -> Result<Scanned, FsError> {
+    pub(crate) fn scan(&self) -> Result<Scanned, Unscanned> {
         let mut out = Vec::new();
-        let mut skipped = Vec::new();
-        let mut first_err = None;
+        let mut skipped: Vec<(&'static str, FsError)> = Vec::new();
         for name in [MANIFEST_FILE, PREVIOUS_MANIFEST] {
             match read_file(&*self.fs, &filepath::join(&self.dir, name)) {
                 Ok(data) => out.push(StoredManifest { name, data }),
-                Err(e) => {
-                    if first_err.is_none() && !e.is_not_exist() {
-                        first_err = Some(e.clone());
-                    }
-                    skipped.push((name, e));
-                }
+                Err(e) => skipped.push((name, e)),
             }
         }
 
-        if out.is_empty()
-            && let Some(e) = first_err
-        {
-            return Err(e);
+        let stops = skipped
+            .iter()
+            .find(|(name, e)| *name == MANIFEST_FILE && e.is_disk_fault())
+            .or_else(|| {
+                skipped
+                    .iter()
+                    .find(|(_, e)| out.is_empty() && !e.is_not_exist())
+            });
+        if let Some(&(name, ref err)) = stops {
+            return Err(Unscanned {
+                name,
+                err: err.clone(),
+                previous: out
+                    .into_iter()
+                    .find(|s| s.name == PREVIOUS_MANIFEST)
+                    .map(|s| s.data),
+            });
         }
 
         Ok(Scanned {

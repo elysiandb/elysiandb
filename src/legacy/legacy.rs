@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::durable::fs::fsync_fd;
-use crate::durable::{Fs, FsError, OS, filepath};
+use crate::durable::{Fs, FsError, OS, filepath, is_present};
 use crate::gocompat::base64::STD_ENCODING;
 use crate::gocompat::json::{
     self, Base64Bytes, Decode, DecodeState, Encode, EncodeState, Expected, Map, Subject,
@@ -119,10 +119,12 @@ pub fn document_key(entity: &[u8], id: &[u8]) -> Vec<u8> {
     concat(&[API_KEY_PREFIX.as_bytes(), entity, b":id:", id])
 }
 
-pub fn present(folder: &Path) -> bool {
-    FILES
-        .iter()
-        .any(|name| stdfs::metadata(filepath::join(folder, name)).is_ok())
+pub fn present(folder: &Path) -> Result<bool, FsError> {
+    let mut found = false;
+    for name in FILES {
+        found |= is_present(&filepath::join(folder, name))?;
+    }
+    Ok(found)
 }
 
 pub fn files_in(folder: &Path) -> Vec<&'static str> {

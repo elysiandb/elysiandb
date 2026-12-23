@@ -182,33 +182,17 @@ fn a_document_at_the_place_of_another_is_never_returned() {
 }
 
 #[test]
-fn a_view_taken_before_a_reset_never_reads_the_new_document() {
+fn a_view_taken_before_a_reset_never_reads_another_document() {
     let _serial = crate::serial();
-    let base = TempDir::new();
-    let e = open(options(base.path(), 0));
-    put(&e, ITEMS, "x", "xxxx");
-    reset(&e, ITEMS);
-    put(&e, SEED, "s", "ssss");
-    close(e);
-
-    let dir = TempDir::new();
-    copy_dir(base.path(), dir.path());
-    let e = open(options(dir.path(), 0));
-    put(&e, SEED, "w", "wwww");
-    put(&e, ITEMS, "b", "bbbb");
-    checkpoint(&e);
-    e.abandon();
-    rewind(dir.path(), base.path(), base.path());
-
+    let dir = two_documents_at_one_place(OTHER);
     let e = open(options(dir.path(), 0));
     let before = e.snapshot(ITEMS);
+    assert_eq!(place(&before, "b"), place(&e.snapshot(OTHER), "b"));
     reset(&e, ITEMS);
-    put(&e, ITEMS, "a", "aaaa");
-    assert_eq!(place(&e.snapshot(ITEMS), "a"), place(&before, "b"));
 
-    assert!(body_of(&before, "b").is_err());
-    assert_eq!(body_of(&e.snapshot(ITEMS), "a"), Ok("aaaa".to_string()));
-    assert!(body_of(&before, "b").is_err());
+    assert_damaged(body_of(&before, "b"));
+    assert_eq!(body_of(&e.snapshot(OTHER), "b"), Ok("aaaa".to_string()));
+    assert_damaged(body_of(&before, "b"));
     e.abandon();
 }
 

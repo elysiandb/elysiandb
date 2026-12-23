@@ -312,12 +312,18 @@ impl Engine {
             return Ok(());
         };
 
-        let (suppressed, ok) = WRITE_FAILURES.allow("log");
-        if ok {
-            ENGINE_LOG.error(
-                "log write failed, writes are refused until the disk accepts them",
-                &log::with_suppressed(crate::kv!["err" => log::display(&err)], suppressed),
-            );
+        let occupied = matches!(
+            errors::find::<journal::Error>(err.as_ref()),
+            Some(journal::Error::SegmentHoldsData { .. })
+        );
+        if !occupied {
+            let (suppressed, ok) = WRITE_FAILURES.allow("log");
+            if ok {
+                ENGINE_LOG.error(
+                    "log write failed, writes are refused until the disk accepts them",
+                    &log::with_suppressed(crate::kv!["err" => log::display(&err)], suppressed),
+                );
+            }
         }
 
         let mut delay = RETRY_FIRST;

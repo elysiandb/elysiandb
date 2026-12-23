@@ -459,7 +459,25 @@ fn test_a_log_cut_inside_a_document_names_what_is_lost() {
     let dir = TempDir::new();
     let data = dir.path().join("data");
     three_documents(&data);
+    let _ = storage::close();
+    let e = ariane::open(ariane::Options {
+        folder: data.clone(),
+        shards: 4,
+        durability: journal::Mode::Write,
+        segment_size: 4 << 10,
+        background: false,
+        ..ariane::Options::default()
+    })
+    .unwrap_or_else(|err| panic!("{err}"));
+    e.kv_put(b"later", &[b'x'; 5000], 0)
+        .unwrap_or_else(|err| panic!("the write failed: {err}"));
+    e.checkpoint()
+        .unwrap_or_else(|err| panic!("the checkpoint failed: {err}"));
+    e.close()
+        .unwrap_or_else(|err| panic!("cannot close the engine: {err}"));
+    open(&data);
     let (segment, at) = place(&data, "d2");
+    assert!(segment.with_file_name("000002.seg").exists());
     std::fs::OpenOptions::new()
         .write(true)
         .open(&segment)

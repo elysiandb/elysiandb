@@ -401,6 +401,67 @@ fn test_check_names_the_batch_that_cannot_be_applied() {
 }
 
 #[test]
+fn test_a_refused_header_is_reported_before_the_failing_batch() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let fs = PagesFs::new();
+    let restore_reads = seed(dir.path(), &fs);
+    let last = log_segments(dir.path())
+        .last()
+        .and_then(|p| p.file_stem()?.to_str()?.parse::<u32>().ok())
+        .unwrap_or_else(|| panic!("the log has no segment"));
+    let added = last + 1;
+    let path = dir
+        .path()
+        .join(LOG_FOLDER)
+        .join(journal::segment_name(added));
+    if let Err(err) = std::fs::write(&path, [0xAA; 64]) {
+        panic!("cannot write {}: {err}", path.display());
+    }
+    let refused = format!(
+        "cannot replay the log: the header of {} is damaged and the file cannot be recognised as segment {added}. Nothing was changed. ",
+        path.display()
+    );
+    let before = folder_state(dir.path());
+
+    fs.fail_reads_after(restore_reads);
+    let (code, text) = check(dir.path(), &fs);
+    assert_eq!(code, cmd::EXIT_ERROR, "{text}");
+    assert!(text.contains(&refused), "{text}");
+    assert!(!text.contains("The check failed"), "{text}");
+    assert!(!text.contains("could not be applied"), "{text}");
+
+    fs.fail_reads_after(restore_reads);
+    let captured = Captured::default();
+    let code = cmd::skip_batches(
+        options(dir.path(), &fs, true),
+        &[(u64::MAX, u64::MAX)],
+        &mut io::empty(),
+        captured.sink(),
+    );
+    let text = captured.text();
+    assert_eq!(code, cmd::EXIT_ERROR, "{text}");
+    assert!(
+        text.contains(&format!("The repair failed: {refused}")),
+        "{text}"
+    );
+
+    fs.fail_reads_after(restore_reads);
+    match ariane::open(options(dir.path(), &fs, false)) {
+        Ok(e) => {
+            e.abandon();
+            panic!("the folder opened");
+        }
+        Err(err) => assert!(err.to_string().starts_with(&refused), "{err}"),
+    }
+    fs.fail_reads_after(-1);
+    assert!(
+        folder_state(dir.path()) == before,
+        "the data folder changed"
+    );
+}
+
+#[test]
 fn test_check_replays_a_whole_log_without_changing_the_folder() {
     let _serial = crate::serial();
     let dir = TempDir::new();
@@ -521,11 +582,15 @@ fn test_check_reports_damage_before_the_end_without_changing_the_folder() {
 
     let (code, text) = check(dir.path(), &fs);
 
-    assert_eq!(code, cmd::EXIT_DONE, "{text}");
+    assert_eq!(code, cmd::EXIT_ERROR, "{text}");
+    assert!(text.contains("The log is damaged: "), "{text}");
     assert!(
-        text.contains("The log is damaged before its end: the next start replays nothing after the damage and sets the rest aside."),
+        text.contains(
+            " and the writes after the damage cannot. Nothing was changed, see the documentation."
+        ),
         "{text}"
     );
+    assert!(!text.contains("The log replays cleanly: "), "{text}");
     assert_no_document_data(&text);
     assert!(
         folder_state(dir.path()) == before,
@@ -968,6 +1033,88 @@ fn mode_of(path: &Path) -> u32 {
         Ok(m) => m.permissions().mode() & 0o777,
         Err(err) => panic!("cannot stat {}: {err}", path.display()),
     }
+}
+
+#[test]
+fn test_a_batch_that_cannot_be_applied_on_the_previous_checkpoint_asks_for_a_backup() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let fs = PagesFs::new();
+    let restore_reads = seed(dir.path(), &fs);
+    std::fs::write(dir.path().join(ariane::MANIFEST_FILE), b"{}")
+        .unwrap_or_else(|err| panic!("{err}"));
+    let before = folder_state(dir.path());
+
+    fs.fail_reads_after(restore_reads);
+    let captured = Captured::default();
+    let code = cmd::accept_loss(
+        options(dir.path(), &fs, false),
+        &mut io::empty(),
+        captured.sink(),
+    );
+    fs.fail_reads_after(-1);
+    let text = captured.text();
+    assert_eq!(code, cmd::EXIT_REFUSED, "{text}");
+    assert!(
+        text.contains(
+            "Nothing was accepted, the data folder was not changed. This batch cannot be skipped, because the start uses the previous checkpoint. Restore a backup into an empty folder."
+        ),
+        "{text}"
+    );
+    assert!(folder_state(dir.path()) == before, "{text}");
+}
+
+#[test]
+fn test_a_batch_to_skip_comes_before_a_loss() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let fs = PagesFs::new();
+    let restore_reads = seed(dir.path(), &fs);
+    let failing = *batches(dir.path(), &fs)
+        .last()
+        .unwrap_or_else(|| panic!("no batch"));
+    let e = open(dir.path(), &fs);
+    for i in 0..4 {
+        put_in(&e, LATER, &[id_of(i)], &"x".repeat(3000));
+    }
+    if let Err(err) = e.flush_log() {
+        panic!("the log could not be flushed: {err}");
+    }
+    e.abandon();
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir.path().join(LOG_FOLDER))
+        .unwrap_or_else(|err| panic!("cannot list the log: {err}"))
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.to_string_lossy().ends_with(".seg"))
+        .collect();
+    files.sort();
+    std::fs::remove_file(&files[files.len() - 2]).unwrap_or_else(|err| panic!("{err}"));
+    let before = folder_state(dir.path());
+
+    fs.fail_reads_after(restore_reads);
+    let captured = Captured::default();
+    let code = cmd::accept_loss(
+        options(dir.path(), &fs, false),
+        &mut io::empty(),
+        captured.sink(),
+    );
+    fs.fail_reads_after(-1);
+    let text = captured.text();
+    assert_eq!(code, cmd::EXIT_FAILING_BATCH, "{text}");
+    let hint = format!("elysiandb repair-log --lsn {}", range(failing));
+    assert!(text.contains(&hint), "{text}");
+    assert!(folder_state(dir.path()) == before, "{text}");
+    assert!(ariane::open(options(dir.path(), &fs, false)).is_err());
+
+    fs.fail_reads_after(restore_reads);
+    let target = [(failing.0, failing.1)];
+    let (code, text) = skip(dir.path(), &fs, &target, &answers(&target));
+    fs.fail_reads_after(-1);
+    assert_eq!(code, cmd::EXIT_DONE, "{text}");
+    assert!(text.contains("The log is also incomplete"), "{text}");
+    assert!(text.contains("The log is still incomplete"), "{text}");
+    assert!(!text.contains("The next start replays"), "{text}");
+    assert!(ariane::open(options(dir.path(), &fs, false)).is_err());
 }
 
 #[test]
@@ -1644,26 +1791,20 @@ fn test_repair_refuses_after_falling_back_to_the_previous_checkpoint() {
     let manifest = manifest_backup(dir.path());
     let path = dir.path().join(ariane::MANIFEST_FILE);
 
-    for case in ["invalid", "missing", "unreadable"] {
-        match case {
-            "invalid" => {
-                if let Err(err) = std::fs::write(&path, b"{}") {
-                    panic!("{err}");
-                }
+    for case in ["invalid", "missing"] {
+        if case == "invalid" {
+            if let Err(err) = std::fs::write(&path, b"{}") {
+                panic!("{err}");
             }
-            "missing" => {
-                if let Err(err) = std::fs::remove_file(&path) {
-                    panic!("{err}");
-                }
-            }
-            _ => fs.manifest_unreadable.store(true, Ordering::SeqCst),
+        } else if let Err(err) = std::fs::remove_file(&path) {
+            panic!("{err}");
         }
         let before = folder_state(dir.path());
 
         let (code, text) = check(dir.path(), &fs);
         assert_eq!(code, cmd::EXIT_DONE, "{case}: {text}");
         assert!(
-            text.contains("The last checkpoint cannot be read: the start replays the log from the previous one."),
+            text.contains("The last checkpoint is missing or damaged: the start replays the log from the previous one."),
             "{case}: {text}"
         );
 
@@ -1671,7 +1812,7 @@ fn test_repair_refuses_after_falling_back_to_the_previous_checkpoint() {
         assert_eq!(code, cmd::EXIT_REFUSED, "{case}: {text}");
         assert!(
             text.contains(
-                "The last checkpoint cannot be read and the replay starts from the previous one"
+                "The last checkpoint is missing or damaged and the replay starts from the previous one"
             ),
             "{case}: {text}"
         );
@@ -1681,11 +1822,31 @@ fn test_repair_refuses_after_falling_back_to_the_previous_checkpoint() {
             "{case}: a refused repair changed the data folder"
         );
 
-        fs.manifest_unreadable.store(false, Ordering::SeqCst);
         if let Err(err) = std::fs::write(&path, &manifest) {
             panic!("{err}");
         }
     }
+
+    fs.manifest_unreadable.store(true, Ordering::SeqCst);
+    let before = folder_state(dir.path());
+    let (code, text) = check(dir.path(), &fs);
+    assert_eq!(code, cmd::EXIT_ERROR, "{text}");
+    assert!(
+        text.contains("The check failed: cannot read MANIFEST: manifest read refused. "),
+        "{text}"
+    );
+    let (code, text) = skip(dir.path(), &fs, &target, &answers(&target));
+    assert_eq!(code, cmd::EXIT_ERROR, "{text}");
+    assert!(
+        text.contains("The repair failed: cannot read MANIFEST: manifest read refused. "),
+        "{text}"
+    );
+    assert!(!text.contains("Type "), "{text}");
+    assert!(
+        folder_state(dir.path()) == before,
+        "a refused command changed the data folder"
+    );
+    fs.manifest_unreadable.store(false, Ordering::SeqCst);
 
     let (code, text) = skip(dir.path(), &fs, &target, &answers(&target));
     assert_eq!(code, cmd::EXIT_DONE, "{text}");

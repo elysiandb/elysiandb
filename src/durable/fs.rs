@@ -102,6 +102,10 @@ impl FsError {
     pub fn is_eof(&self) -> bool {
         self.op.is_none() && self.err.kind() == io::ErrorKind::UnexpectedEof
     }
+
+    pub(crate) fn is_disk_fault(&self) -> bool {
+        !self.is_not_exist() && self.kind() != io::ErrorKind::UnexpectedEof
+    }
 }
 
 impl fmt::Display for FsError {
@@ -200,6 +204,7 @@ pub struct DirEntry {
     name: OsString,
     is_dir: bool,
     size: Option<u64>,
+    size_errno: Option<i32>,
 }
 
 impl DirEntry {
@@ -208,7 +213,18 @@ impl DirEntry {
             name: name.into(),
             is_dir,
             size,
+            size_errno: None,
         }
+    }
+
+    pub fn with_size_errno(mut self, errno: i32) -> DirEntry {
+        self.size = None;
+        self.size_errno = Some(errno);
+        self
+    }
+
+    pub fn size_errno(&self) -> Option<i32> {
+        self.size_errno
     }
 
     pub fn name(&self) -> &OsStr {
@@ -245,6 +261,10 @@ pub trait Fs: Send + Sync {
     fn read_dir(&self, path: &Path) -> Result<Vec<DirEntry>, FsError>;
     fn mkdir_all(&self, path: &Path, mode: u32) -> Result<(), FsError>;
     fn sync_dir(&self, path: &Path) -> Result<(), FsError>;
+
+    fn syncs_folder(&self, _path: &Path) -> bool {
+        true
+    }
 }
 
 fn cpath(path: &Path) -> io::Result<CString> {
@@ -430,6 +450,40 @@ pub fn or(fs: Option<Arc<dyn Fs>>) -> Arc<dyn Fs> {
     fs.unwrap_or_else(|| Arc::new(OsFs))
 }
 
+pub fn create_folder(fs: &dyn Fs, path: &Path, mode: u32) -> Result<bool, FsError> {
+    let mut folder = filepath::clean(path);
+    let mut to_sync = Vec::new();
+    while !folder.exists() && filepath::dir(&folder) != folder {
+        let parent = filepath::dir(&folder);
+        to_sync.push(folder);
+        folder = parent;
+    }
+
+    OS.mkdir_all(path, mode)?;
+    if to_sync.is_empty() {
+        return Ok(true);
+    }
+    to_sync.push(folder);
+
+    let mut synced = true;
+    for folder in to_sync {
+        match fs.sync_dir(&folder) {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => synced = false,
+            res => res?,
+        }
+    }
+
+    Ok(synced)
+}
+
+pub fn is_present(path: &Path) -> Result<bool, FsError> {
+    match stdfs::metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(FsError::new("stat", path, e)),
+    }
+}
+
 fn mkdir_all_bytes(path: &[u8], mode: u32) -> Result<(), FsError> {
     let p = Path::new(OsStr::from_bytes(path));
     if let Ok(m) = stdfs::metadata(p) {
@@ -544,8 +598,17 @@ impl Fs for OsFs {
         for ent in rd {
             let ent = ent.map_err(|e| FsError::new("read", path, e))?;
             let is_dir = ent.file_type().map(|t| t.is_dir()).unwrap_or(false);
-            let size = ent.metadata().ok().map(|m| m.len());
-            out.push(DirEntry::new(ent.file_name(), is_dir, size));
+            let entry = DirEntry::new(ent.file_name(), is_dir, None);
+            out.push(match ent.metadata() {
+                Ok(m) => DirEntry {
+                    size: Some(m.len()),
+                    ..entry
+                },
+                Err(e) => DirEntry {
+                    size_errno: e.raw_os_error(),
+                    ..entry
+                },
+            });
         }
         out.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
         Ok(out)
@@ -562,6 +625,16 @@ impl Fs for OsFs {
         note_sync(start);
         dir_sync_result(path, res)
     }
+
+    fn syncs_folder(&self, path: &Path) -> bool {
+        match stdfs::File::open(path) {
+            Ok(d) => !matches!(
+                fsync_fd(d.as_raw_fd()),
+                Err(e) if dir_sync_unsupported(&e)
+            ),
+            Err(_) => true,
+        }
+    }
 }
 
 const DIR_SYNC_UNSUPPORTED: [i32; 3] = [libc::EINVAL, libc::ENOTSUP, libc::EOPNOTSUPP];
@@ -570,14 +643,14 @@ const DIR_SYNC_UNSUPPORTED: [i32; 3] = [libc::EINVAL, libc::ENOTSUP, libc::EOPNO
 pub fn dir_sync_result(path: &Path, res: io::Result<()>) -> Result<(), FsError> {
     match res {
         Ok(()) => Ok(()),
-        Err(e)
-            if e.raw_os_error()
-                .is_some_and(|code| DIR_SYNC_UNSUPPORTED.contains(&code)) =>
-        {
-            Ok(())
-        }
+        Err(e) if dir_sync_unsupported(&e) => Ok(()),
         Err(e) => Err(FsError::new("sync", path, e)),
     }
+}
+
+fn dir_sync_unsupported(e: &io::Error) -> bool {
+    e.raw_os_error()
+        .is_some_and(|code| DIR_SYNC_UNSUPPORTED.contains(&code))
 }
 
 pub struct BufferedWriter<'a> {
@@ -709,21 +782,24 @@ where
 
 pub fn read_file(fs: &dyn Fs, path: &Path) -> Result<Vec<u8>, FsError> {
     let f = fs.open_file(path, OpenFlags::RDONLY, 0)?;
-    let res = read_all(&*f);
+    let res = read_all(&*f, path);
     let _ = f.close();
     res
 }
 
-fn read_all(f: &dyn File) -> Result<Vec<u8>, FsError> {
+fn read_all(f: &dyn File, path: &Path) -> Result<Vec<u8>, FsError> {
     let size = f.size()?;
     let mut data = vec![0u8; size as usize];
-    let (_, err) = f.read_at(&mut data, 0);
-    if let Some(e) = err
-        && !e.is_eof()
-    {
-        return Err(e);
+    let (n, err) = f.read_at(&mut data, 0);
+    match err {
+        Some(e) if !e.is_eof() => Err(e),
+        _ if n != data.len() => Err(FsError::new(
+            "read",
+            path,
+            io::Error::from(io::ErrorKind::UnexpectedEof),
+        )),
+        _ => Ok(data),
     }
-    Ok(data)
 }
 
 pub mod filepath {

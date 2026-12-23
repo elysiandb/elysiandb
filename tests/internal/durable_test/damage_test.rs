@@ -98,6 +98,11 @@ fn damaged_files_never_prevent_a_start() {
         (
             "torn end of the log",
             |fs, dir| {
+                let e = ariane::open(engine_options(dir, fs)).unwrap_or_else(|err| panic!("{err}"));
+                e.update(|tx| tx.put(b"a", b"torn", &doc(vec![("v", text("torn"))])))
+                    .unwrap_or_else(|err| panic!("{err}"));
+                e.abandon();
+
                 let p = last(fs, &filepath::join(dir, "log"));
                 fs.mutate(Path::new(&p), |n| {
                     let len = n.data.len() - 5;

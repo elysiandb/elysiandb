@@ -28,6 +28,7 @@ pub const EXPIRATION_DATA_FILE: &str = legacy::EXPIRATION_FILE;
 static CURRENT: ArcSwapOption<Engine> = ArcSwapOption::const_empty();
 static LIFECYCLE: Mutex<()> = Mutex::new(());
 const STORAGE_LOG: Logger = log::for_component("storage");
+const OCCUPIED_SEGMENT: &str = "already holds data, so writes are refused. Do not restart the server and do not move this file. Run `elysiandb backup --url <address>`. Once it has succeeded, stop the server, restore the archive into an empty folder and start on it. Keep the old folder.";
 static WRITE_FAILS: Throttle = Throttle::new(Duration::from_secs(60));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -283,12 +284,23 @@ pub fn refused_writes() -> i64 {
 
 fn report_write_error(err: &(dyn StdError + Send + Sync + 'static)) {
     metrics::recovery_write_failed(err);
-    let (suppressed, ok) = WRITE_FAILS.allow("log");
+    let (kind, text) = described(err);
+    let (suppressed, ok) = WRITE_FAILS.allow(kind);
     if ok {
         STORAGE_LOG.error(
             "log write failed",
-            &log::with_suppressed(kv!["err" => err], suppressed),
+            &log::with_suppressed(kv!["err" => text.as_str()], suppressed),
         );
+    }
+}
+
+fn described(err: &(dyn StdError + Send + Sync + 'static)) -> (&'static str, String) {
+    match errors::find::<journal::Error>(err) {
+        Some(journal::Error::SegmentHoldsData { path, .. }) => (
+            "log segment",
+            format!("log segment {} {OCCUPIED_SEGMENT}", path.display()),
+        ),
+        _ => ("log", err.to_string()),
     }
 }
 

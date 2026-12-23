@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::gocompat::errors::BoxError;
 use crate::journal::record::{BATCH_HEADER_SIZE, encoded_len};
-use crate::journal::{self, Position, Record, SegmentInfo};
+use crate::journal::{self, Position, Record, Scan, SegmentInfo};
 use crate::log;
 use crate::sync::{Mutex, MutexGuard};
 
@@ -143,6 +143,19 @@ pub fn flush_pause_at(synced: Duration, dirty: i64, backlog: i64, flush: i64) ->
     }
 
     synced.min(MAX_FLUSH_PAUSE)
+}
+
+fn report_left_segment(seg: &SegmentInfo, damaged_at: Option<u32>) {
+    match damaged_at {
+        Some(offset) => ENGINE_LOG.warn(
+            "a damaged log segment is left out of compaction",
+            crate::kv!["segment" => seg.id, "offset" => offset, "bytes" => seg.size],
+        ),
+        None => ENGINE_LOG.info(
+            "a log segment is left out of compaction",
+            crate::kv!["segment" => seg.id, "bytes" => seg.size],
+        ),
+    }
 }
 
 impl Engine {
@@ -290,6 +303,7 @@ impl Engine {
         if seg.id >= ckpt.segment
             || seg.size <= 0
             || live.bytes.get(&seg.id).copied().unwrap_or(0) == 0
+            || self.left_segments.lock().contains(&seg.id)
         {
             return None;
         }
@@ -382,13 +396,13 @@ impl Engine {
         }
     }
 
-    fn report_checkpoint(&self, res: &Result<(), BoxError>) {
+    pub(crate) fn report_checkpoint(&self, res: &Result<(), BoxError>) {
         if let Some(hook) = &self.opts.on_checkpoint {
             hook(res.as_ref().err());
         }
     }
 
-    fn log_checkpoint_failure(&self, err: &BoxError) {
+    pub(crate) fn log_checkpoint_failure(&self, err: &BoxError) {
         let (suppressed, ok) = WRITE_FAILURES.allow("checkpoint");
         if ok {
             ENGINE_LOG.error(
@@ -399,28 +413,12 @@ impl Engine {
     }
 
     pub fn log_since_checkpoint(&self) -> i64 {
-        let pos = self.journal().position();
-        let mut ck = self.last_checkpoint().pos;
+        let since = self
+            .journal()
+            .logged()
+            .saturating_sub(self.last_checkpoint().logged);
 
-        if ck.segment == 0 {
-            ck = Position {
-                segment: 1,
-                offset: 16,
-            };
-        }
-
-        if pos.segment == ck.segment {
-            return i64::from(pos.offset) - i64::from(ck.offset);
-        }
-
-        let mut size = self.opts.segment_size;
-        if size <= 0 {
-            size = journal::DEFAULT_SEGMENT_SIZE;
-        }
-
-        i64::from(pos.segment.wrapping_sub(ck.segment).wrapping_sub(1)) * size
-            + (size - i64::from(ck.offset))
-            + i64::from(pos.offset)
+        i64::try_from(since).unwrap_or(i64::MAX)
     }
 
     fn forced_checkpoint_log(&self) -> i64 {
@@ -460,7 +458,9 @@ impl Engine {
     fn checkpoint_due(&self) -> bool {
         let since = self.log_since_checkpoint();
         if since <= 0 {
-            return false;
+            let last = self.last_checkpoint();
+            return last.at.is_none()
+                && self.journal().position().segment != last.pos.segment.max(1);
         }
 
         if self.opts.max_log_bytes > 0 && since >= self.opts.max_log_bytes {
@@ -540,16 +540,25 @@ impl Engine {
             return Ok(false);
         }
 
-        if let Ok(bytes) = measured
-            && bytes as f64 / seg.size as f64 >= COMPACTION_RATIO
-        {
-            self.record_examined(seg.id, Some(weight), None);
-            return Ok(false);
+        match measured {
+            Ok((_, Scan::Left { damaged_at })) => {
+                self.leave_segment(seg, damaged_at);
+                return Ok(false);
+            }
+            Ok((bytes, Scan::Done)) if bytes as f64 / seg.size as f64 >= COMPACTION_RATIO => {
+                self.record_examined(seg.id, Some(weight), None);
+                return Ok(false);
+            }
+            _ => {}
         }
 
         let mut copied = Copied::default();
         match self.compact_segment(seg.id, &mut copied) {
-            Ok(()) => {
+            Ok(Scan::Left { damaged_at }) => {
+                self.leave_segment(seg, damaged_at);
+                return Ok(false);
+            }
+            Ok(Scan::Done) => {
                 let again_at = copied
                     .postponed
                     .then(|| self.compaction_now() + EXAMINE_AGAIN_AFTER);
@@ -592,9 +601,14 @@ impl Engine {
         Ok(true)
     }
 
-    fn measure_segment(&self, id: u32) -> Result<i64, BoxError> {
+    fn leave_segment(&self, seg: &SegmentInfo, damaged_at: Option<u32>) {
+        self.left_segments.lock().insert(seg.id);
+        report_left_segment(seg, damaged_at);
+    }
+
+    fn measure_segment(&self, id: u32) -> Result<(i64, Scan), BoxError> {
         let mut bytes = 0usize;
-        self.journal().scan_segment(id, |recs| {
+        let scan = self.journal().scan_segment(id, |recs| {
             let mut docs: BTreeMap<&[u8], Vec<&Record>> = BTreeMap::new();
             for rec in recs.iter() {
                 match rec.kind {
@@ -623,7 +637,7 @@ impl Engine {
             Ok(())
         })?;
 
-        Ok(bytes as i64)
+        Ok((bytes as i64, scan))
     }
 
     fn measure_docs(&self, name: &[u8], recs: &[&Record]) -> usize {
@@ -651,7 +665,7 @@ impl Engine {
         bytes
     }
 
-    fn compact_segment(&self, id: u32, copied: &mut Copied) -> Result<(), CopyError> {
+    fn compact_segment(&self, id: u32, copied: &mut Copied) -> Result<Scan, CopyError> {
         let mut refused = false;
         let scanned = self.journal().scan_segment(id, |recs| {
             let res = self.move_records(recs, copied);
@@ -718,7 +732,7 @@ impl Engine {
                 let Some(s) = r.slot_by_id(&rec.key) else {
                     continue;
                 };
-                if s.lsn != rec.lsn || rec.r#gen != r.gen_ {
+                if s.lsn != rec.lsn || s.loc != rec.loc || rec.r#gen != r.gen_ {
                     continue;
                 }
                 if self.postponed(&rec.key) {

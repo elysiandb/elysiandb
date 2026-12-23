@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::error::Error as StdError;
 use std::fmt;
 use std::io::Read;
 use std::path::Path;
@@ -14,7 +15,7 @@ use crate::gocompat::strconv;
 use crate::gocompat::time::{self as gotime, Time};
 use crate::hash::crc32c;
 use crate::journal::record::{BATCH_HEADER_SIZE, encoded_len};
-use crate::journal::{Location, Position};
+use crate::journal::{self, Location, LogIncomplete, Loss, Position};
 use crate::json_struct;
 use crate::log;
 use crate::memory::{self, Level};
@@ -26,7 +27,7 @@ use super::engine::{ENGINE_LOG, Engine, MANIFEST_FILE};
 use super::entity::{Entity, Index, Indexes, Root, Slot, add_live, encode_slot};
 use super::indexkey::{IndexSpec, RefPath, parse_index_name, seq_key};
 use super::indexmeta::ORIGIN_QUERY;
-use super::kv::KvEntry;
+use super::kv::{KvEntry, KvFault, KvUnreadable};
 use super::release::{RETURN_MEMORY_ABOVE, return_memory};
 
 pub const CHECKPOINT_MAGIC: &[u8] = b"ELYCKPT1";
@@ -192,6 +193,12 @@ impl CkptState {
 pub(crate) struct CheckpointState {
     pub(crate) pos: Position,
     pub(crate) at: Option<Instant>,
+    pub(crate) logged: u64,
+}
+
+pub(crate) struct Cited {
+    pub(crate) segments: BTreeSet<u32>,
+    pub(crate) lsn: u64,
 }
 
 struct EntitySnapshot {
@@ -518,9 +525,21 @@ struct SegmentCache {
     fs: Arc<dyn Fs>,
     id: u32,
     data: Option<Vec<u8>>,
+    head: Vec<u8>,
 }
 
 impl SegmentCache {
+    fn follows_record(&mut self, loc: Location, lsn: u64, expires_at: i64, key: &[u8]) -> bool {
+        journal::holds_key_value(
+            self.data.as_deref().unwrap_or_default(),
+            loc,
+            lsn,
+            expires_at,
+            key,
+            &mut self.head,
+        )
+    }
+
     fn value(&mut self, loc: Location) -> Result<Vec<u8>, BoxError> {
         if loc.length == 0 {
             return Ok(Vec::new());
@@ -547,8 +566,54 @@ fn reason(name: &str, err: &dyn fmt::Display) -> String {
     format!("{}: {}", name, err)
 }
 
+const RESTORE_BACKUP: &str = "Start again first. If the error stays, restore a backup.";
+const MOVE_MANIFEST: &str = "Start again first. If the error stays, make sure the server is not restarted, copy the data folder, then move MANIFEST out of it: the start will use MANIFEST.prev and replay the log. Writes can be missing if the log is damaged too.";
+const PREVIOUS_UNREADABLE: &str =
+    "MANIFEST.prev cannot be read, the next checkpoint will replace it";
+
+#[derive(Debug)]
+struct Unopened {
+    what: String,
+    cause: Box<dyn StdError + Send + Sync>,
+    way_out: &'static str,
+    changed_at_start: bool,
+}
+
+impl fmt::Display for Unopened {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let unchanged = if self.changed_at_start {
+            ""
+        } else {
+            journal::UNCHANGED
+        };
+        write!(
+            f,
+            "cannot read {}: {}. {unchanged}{}",
+            self.what, self.cause, self.way_out
+        )
+    }
+}
+
+impl StdError for Unopened {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        Some(&*self.cause)
+    }
+}
+
+struct NotLoaded {
+    file: String,
+    cause: durable::Error,
+    reason: BoxError,
+}
+
+impl NotLoaded {
+    fn is_disk_fault(&self) -> bool {
+        self.cause.fs_error().is_some_and(FsError::is_disk_fault)
+    }
+}
+
 impl Engine {
-    pub(crate) fn check_manifest(&self, m: &Manifest) -> Result<(), BoxError> {
+    fn check_manifest(&self, m: &Manifest) -> Result<(), NotLoaded> {
         if m.format != MANIFEST_FORMAT_PAGES {
             return Ok(());
         }
@@ -556,10 +621,12 @@ impl Engine {
         if !m.kv.is_empty() {
             let path = filepath::join(&self.dir_path(), os_name(&m.kv));
             if let Err(err) = durable::read_kv_file(&*self.files(), &path) {
-                return Err(errors::wrap(
-                    &format!("cannot read {}: ", String::from_utf8_lossy(&m.kv)),
-                    Box::new(err),
-                ));
+                let file = String::from_utf8_lossy(&m.kv).into_owned();
+                return Err(NotLoaded {
+                    reason: errors::wrap(&format!("cannot read {file}: "), Box::new(err.clone())),
+                    file,
+                    cause: err,
+                });
             }
         }
 
@@ -577,15 +644,61 @@ impl Engine {
                 continue;
             }
             if let Err(err) = self.pages.load(&Ref::stored(r.id, r.size)) {
-                return Err(Box::new(err));
+                let (segment, _) = split_page_id(r.id);
+                return Err(NotLoaded {
+                    file: format!(
+                        "{}/{}",
+                        durable::PAGES_FOLDER,
+                        durable::page_segment_name(segment)
+                    ),
+                    reason: Box::new(err.clone()),
+                    cause: err,
+                });
             }
         }
 
         Ok(())
     }
 
+    fn way_out(&self, previous: Option<&[u8]>) -> &'static str {
+        let usable = previous.is_some_and(|data| {
+            parse_manifest(data)
+                .is_ok_and(|m| m.format == MANIFEST_FORMAT_PAGES && self.check_manifest(&m).is_ok())
+        });
+
+        if usable {
+            MOVE_MANIFEST
+        } else {
+            RESTORE_BACKUP
+        }
+    }
+
+    fn unopened(
+        &self,
+        what: String,
+        cause: Box<dyn StdError + Send + Sync>,
+        way_out: &'static str,
+    ) -> BoxError {
+        Box::new(Unopened {
+            what,
+            cause,
+            way_out,
+            changed_at_start: self.changed_at_start,
+        })
+    }
+
     pub(crate) fn choose_manifest(&self) -> Result<Chosen, BoxError> {
-        let scanned = self.ckpt.lock().manifests.scan()?;
+        let scanned = match self.first_scan.lock().take() {
+            Some(scanned) => scanned,
+            None => self.ckpt.lock().manifests.scan(),
+        };
+        let scanned = match scanned {
+            Ok(s) => s,
+            Err(u) => {
+                let way_out = self.way_out(u.previous.as_deref());
+                return Err(self.unopened(u.name.to_string(), Box::new(u.err), way_out));
+            }
+        };
         let stored = scanned.stored;
 
         let mut chosen: Option<Arc<Manifest>> = None;
@@ -595,9 +708,26 @@ impl Engine {
             let mut parsed = parse_manifest(&sm.data);
             if chosen.is_none()
                 && let Ok(m) = &parsed
-                && let Err(err) = self.check_manifest(m)
+                && let Err(failed) = self.check_manifest(m)
             {
-                parsed = Err(err);
+                if failed.is_disk_fault() {
+                    let way_out = if sm.name == durable::MANIFEST_FILE {
+                        self.way_out(
+                            stored
+                                .iter()
+                                .find(|s| s.name == durable::PREVIOUS_MANIFEST)
+                                .map(|s| s.data.as_slice()),
+                        )
+                    } else {
+                        RESTORE_BACKUP
+                    };
+                    return Err(self.unopened(
+                        format!("{}, which {} needs", failed.file, sm.name),
+                        Box::new(failed.cause),
+                        way_out,
+                    ));
+                }
+                parsed = Err(failed.reason);
             }
 
             let m = match parsed {
@@ -612,6 +742,9 @@ impl Engine {
                 None => {
                     chosen = Some(Arc::new(m));
                     self.ckpt.lock().manifests.adopt(&sm.data);
+                    if sm.name == durable::PREVIOUS_MANIFEST {
+                        self.journal().set_named_lsns(self.checkpoint_lsns()?);
+                    }
                     if sm.name == durable::PREVIOUS_MANIFEST
                         && let Some(why) = scanned
                             .skipped
@@ -639,6 +772,21 @@ impl Engine {
             }
         }
 
+        match scanned
+            .skipped
+            .iter()
+            .find(|(name, err)| *name == durable::PREVIOUS_MANIFEST && !err.is_not_exist())
+        {
+            Some((name, err)) if chosen.is_none() && err.is_disk_fault() => {
+                return Err(self.unopened(name.to_string(), Box::new(err.clone()), RESTORE_BACKUP));
+            }
+            Some((_, err)) if chosen.is_some() => {
+                let why = err.to_string();
+                ENGINE_LOG.warn(PREVIOUS_UNREADABLE, crate::kv!["err" => why.as_str()]);
+            }
+            _ => {}
+        }
+
         if chosen.is_none() && !stored.is_empty() {
             return Err(errors::new(format!(
                 "no readable checkpoint: {}",
@@ -657,7 +805,23 @@ impl Engine {
         Tree::open(Some(self.loader.clone()), Some(Ref::stored(r.id, r.size)))
     }
 
-    pub(crate) fn restore(&self, ck: &CheckpointData) -> Result<(), BoxError> {
+    pub(crate) fn cited(&self) -> Cited {
+        let mut segments: BTreeSet<u32> = self.live.snapshot().into_keys().collect();
+        let mut lsn = 0;
+        for shard in &self.kv.shards {
+            for entry in shard.read().values() {
+                segments.insert(entry.loc.segment);
+                lsn = lsn.max(entry.lsn);
+            }
+        }
+        for ent in self.all_entities() {
+            lsn = lsn.max(ent.root.load().version);
+        }
+
+        Cited { segments, lsn }
+    }
+
+    pub(crate) fn restore(&self, ck: &CheckpointData) -> Result<Option<BoxError>, BoxError> {
         self.catalog.write().types = ck.types.clone();
 
         let mut live: BTreeMap<u32, i64> = BTreeMap::new();
@@ -720,10 +884,15 @@ impl Engine {
                 .iter()
                 .map(|k| (k.key.clone(), k.lsn, k.expires_at, k.loc))
                 .collect(),
+            ck.pos.segment,
         )
     }
 
-    fn restore_kv(&self, entries: Vec<(Vec<u8>, u64, i64, Location)>) -> Result<(), BoxError> {
+    fn restore_kv(
+        &self,
+        entries: Vec<(Vec<u8>, u64, i64, Location)>,
+        from: u32,
+    ) -> Result<Option<BoxError>, BoxError> {
         let mut loads = entries;
         crate::gocompat::sort::slice(&mut loads, |a, b| {
             if a.3.segment != b.3.segment {
@@ -737,15 +906,61 @@ impl Engine {
             fs: self.files(),
             id: 0,
             data: None,
+            head: Vec::new(),
         };
+        let mut unread = Vec::new();
+        let mut absent = None;
         for (key, lsn, expires_at, loc) in loads {
-            let v = sc.value(loc)?;
+            let value = if loc.length > 0 && absent == Some(loc.segment) {
+                Err(KvFault::Missing)
+            } else {
+                match sc.value(loc) {
+                    Ok(v) if loc.length == 0 || sc.follows_record(loc, lsn, expires_at, &key) => {
+                        Ok(Some(v))
+                    }
+                    Ok(_) => Err(KvFault::Differs),
+                    Err(err) => {
+                        let gone = err
+                            .downcast_ref::<FsError>()
+                            .is_some_and(FsError::is_not_exist);
+                        if !(gone || err.is::<ShortSegment>()) {
+                            return Err(err);
+                        }
+                        let folder_gone =
+                            gone && sc.fs.read_dir(&sc.dir).is_err_and(|e| e.is_not_exist());
+                        if loc.segment >= from || folder_gone {
+                            let segment = loc.segment;
+                            let loss = if gone {
+                                Loss::Missing {
+                                    segment,
+                                    checkpoint: true,
+                                }
+                            } else {
+                                Loss::Short { segment }
+                            };
+                            if !unread.contains(&loss) {
+                                unread.push(loss);
+                            }
+                        }
+                        if gone {
+                            absent = Some(loc.segment);
+                            Err(KvFault::Missing)
+                        } else {
+                            Err(KvFault::TooShort)
+                        }
+                    }
+                }
+            };
+            let value = value.map_err(|fault| KvUnreadable {
+                segment: loc.segment,
+                fault,
+            });
             let mut sh = self.kv.shard(&key).write();
             self.kv.set_locked(
                 &mut sh,
                 &key,
                 KvEntry {
-                    value: Ok(Some(v)),
+                    value,
                     expires_at,
                     lsn,
                     loc,
@@ -753,10 +968,28 @@ impl Engine {
             );
         }
 
-        Ok(())
+        if self.opts.accept_loss.is_none() {
+            unread.truncate(1);
+        }
+        Ok((!unread.is_empty()).then(|| {
+            let missing = unread
+                .iter()
+                .filter_map(|loss| match *loss {
+                    Loss::Missing { segment, .. } => Some((segment, segment)),
+                    _ => None,
+                })
+                .collect();
+            Box::new(LogIncomplete {
+                losses: unread,
+                missing,
+                dir: sc.dir,
+                changed_at_start: self.changed_at_start,
+                copies: self.journal().copy_exists(),
+            }) as BoxError
+        }))
     }
 
-    pub(crate) fn restore_pages(&self, m: &Manifest) -> Result<(), BoxError> {
+    pub(crate) fn restore_pages(&self, m: &Manifest) -> Result<Option<BoxError>, BoxError> {
         self.catalog.write().types = m.types.clone();
         let older = m.version.is_empty();
         self.older_folder.store(older, Ordering::SeqCst);
@@ -818,7 +1051,7 @@ impl Engine {
         self.plan_recount(m);
 
         if m.kv.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
 
         let path = filepath::join(&self.dir_path(), os_name(&m.kv));
@@ -851,6 +1084,7 @@ impl Engine {
                     )
                 })
                 .collect(),
+            m.segment,
         )
     }
 
@@ -918,8 +1152,7 @@ impl Engine {
         let start = Instant::now();
         let current = self.pages.current_segment();
         let no_moves = self.moves.lock_first();
-        let pos = self.journal().position();
-        let lsn = self.journal().next_lsn().wrapping_sub(1);
+        let (pos, lsn, logged) = self.journal().mark();
         let last = self.last_checkpoint();
         if !force && pos == last.pos && last.at.is_some() {
             return Ok(());
@@ -967,6 +1200,10 @@ impl Engine {
                 "cannot flush the log before a checkpoint: ",
                 err,
             ));
+        }
+
+        if let Err(err) = self.journal().keep_unloaded_before(pos.segment) {
+            return Err(errors::wrap("cannot write the checkpoint: ", err));
         }
 
         let mut m = Manifest {
@@ -1135,6 +1372,7 @@ impl Engine {
         self.ck_state.store(Some(Arc::new(CheckpointState {
             pos,
             at: Some(Instant::now()),
+            logged,
         })));
         self.stats.checkpoints.fetch_add(1, Ordering::SeqCst);
         self.ahead_stopped.store(false, Ordering::SeqCst);
@@ -1153,7 +1391,7 @@ impl Engine {
         }
         let manifest_ms = log::since(step);
         let step = Instant::now();
-        if exact {
+        if exact && self.opts.accept_loss.is_none() {
             self.retire_dead_segments(retain, &live);
         }
         let mut cleaning = Cleaning::default();

@@ -3,7 +3,7 @@ use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::ExitStatusExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,6 +24,10 @@ use super::cmd::{
 };
 use super::repair_pages::{check_pages, pages_let_the_server_start};
 
+mod accept_loss;
+
+pub use accept_loss::accept_loss;
+
 pub type Sink = Arc<dyn Fn(&[u8]) + Send + Sync>;
 
 const CHECK_WORKER_ENV: &str = "ELYSIANDB_REPAIR_LOG_CHECK";
@@ -40,13 +44,14 @@ pub const EXIT_REFUSED: i32 = 4;
 
 fn usage() -> String {
     format!(
-        "usage: elysiandb {REPAIR_LOG_COMMAND} --check | --lsn <first>-<last> [--lsn <first>-<last> ...]\n"
+        "usage: elysiandb {REPAIR_LOG_COMMAND} --check | --lsn <first>-<last> [--lsn <first>-<last> ...] | --accept-loss\n"
     )
 }
 
 enum Request {
     Check,
     Skip(Vec<(u64, u64)>),
+    Accept,
 }
 
 fn parse_range(text: &[u8]) -> Option<(u64, u64)> {
@@ -64,6 +69,9 @@ fn parse_range(text: &[u8]) -> Option<(u64, u64)> {
 fn parse_request<S: AsRef<[u8]>>(args: &[S]) -> Option<Request> {
     if args.len() == 1 && args[0].as_ref() == b"--check" {
         return Some(Request::Check);
+    }
+    if args.len() == 1 && args[0].as_ref() == b"--accept-loss" {
+        return Some(Request::Accept);
     }
 
     let mut ranges = BTreeSet::new();
@@ -107,7 +115,7 @@ pub fn run_repair_log<S: AsRef<[u8]>>(args: &[S]) -> i32 {
 
     match request {
         Request::Check => start_check(),
-        Request::Skip(ranges) => {
+        request => {
             let Some(cfg) = globals::config() else {
                 printf("The configuration is not set.\n");
                 return EXIT_ERROR;
@@ -115,7 +123,10 @@ pub fn run_repair_log<S: AsRef<[u8]>>(args: &[S]) -> i32 {
             boot::apply_memory_limit();
             let opts = storage::options(&cfg, storage::MODE_SERVER);
             let out: Sink = Arc::new(|b: &[u8]| printf(b));
-            with_stdin(|input| skip_batches(opts, &ranges, input, out))
+            with_stdin(|input| match request {
+                Request::Skip(ranges) => skip_batches(opts, &ranges, input, out),
+                _ => accept_loss(opts, input, out),
+            })
         }
     }
 }
@@ -282,6 +293,7 @@ struct Seen {
     targets: Vec<Target>,
     partial: Option<((u64, u64), (u64, u64))>,
     kept: Vec<SkippedBatch>,
+    recovered: Vec<(BatchAt, (u64, u64))>,
     previous_checkpoint: bool,
     watches: BTreeMap<Vec<u8>, Watch>,
     conflict: Option<Conflict>,
@@ -430,6 +442,12 @@ fn dry_replay(
     let ranges = ranges.to_vec();
     opts.on_replay_batch = Some(Arc::new(move |event: ReplayEvent<'_>| {
         match event {
+            ReplayEvent::Recovering { at, lsns } => {
+                if ranges.contains(&lsns) {
+                    return ReplayStep::Skip;
+                }
+                hook_seen.lock().recovered.push((*at, lsns));
+            }
             ReplayEvent::Batch { at, recs } => {
                 let range = lsn_range(recs);
                 if ranges.contains(&range) {
@@ -514,11 +532,7 @@ fn refusal(r: &DryReplay, out: &Sink) -> Option<i32> {
     if let Err(err) = &r.opened
         && ariane::is_error(err.as_ref(), ariane::Error::Locked)
     {
-        out(format!(
-            "{RED}The data folder is used by another ElysianDB process ({}); stop it first.{RESET}\n",
-            r.folder.display()
-        )
-        .as_bytes());
+        out(format!("{}\n", locked_line(&r.folder)).as_bytes());
         return Some(EXIT_LOCKED);
     }
 
@@ -531,6 +545,31 @@ fn refusal(r: &DryReplay, out: &Sink) -> Option<i32> {
     }
 
     None
+}
+
+fn locked_line(folder: &Path) -> String {
+    format!(
+        "{RED}The data folder is used by another ElysianDB process ({}); stop it first.{RESET}",
+        folder.display()
+    )
+}
+
+fn caused_by<T: std::error::Error + 'static>(err: &BoxError) -> Option<&T> {
+    let mut next: Option<&(dyn std::error::Error + 'static)> = Some(err.as_ref());
+    while let Some(cause) = next {
+        if let Some(found) = cause.downcast_ref::<T>() {
+            return Some(found);
+        }
+        next = cause.source();
+    }
+
+    None
+}
+
+fn log_incomplete(opened: &Result<Arc<Engine>, BoxError>) -> bool {
+    opened
+        .as_ref()
+        .is_err_and(|err| caused_by::<journal::LogIncomplete>(err).is_some())
 }
 
 fn failure_line(f: &Failure) -> String {
@@ -560,6 +599,13 @@ fn report_check(r: &DryReplay, out: &Sink) -> i32 {
         return code;
     }
 
+    if let Err(err) = &r.opened
+        && log_incomplete(&r.opened)
+    {
+        out(format!("{RED}{err}{RESET}\n").as_bytes());
+        return EXIT_ERROR;
+    }
+
     if let Some(f) = &r.seen.failure {
         out(format!("Batch {}", failure_line(f)).as_bytes());
         out(skip_hint(f.first, f.last).as_bytes());
@@ -577,19 +623,82 @@ fn report_check(r: &DryReplay, out: &Sink) -> i32 {
     };
 
     if r.seen.previous_checkpoint {
-        out(b"The last checkpoint cannot be read: the start replays the log from the previous one.\n");
+        out(b"The last checkpoint is missing or damaged: the start replays the log from the previous one.\n");
     }
-    out(format!(
-        "The log replays cleanly: {} batches, {} records, last lsn {}.\n",
-        stats.batches, stats.records, stats.last_lsn
-    )
-    .as_bytes());
+    let unreadable = r
+        .opened
+        .as_ref()
+        .map(|e| e.unreadable_keys())
+        .unwrap_or_default();
+    let damaged = !stats.set_aside.is_empty() || !stats.damaged.is_empty();
+    if damaged {
+        out(format!(
+            "The log is damaged: {} batches, {} records can be replayed, up to lsn {}, and the writes after the damage cannot. Nothing was changed, see the documentation.\n",
+            stats.batches, stats.records, stats.last_lsn
+        )
+        .as_bytes());
+    } else if stats.unloaded.is_empty() && stats.missing_before.is_none() && unreadable.is_empty() {
+        out(format!(
+            "The log replays cleanly: {} batches, {} records, last lsn {}.\n",
+            stats.batches, stats.records, stats.last_lsn
+        )
+        .as_bytes());
+    }
+    if let Some(text) = &stats.missing_before {
+        out(format!("{text}\n").as_bytes());
+    }
+    if !unreadable.is_empty() {
+        out(format!("{}\n", unreadable.checked()).as_bytes());
+    }
+    for (at, (first, last)) in &r.seen.recovered {
+        out(format!(
+            "Batch lsn {first} to {last} (segment {}, offset {}) will be recovered at each start until a checkpoint passes it.\n",
+            at.segment, at.offset
+        )
+        .as_bytes());
+    }
     if !r.seen.kept.is_empty() {
         out(format!(
             "{} batches of the log are skipped as recorded by an earlier repair.\n",
             r.seen.kept.len()
         )
         .as_bytes());
+    }
+    for repair in &stats.headers {
+        let beyond = if repair.damaged {
+            " The file is also damaged further on: some documents or keys stored in it may be unreadable."
+        } else {
+            ""
+        };
+        out(format!(
+            "The header of segment {} is damaged: the next start writes it again, since the content of the file matches this segment.{beyond}\n",
+            repair.segment
+        )
+        .as_bytes());
+    }
+    for segment in &stats.unloaded {
+        out(format!(
+            "Segment {segment}: the start of this file is empty while data follows. The next start keeps the file but does not load it, and new writes go to a new segment. Confirmed writes may be missing: documents, keys, accounts and access rights may be missing or back to an earlier state. Keep a copy of the data folder before you start.\n"
+        )
+        .as_bytes());
+    }
+    if !stats.unloaded.is_empty() && !stats.set_aside.is_empty() {
+        let names: Vec<String> = stats
+            .set_aside
+            .iter()
+            .map(|&id| journal::segment_name(id))
+            .collect();
+        out(format!(
+            "Log files the next start sets aside and does not replay: {}\n",
+            names.join(", ")
+        )
+        .as_bytes());
+    }
+    if damaged || !stats.unloaded.is_empty() {
+        out(b"Keep the .damaged files until two checkpoints have succeeded after new writes.\n");
+    }
+    if damaged {
+        return EXIT_ERROR;
     }
     if stats.truncated > 0 {
         out(format!(
@@ -598,8 +707,10 @@ fn report_check(r: &DryReplay, out: &Sink) -> i32 {
         )
         .as_bytes());
     }
-    if !stats.set_aside.is_empty() || !stats.damaged.is_empty() {
-        out(b"The log is damaged before its end: the next start replays nothing after the damage and sets the rest aside.\n");
+
+    let lost = !stats.unloaded.is_empty() || stats.missing_before.is_some();
+    if lost || stats.headers.iter().any(|repair| repair.damaged) {
+        return EXIT_ERROR;
     }
 
     let readable = match &r.opened {
@@ -609,7 +720,11 @@ fn report_check(r: &DryReplay, out: &Sink) -> i32 {
     if wrote_while_reading_pages(r, out) {
         return EXIT_ERROR;
     }
-    if readable { EXIT_DONE } else { EXIT_ERROR }
+    if readable && unreadable.is_empty() {
+        EXIT_DONE
+    } else {
+        EXIT_ERROR
+    }
 }
 
 fn wrote_while_reading_pages(r: &DryReplay, out: &Sink) -> bool {
@@ -632,6 +747,8 @@ pub fn skip_batches(
 ) -> i32 {
     let base: Arc<dyn Fs> = durable::or(opts.fs.clone());
     let log_dir = filepath::join(&opts.folder, LOG_FOLDER);
+    let mut opts = opts;
+    opts.accept_loss = Some(journal::Accept::Find);
 
     out(b"Replaying the log without the batches to skip, then reading every data page, without writing to the data folder. This can take time on a large folder.\n");
     let r = dry_replay(opts, &out, ranges, false);
@@ -646,7 +763,7 @@ fn decide_and_write(
     input: &mut dyn Read,
     out: &Sink,
     base: &dyn Fs,
-    log_dir: &std::path::Path,
+    log_dir: &Path,
 ) -> i32 {
     if let Some(code) = refusal(r, out) {
         return code;
@@ -654,7 +771,7 @@ fn decide_and_write(
 
     if r.seen.previous_checkpoint {
         out(format!(
-            "{RED}The last checkpoint cannot be read and the replay starts from the previous one; batches are not skipped in this state. Restore a backup instead.{RESET}\n"
+            "{RED}The last checkpoint is missing or damaged and the replay starts from the previous one; batches are not skipped in this state. Restore a backup instead.{RESET}\n"
         )
         .as_bytes());
         return EXIT_REFUSED;
@@ -668,7 +785,9 @@ fn decide_and_write(
         return EXIT_REFUSED;
     }
 
-    if let Some(f) = &r.seen.failure {
+    if let Some(f) = &r.seen.failure
+        && !log_incomplete(&r.opened)
+    {
         out(format!(
             "{RED}Even without the batches to skip, batch {}",
             failure_line(f)
@@ -745,6 +864,10 @@ fn decide_and_write(
         return EXIT_REFUSED;
     }
 
+    let lost = r.seen.stats.as_ref().is_some_and(|s| s.found.is_some());
+    if lost {
+        out(b"The log is also incomplete: even without these batches, the server will refuse to start.\n");
+    }
     let mut answers = BufReader::new(input);
     for t in &targets {
         let b = &t.batch;
@@ -806,7 +929,11 @@ fn decide_and_write(
         )
         .as_bytes());
     }
-    out(b"The next start replays the rest of the log.\n");
+    if lost {
+        out(b"The log is still incomplete, and the server will refuse to start. Next, run `elysiandb repair-log --accept-loss`.\n");
+    } else {
+        out(b"The next start replays the rest of the log.\n");
+    }
 
     EXIT_DONE
 }

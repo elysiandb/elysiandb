@@ -3,7 +3,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::durable::{self, Fs, Manifests, OS, filepath};
+use crate::durable::manifest::{Scanned, Unscanned};
+use crate::durable::{self, Fs, FsError, OS, filepath};
 use crate::gocompat::errors::{self, BoxError};
 use crate::gocompat::json;
 use crate::gocompat::strconv::quote;
@@ -45,31 +46,49 @@ fn lossy(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
 
+pub(crate) fn legacy_found(
+    dir: &Path,
+    scanned: &Result<Scanned, Unscanned>,
+) -> Result<bool, BoxError> {
+    match legacy::present(dir) {
+        Ok(found) => Ok(found),
+        Err(err) if scanned.as_ref().is_ok_and(|s| s.stored.is_empty()) => {
+            Err(unreadable_legacy(&err))
+        }
+        Err(_) => Ok(!legacy::files_in(dir).is_empty()),
+    }
+}
+
+fn unreadable_legacy(err: &FsError) -> BoxError {
+    errors::new(format!(
+        "cannot read {}: {}. {}{} This file may hold ElysianDB 0.2.4 data: do not delete it.",
+        err.path().unwrap_or(Path::new("")).display(),
+        err.io_error(),
+        journal::UNCHANGED,
+        journal::journal::REFUSAL_END,
+    ))
+}
+
 pub(crate) fn migrate_if_needed(
     opts: &Options,
-    manifests: &Manifests,
+    legacy_found: bool,
+    scanned: &Result<Scanned, Unscanned>,
 ) -> Result<Option<MigrationReport>, BoxError> {
     let dir = &opts.folder;
-    let stored = manifests.stored()?;
+    match scanned {
+        Ok(s) if s.stored.is_empty() => {}
+        Ok(_) => {
+            move_legacy_files(dir);
+            return Ok(None);
+        }
+        Err(_) => return Ok(None),
+    }
 
-    if !stored.is_empty() {
-        move_legacy_files(dir);
+    if !legacy_found {
         return Ok(None);
     }
 
-    if !legacy::present(dir) {
-        return Ok(None);
-    }
-
-    let files = durable::or(opts.fs.clone());
     let start = Instant::now();
-    remove_tree(&*files, &filepath::join(dir, LOG_FOLDER))?;
-    remove_tree(&*files, &filepath::join(dir, durable::PAGES_FOLDER))?;
-    let tmp = filepath::join(dir, MIGRATION_FOLDER);
-    remove_tree(&*files, &tmp)?;
-
-    check_free_space(dir)?;
-
     let bytes = legacy_bytes(dir);
     ENGINE_LOG.info(
         "migrating a 0.2.4 data folder, the first start takes longer",
@@ -82,12 +101,20 @@ pub(crate) fn migrate_if_needed(
     let data = match legacy::read(dir, opts.legacy_recovery, SystemTime::now()) {
         Ok(d) => d,
         Err(err) => {
-            return Err(errors::wrap(
-                "cannot read the 0.2.4 data files: ",
-                Box::new(err),
-            ));
+            return Err(match err.fs_error() {
+                Some(e) => unreadable_legacy(e),
+                None => errors::wrap("cannot read the 0.2.4 data files: ", Box::new(err)),
+            });
         }
     };
+
+    let files = durable::or(opts.fs.clone());
+    remove_tree(&*files, &filepath::join(dir, LOG_FOLDER))?;
+    remove_tree(&*files, &filepath::join(dir, durable::PAGES_FOLDER))?;
+    let tmp = filepath::join(dir, MIGRATION_FOLDER);
+    remove_tree(&*files, &tmp)?;
+
+    check_free_space(dir)?;
 
     let mut attempt = 0u32;
     let mut report = loop {
@@ -270,6 +297,7 @@ fn nested_options(dir: &Path, shards: i64, files: Option<Arc<dyn Fs>>) -> Option
         durability: journal::Mode::Write,
         fs: files,
         unlimited_references: true,
+        in_migration: true,
         ..Options::default()
     }
 }

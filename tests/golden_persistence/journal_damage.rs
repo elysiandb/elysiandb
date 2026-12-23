@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use elysiandb::durable::filepath;
 use elysiandb::journal::{self, Position};
 
@@ -9,6 +11,42 @@ fn u32s(v: &[elysiandb::gocompat::json::Value]) -> Vec<u32> {
     v.iter()
         .map(|x| x.as_u64().expect("an unsigned integer") as u32)
         .collect()
+}
+
+fn options() -> journal::Options {
+    journal::Options {
+        mode: journal::Mode::Sync,
+        segment_size: 4096,
+        ..journal::Options::default()
+    }
+}
+
+fn refuses_another_number(before: &Path) {
+    let tmp = TempDir::new();
+    let dir = filepath::join(tmp.path(), "log");
+    copy_tree(before, &dir);
+
+    let j = journal::open(&dir, options()).unwrap_or_else(|e| panic!("{e}"));
+    let from = Position {
+        segment: 1,
+        offset: 0,
+    };
+    let Err(err) = j.replay(from, |_| Ok(())) else {
+        panic!("a segment that carries another number was replayed");
+    };
+    let refused = err
+        .downcast_ref::<journal::LogIncomplete>()
+        .unwrap_or_else(|| panic!("{err}"));
+    assert_eq!(
+        refused.losses,
+        [journal::Loss::Header {
+            segment: 2,
+            carried: Some(99),
+        }]
+    );
+    j.close().unwrap_or_else(|e| panic!("{e}"));
+
+    assert_same_tree(&dir, before, "wrong-header-id");
 }
 
 #[test]
@@ -38,20 +76,17 @@ fn journal_damage_replays_like_go() {
 
     let mut checked = 0;
     for case in &cases {
+        if case == "wrong-header-id" {
+            refuses_another_number(&root.join(case).join("before"));
+            checked += 1;
+            continue;
+        }
         let stats_doc = common::read_json(&format!("persistence/journal/damage/{case}/stats.json"));
         let tmp = TempDir::new();
         let dir = filepath::join(tmp.path(), "log");
         copy_tree(&root.join(case).join("before"), &dir);
 
-        let j = journal::open(
-            &dir,
-            journal::Options {
-                mode: journal::Mode::Sync,
-                segment_size: 4096,
-                ..journal::Options::default()
-            },
-        )
-        .unwrap_or_else(|e| panic!("{case}: {e}"));
+        let j = journal::open(&dir, options()).unwrap_or_else(|e| panic!("{case}: {e}"));
         let mut applied: Vec<u64> = Vec::new();
         let stats = j
             .replay(

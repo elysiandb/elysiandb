@@ -429,6 +429,7 @@ impl<'a> Draft<'a> {
             bytes,
             old: warm,
         } = prepared;
+        self.reset_after_loss(rec, replay);
         if rec.r#gen != self.r.gen_ {
             return;
         }
@@ -518,7 +519,14 @@ impl<'a> Draft<'a> {
         self.update_indexes(s.seq, old_doc, doc);
     }
 
+    fn reset_after_loss(&mut self, rec: &Record, replay: bool) {
+        if replay && self.e.opts.accept_loss.is_some() && rec.r#gen > self.r.gen_ {
+            self.reset(rec);
+        }
+    }
+
     pub(crate) fn del(&mut self, rec: &Record, warm: Option<Warm>, replay: bool) {
+        self.reset_after_loss(rec, replay);
         if rec.r#gen != self.r.gen_ {
             return;
         }
