@@ -10,7 +10,7 @@ use crate::crypto::{rand, sha256, subtle};
 use crate::durable::FsError;
 use crate::engine;
 use crate::gocompat::json::{self, Decoder};
-use crate::httpd::RequestCtx;
+use crate::httpd::{HEADER_AUTHORIZATION, RequestCtx};
 use crate::json_struct;
 use crate::kv;
 use crate::log::{self, Logger};
@@ -29,6 +29,9 @@ use super::user_auth::{SESSION_COOKIE_NAME, USERNAME_KEY};
 use super::{config, text};
 
 pub const SESSION_TTL: Duration = Duration::from_secs(24 * 3600);
+const SESSION_TOKEN_TTL: Duration = Duration::from_secs(8 * 3600);
+const SESSION_TOKEN_PREFIX: &str = "edbs_";
+const BEARER_SCHEME: &[u8] = b"Bearer";
 const SECURITY_LOG: Logger = log::for_component("security");
 
 json_struct! {
@@ -67,8 +70,48 @@ pub fn current_user_can_manage_user(
     Ok(current_user_is_admin(ctx) || current.username.as_bytes() != username)
 }
 
+pub struct PresentedSession {
+    pub id: Vec<u8>,
+    pub is_token: bool,
+}
+
+fn bearer_session_token(header: &[u8]) -> Option<&[u8]> {
+    let (scheme, rest) = header.split_at_checked(BEARER_SCHEME.len())?;
+    if !scheme.eq_ignore_ascii_case(BEARER_SCHEME) || !rest.starts_with(b" ") {
+        return None;
+    }
+
+    let start = rest.iter().position(|&b| b != b' ')?;
+    let token = &rest[start..];
+
+    token
+        .starts_with(SESSION_TOKEN_PREFIX.as_bytes())
+        .then_some(token)
+}
+
+pub fn presented_session(ctx: &RequestCtx) -> PresentedSession {
+    if let Some(token) = bearer_session_token(ctx.request.header.peek(HEADER_AUTHORIZATION)) {
+        return PresentedSession {
+            id: token.to_vec(),
+            is_token: true,
+        };
+    }
+
+    let cookie = ctx.request.header.cookie(SESSION_COOKIE_NAME);
+    let id = if cookie.starts_with(SESSION_TOKEN_PREFIX.as_bytes()) {
+        Vec::new()
+    } else {
+        cookie.to_vec()
+    };
+
+    PresentedSession {
+        id,
+        is_token: false,
+    }
+}
+
 pub fn current_session(ctx: &RequestCtx) -> Result<Option<Session>, SecurityError> {
-    get_session(ctx.request.header.cookie(SESSION_COOKIE_NAME))
+    get_session(&presented_session(ctx).id)
 }
 
 pub fn current_user_is_admin(ctx: &RequestCtx) -> bool {
@@ -311,12 +354,24 @@ pub fn create_session(
 
     let _guard = SESSIONS_MU.lock();
 
-    add_session(username, role, &user.password, ttl)
+    add_session(username, role, &user.password, ttl, "")
 }
 
 pub fn create_verified_session(
     verified: &BasicHashedUser,
     ttl: Duration,
+) -> Result<Option<Session>, SecurityError> {
+    add_verified_session(verified, ttl, "")
+}
+
+pub fn create_session_token(verified: &BasicHashedUser) -> Result<Option<Session>, SecurityError> {
+    add_verified_session(verified, SESSION_TOKEN_TTL, SESSION_TOKEN_PREFIX)
+}
+
+fn add_verified_session(
+    verified: &BasicHashedUser,
+    ttl: Duration,
+    prefix: &str,
 ) -> Result<Option<Session>, SecurityError> {
     let _guard = SESSIONS_MU.lock();
 
@@ -330,7 +385,14 @@ pub fn create_verified_session(
         return Ok(None);
     }
 
-    add_session(&verified.username, current.role, &verified.password, ttl).map(Some)
+    add_session(
+        &verified.username,
+        current.role,
+        &verified.password,
+        ttl,
+        prefix,
+    )
+    .map(Some)
 }
 
 fn add_session(
@@ -338,6 +400,7 @@ fn add_session(
     role: Role,
     password_hash: &str,
     ttl: Duration,
+    prefix: &str,
 ) -> Result<Session, SecurityError> {
     let mut sf = copy_sessions(&load_sessions()?.file);
 
@@ -350,7 +413,7 @@ fn add_session(
         .filter(|s| is_active(s, now))
         .collect();
 
-    let id = generate_session_id()?;
+    let id = format!("{prefix}{}", generate_session_id()?);
 
     let session = Session {
         token_hash: hash_session_id(id.as_bytes()),

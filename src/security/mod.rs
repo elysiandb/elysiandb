@@ -60,10 +60,10 @@ pub use login_source::{
 };
 pub use requested_host::{RequestedHost, read_host, requested_host};
 pub use session::{
-    SESSION_TTL, Session, SessionsFile, active_session_count, create_session,
+    SESSION_TTL, Session, SessionsFile, active_session_count, create_session, create_session_token,
     create_verified_session, credentials_fingerprint, current_session,
     current_user_can_manage_user, current_user_is_admin, delete_all_sessions, delete_session,
-    delete_user_sessions, get_current_username, get_session, hash_session_id,
+    delete_user_sessions, get_current_username, get_session, hash_session_id, presented_session,
     protect_sessions_file, read_sessions_file,
 };
 pub use session_cookie::{clear_session_cookie, request_is_secure, set_session_cookie};

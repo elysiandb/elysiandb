@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use crate::httpd::{Handler, RequestCtx, STATUS_FORBIDDEN, STATUS_UNAUTHORIZED};
-use crate::security::{self, ROLE_KEY, SESSION_COOKIE_NAME, USERNAME_KEY};
+use crate::security::{self, ROLE_KEY, USERNAME_KEY};
 
 pub fn admin_auth(next: Handler) -> Handler {
     let next = security::mark_authenticated(next);
@@ -36,13 +36,7 @@ pub fn admin_auth(next: Handler) -> Handler {
             return;
         }
 
-        let id = ctx.request.header.cookie(SESSION_COOKIE_NAME).to_vec();
-        if id.is_empty() {
-            ctx.set_status_code(STATUS_UNAUTHORIZED);
-            return;
-        }
-
-        let session = match security::get_session(&id) {
+        let session = match security::current_session(ctx) {
             Ok(Some(session)) => session,
             _ => {
                 ctx.set_status_code(STATUS_UNAUTHORIZED);

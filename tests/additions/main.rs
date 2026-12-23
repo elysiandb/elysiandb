@@ -111,6 +111,7 @@ mod segment_chains;
 mod segment_start;
 mod segment_upkeep;
 mod segments;
+mod session_tokens;
 mod sessions;
 mod sleeping_composite;
 mod smooth_writes;
