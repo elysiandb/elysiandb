@@ -13,6 +13,7 @@ use super::build::{IDLE_SWEEP_INTERVAL, INDEX_IDLE_AFTER};
 use super::engine::{ENGINE_LOG, Engine, WRITE_FAILURES, Wake};
 use super::entity::{Draft, Prepared};
 use super::kv::KvEntry;
+use super::names::inexact;
 
 pub const COMPACTION_INTERVAL: Duration = Duration::from_secs(10);
 pub const COMPACTION_RATIO: f64 = 0.5;
@@ -652,7 +653,9 @@ impl Engine {
                 .iter()
                 .filter(|rec| {
                     r.slot_by_id(&rec.key).is_some_and(|s| {
-                        s.lsn == rec.lsn && rec.r#gen == r.gen_ && s.loc == rec.loc
+                        s.lsn == rec.lsn
+                            && (rec.r#gen == r.gen_ || inexact(name))
+                            && s.loc == rec.loc
                     })
                 })
                 .map(|rec| written_len(rec))
@@ -732,7 +735,7 @@ impl Engine {
                 let Some(s) = r.slot_by_id(&rec.key) else {
                     continue;
                 };
-                if s.lsn != rec.lsn || s.loc != rec.loc || rec.r#gen != r.gen_ {
+                if s.lsn != rec.lsn || s.loc != rec.loc || (rec.r#gen != r.gen_ && !inexact(name)) {
                     continue;
                 }
                 if self.postponed(&rec.key) {

@@ -77,6 +77,10 @@ impl Manifests {
         })
     }
 
+    pub(crate) fn last(&self) -> Option<&[u8]> {
+        self.last.as_deref()
+    }
+
     pub fn adopt(&mut self, data: &[u8]) {
         self.last = if data.is_empty() {
             None

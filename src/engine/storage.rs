@@ -22,7 +22,5 @@ pub fn validate_import<T: ImportItem>(data: &BTreeMap<Vec<u8>, Vec<T>>) -> Vec<I
 }
 
 pub fn wipe_all() -> Result<(), BoxError> {
-    storage::clear_all();
-
-    Ok(())
+    storage::clear_all()
 }

@@ -24,6 +24,7 @@ pub mod hook;
 mod import;
 mod list;
 mod migrate;
+mod name_guard;
 pub mod pre_read;
 mod put_schema;
 pub mod query;
@@ -57,6 +58,9 @@ pub use guard::{
 pub use import::{PARTIAL_IMPORT_KEY, PARTIAL_IMPORT_MESSAGE, import_controller};
 pub use list::{list_controller, parse_filter_param, parse_sort_param};
 pub use migrate::migrate_controller;
+pub use name_guard::{
+    reject_invalid_entity_name, reject_new_invalid_entity_name, reject_new_invalid_key,
+};
 pub use put_schema::put_schema_controller;
 pub use query::{
     FilterError, QueryPayload, decode_query_payload, filter_value_to_string, parse_filter_node,

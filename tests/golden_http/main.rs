@@ -572,40 +572,29 @@ fn test_import_with_a_null_document_imports_nothing() {
 }
 
 #[test]
-fn test_raw_entity_names_reach_the_wire_like_go() {
+fn test_raw_entity_names_are_refused_on_the_wire() {
     let fields = r#"{"fields":{"t":{"type":"string"}}}"#;
     let requests = [
         request("POST", b"/api/\xfe/create", fields),
-        request("POST", b"/api/\xfe/create", fields),
+        request("POST", b"/api/\xfe", r#"{"t":"x"}"#),
         request("PUT", b"/api/\xfe/schema", fields),
-        request("GET", b"/api/entity/types/name", ""),
-        request("POST", b"/api/\xfe/migrate", r#"[{"set":{"x":1}}]"#),
         request("POST", b"/api/\xfd/migrate", r#"[{"set":{"x":1}}]"#),
+        request("DELETE", b"/api/\xfe", ""),
+        request("GET", b"/api/entity/types/name", ""),
     ];
     let refs: Vec<&[u8]> = requests.iter().map(Vec::as_slice).collect();
     let replies = routed::send_raw("off", &refs);
 
-    let schema = r#"{"_manual":true,"fields":{"t":{"name":"t","required":false,"type":"string"}},"id":"\ufffd"}"#;
-    assert_eq!(status_line(&replies[0]), "HTTP/1.1 200 OK");
-    assert_eq!(String::from_utf8_lossy(&body_of(&replies[0])), schema);
-
-    assert_eq!(status_line(&replies[1]), "HTTP/1.1 400 Bad Request");
-    assert_eq!(body_of(&replies[1]), b"entity type '\xfe' already exists");
-
-    assert_eq!(status_line(&replies[2]), "HTTP/1.1 200 OK");
-    assert_eq!(String::from_utf8_lossy(&body_of(&replies[2])), schema);
+    for reply in &replies[..5] {
+        assert_eq!(status_line(reply), "HTTP/1.1 400 Bad Request");
+        assert_eq!(
+            String::from_utf8_lossy(&body_of(reply)),
+            r#"{"error":"invalid entity name: it must be valid UTF-8"}"#
+        );
+    }
 
     assert_eq!(
-        String::from_utf8_lossy(&body_of(&replies[3])),
-        r#"{"entities":["\ufffd"]}"#
-    );
-
-    assert_eq!(
-        body_of(&replies[4]),
-        b"{\"message\" : \"Entity '\xfe' migrated successfully.\"}"
-    );
-    assert_eq!(
-        body_of(&replies[5]),
-        b"{\"error\" : \"Entity '\xfd' does not exist.\"}"
+        String::from_utf8_lossy(&body_of(&replies[5])),
+        r#"{"entities":[]}"#
     );
 }

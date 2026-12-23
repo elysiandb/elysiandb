@@ -117,7 +117,75 @@ fn test_an_empty_entity_with_a_manual_schema_does_not_stop_the_backup() {
     let _ = storage::close();
 }
 
-fn request(method: &str, path: impl AsRef<[u8]>, body: &str) -> u16 {
+#[test]
+fn test_an_emptied_entity_with_an_inferred_schema_does_not_stop_the_backup() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let data = dir.path().join("data");
+    start(&data);
+    let mut d = Map::from([
+        ("id".to_string(), Value::String("d1".to_string())),
+        ("title".to_string(), Value::String("a".to_string())),
+    ]);
+    assert!(api::write_entity(NAME, &mut d).is_empty());
+    assert_eq!(request("DELETE", b"/api/a\xffb/d1", ""), 204);
+    storage::checkpoint().unwrap_or_else(|err| panic!("the checkpoint failed: {err}"));
+    start(&data);
+    let schema = api::get_entity_schema(NAME);
+    assert!(schema.is_some_and(|s| !s.contains_key("_manual")));
+    let captured = Captured::default();
+    elysiandb::log::set_output(Some(Box::new(captured.clone())), false);
+
+    let written = backup::write_file(&out(dir.path()), Time::now());
+
+    elysiandb::log::set_output(None, false);
+    let (_, manifest) = written.unwrap_or_else(|err| panic!("the backup failed: {err}"));
+    assert_eq!(manifest.format_version, 1);
+    assert!(manifest.schemas.is_empty());
+    assert!(manifest.entities.is_empty());
+    let text = String::from_utf8_lossy(&captured.0.lock().unwrap_or_else(|err| err.into_inner()))
+        .into_owned();
+    assert!(text.contains("it is left out of the archive"), "{text}");
+    assert!(text.contains(r"a\\xffb"), "{text}");
+    let _ = storage::close();
+}
+
+#[test]
+fn test_an_entity_with_an_unreadable_document_still_fails_the_backup() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let data = dir.path().join("data");
+    start(&data);
+    let mut d = Map::from([
+        ("id".to_string(), Value::String("d1".to_string())),
+        ("title".to_string(), Value::String("a".to_string())),
+    ]);
+    assert!(api::write_entity(NAME, &mut d).is_empty());
+    storage::engine()
+        .expect("the storage engine is not open")
+        .update(|tx| tx.put_bytes(NAME, b"d1", b"{broken".to_vec(), None))
+        .unwrap_or_else(|err| panic!("the write failed: {err}"));
+    storage::checkpoint().unwrap_or_else(|err| panic!("the checkpoint failed: {err}"));
+    start(&data);
+    let schema = api::get_entity_schema(NAME);
+    assert!(schema.is_some_and(|s| !s.contains_key("_manual")));
+    assert!(api::read_entity_by_id(NAME, b"d1").is_none());
+    let out = out(dir.path());
+
+    let text = match backup::write_file(&out, Time::now()) {
+        Ok(_) => panic!("the backup succeeded"),
+        Err(err) => err.to_string(),
+    };
+
+    assert_eq!(
+        text,
+        r#"entity names that are not valid UTF-8: 1 ("a\xffb")"#
+    );
+    assert_eq!(std::fs::read_dir(&out).map(Iterator::count).ok(), Some(0));
+    let _ = storage::close();
+}
+
+fn answered(method: &str, path: impl AsRef<[u8]>, body: &str) -> (u16, Vec<u8>) {
     let handler = elysiandb::boot::new_http_handler(elysiandb::boot::new_router());
     let mut req = elysiandb::httpd::Request::new();
     req.header.set_method(method);
@@ -127,7 +195,11 @@ fn request(method: &str, path: impl AsRef<[u8]>, body: &str) -> u16 {
     let mut ctx = elysiandb::httpd::RequestCtx::new();
     ctx.init(&req, None);
     handler(&mut ctx);
-    ctx.response.status_code()
+    (ctx.response.status_code(), ctx.response.body().to_vec())
+}
+
+fn request(method: &str, path: impl AsRef<[u8]>, body: &str) -> u16 {
+    answered(method, path, body).0
 }
 
 #[test]
@@ -135,7 +207,8 @@ fn test_the_documents_of_an_unwritable_entity_are_deleted_by_the_raw_name() {
     let _serial = crate::serial();
     let dir = TempDir::new();
     start(&dir.path().join("data"));
-    assert_eq!(request("POST", b"/api/a\xffb", r#"{"id":"d1"}"#), 200);
+    let mut d = Map::from([("id".to_string(), Value::String("d1".to_string()))]);
+    assert!(api::write_entity(NAME, &mut d).is_empty());
     let out = out(dir.path());
     assert!(backup::write_file(&out, Time::now()).is_err());
 
@@ -261,5 +334,109 @@ fn test_the_schema_of_an_unwritable_name_is_never_listed_twice() {
     start(&dir.path().join("target"));
     let file = path.to_string_lossy().into_owned();
     cmd::run_restore(&[file.as_str()], &mut &b"yes\n"[..]).unwrap_or_else(|err| panic!("{err}"));
+    let _ = storage::close();
+}
+
+#[derive(Clone, Default)]
+struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn test_a_download_answers_an_error_before_any_data() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    start(&dir.path().join("data"));
+    seed();
+    let failed = backup::current_status().failed;
+
+    let (status, body) = answered("GET", "/api/backup", "");
+
+    assert_eq!(status, 500);
+    assert_eq!(body, br#"{"error":"unable to create the backup"}"#);
+    assert_eq!(backup::current_status().failed, failed + 1);
+    let _ = storage::close();
+}
+
+#[test]
+fn test_the_log_gives_the_name_in_octal() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    start(&dir.path().join("data"));
+    seed();
+    let captured = Captured::default();
+    elysiandb::log::set_output(Some(Box::new(captured.clone())), false);
+
+    let prepared = backup::prepare(Time::now());
+
+    elysiandb::log::set_output(None, false);
+    assert!(prepared.is_err());
+    let text = String::from_utf8_lossy(&captured.0.lock().unwrap_or_else(|err| err.into_inner()))
+        .into_owned();
+    assert!(text.contains("copy its documents"), "{text}");
+    assert!(text.contains(r"a\\377b"), "{text}");
+    assert!(
+        !text.contains("a%FF") && !text.contains('\u{fffd}'),
+        "{text}"
+    );
+    let _ = storage::close();
+}
+
+#[test]
+fn test_scheduled_backups_keep_the_previous_archives() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    start(&dir.path().join("data"));
+    seed();
+    let out = out(dir.path());
+    let old = [
+        "elysiandb-backup-20000101T000000Z.tar.gz",
+        "elysiandb-backup-20000102T000000Z.tar.gz",
+    ];
+    for name in old {
+        std::fs::write(out.join(name), b"kept").unwrap_or_else(|err| panic!("cannot write: {err}"));
+    }
+
+    let failures = crate::unreadable_reads::failures_of_a_periodic_backup(&out, 3);
+
+    assert_eq!(failures.len(), 3, "{failures:?}");
+    for name in old {
+        assert_eq!(std::fs::read(out.join(name)).ok(), Some(b"kept".to_vec()));
+    }
+    assert_eq!(std::fs::read_dir(&out).map(Iterator::count).ok(), Some(2));
+
+    assert_eq!(request("DELETE", b"/api/a\xffb", ""), 204);
+    backup::run_periodic(&out.to_string_lossy(), 1);
+    assert_eq!(std::fs::read_dir(&out).map(Iterator::count).ok(), Some(1));
+    let _ = storage::close();
+}
+
+#[test]
+fn test_readable_names_are_always_saved() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    start(&dir.path().join("data"));
+    for name in ["d\u{e9}s", "a\u{fffd}", "a%FF", ""] {
+        let mut d = Map::from([("id".to_string(), Value::String("d1".to_string()))]);
+        assert!(api::write_entity(name.as_bytes(), &mut d).is_empty());
+    }
+
+    assert_eq!(answered("GET", "/api/backup", "").0, 200);
+    let (_, manifest) = backup::write_file(&out(dir.path()), Time::now())
+        .unwrap_or_else(|err| panic!("the backup failed: {err}"));
+
+    assert_eq!(manifest.entities.len(), 4);
     let _ = storage::close();
 }

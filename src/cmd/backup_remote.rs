@@ -261,8 +261,13 @@ impl RemoteBackup {
         if resp.status_code != 200 {
             let mut detail = Vec::new();
             let _ = (&mut resp.body).take(512).read_to_end(&mut detail);
+            let hint = if resp.status_code == 500 {
+                SEE_SERVER_LOG
+            } else {
+                ""
+            };
             return Err(errors::new(format!(
-                "the server answered {}: {}",
+                "the server answered {}: {}{hint}",
                 String::from_utf8_lossy(&resp.status),
                 String::from_utf8_lossy(trim_space(&detail))
             )));

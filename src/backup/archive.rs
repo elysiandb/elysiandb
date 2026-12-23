@@ -111,6 +111,18 @@ impl fmt::Display for UnreadableDocumentsError {
     }
 }
 
+pub(crate) fn octal_name(name: &[u8]) -> String {
+    name.iter()
+        .map(|&b| {
+            if b.is_ascii_alphanumeric() {
+                char::from(b).to_string()
+            } else {
+                format!("\\{b:03o}")
+            }
+        })
+        .collect()
+}
+
 fn named(names: &[String]) -> String {
     let mut text = names
         .iter()
@@ -280,6 +292,68 @@ impl StdError for UnfinishedRestoreError {
         Some(self.err.as_ref())
     }
 }
+
+#[derive(Debug)]
+pub struct RestoreRunningError;
+
+impl fmt::Display for RestoreRunningError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a restore is already running")
+    }
+}
+
+impl StdError for RestoreRunningError {}
+
+#[derive(Debug)]
+pub struct WritesRunningError;
+
+impl fmt::Display for WritesRunningError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("writes are still running, the data was not changed, run the restore again")
+    }
+}
+
+impl StdError for WritesRunningError {}
+
+#[derive(Debug)]
+pub struct UnreadableMarkError {
+    pub err: BoxError,
+}
+
+impl fmt::Display for UnreadableMarkError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "cannot read RESTORING: {}. Nothing was changed. Start again first. If the error stays, check the disk and the permissions of the data folder.",
+            self.err
+        )
+    }
+}
+
+impl StdError for UnreadableMarkError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        Some(self.err.as_ref())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackupRefusedError {
+    RestoreRunning,
+    RestoreUnfinished,
+}
+
+impl fmt::Display for BackupRefusedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            BackupRefusedError::RestoreRunning => "a restore is running",
+            BackupRefusedError::RestoreUnfinished => {
+                "the last restore did not finish, no backup is made until a restore succeeds"
+            }
+        })
+    }
+}
+
+impl StdError for BackupRefusedError {}
 
 pub(super) fn invalid_archive(reason: String) -> BoxError {
     Box::new(ArchiveError {

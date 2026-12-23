@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::error::Error as StdError;
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock, mpsc};
 use std::time::{Duration, Instant};
@@ -341,6 +341,8 @@ pub fn open(mode: OpenMode) -> Result<(), BoxError> {
         CURRENT.store(None);
     }
 
+    super::restoring::follow_mark(Path::new(&current_config().store.folder));
+
     let e = ariane::open(options(&current_config(), mode))?;
 
     CURRENT.store(Some(e.clone()));
@@ -638,17 +640,20 @@ pub fn reset_store() {
     }
 }
 
-pub fn clear_all() {
+pub fn clear_all() -> Result<(), BoxError> {
     let Some(e) = CURRENT.load_full() else {
-        return;
+        return Ok(());
     };
 
-    if let Err(err) = e.update(|tx| {
+    let cleared = e.update(|tx| {
         tx.clear_all();
         Ok(())
-    }) {
-        STORAGE_LOG.error("clear failed", kv!["err" => log::display(&err)]);
+    });
+    if let Err(err) = &cleared {
+        STORAGE_LOG.error("clear failed", kv!["err" => log::display(err)]);
     }
+
+    cleared
 }
 
 pub fn release_indexes() {

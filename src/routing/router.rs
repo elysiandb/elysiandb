@@ -28,7 +28,7 @@ pub fn register_routes(r: &mut Router) {
 
     r.handle("GET", "/kv/mget", version(security::authenticate_admin(h(controller::multi_get_controller))));
     r.handle("GET", "/kv/{key}", version(security::authenticate_admin(h(controller::get_key_controller))));
-    r.handle("PUT", "/kv/{key}", version(security::authenticate_admin(h(controller::put_key_controller))));
+    r.handle("PUT", "/kv/{key}", version(security::authenticate_admin(api::reject_new_invalid_key(h(controller::put_key_controller)))));
     r.handle("DELETE", "/kv/{key}", version(security::authenticate_admin(h(controller::delete_key_controller))));
 
     r.handle("POST", "/save", version(security::authenticate_admin(h(controller::save_controller))));
@@ -45,30 +45,30 @@ pub fn register_routes(r: &mut Router) {
     r.handle("POST", "/api/restore", version(security::authenticate_admin(h(api::restore_controller))));
     r.handle("GET", "/api/{entity}", version(security::authenticate(api::reject_core_entity(h(api::list_controller)))));
     r.handle("POST", "/api/query", version(security::authenticate(h(api::query_controller))));
-    r.handle("POST", "/api/{entity}", version(security::authenticate(api::reject_core_entity(h(api::create_controller)))));
+    r.handle("POST", "/api/{entity}", version(security::authenticate(api::reject_core_entity(api::reject_invalid_entity_name(h(api::create_controller))))));
     r.handle("GET", "/api/{entity}/{id}", version(security::authenticate(api::reject_core_entity(h(api::get_by_id_controller)))));
-    r.handle("PUT", "/api/{entity}/{id}", version(security::authenticate(api::reject_core_entity(h(api::update_by_id_controller)))));
-    r.handle("PUT", "/api/{entity}", version(security::authenticate(api::reject_core_entity(h(api::update_list_controller)))));
-    r.handle("DELETE", "/api/{entity}/{id}", version(security::authenticate(api::reject_core_entity(h(api::delete_by_id_controller)))));
-    r.handle("DELETE", "/api/{entity}", version(security::authenticate(api::reject_core_entity(h(api::destroy_controller)))));
+    r.handle("PUT", "/api/{entity}/{id}", version(security::authenticate(api::reject_core_entity(api::reject_new_invalid_entity_name(h(api::update_by_id_controller))))));
+    r.handle("PUT", "/api/{entity}", version(security::authenticate(api::reject_core_entity(api::reject_new_invalid_entity_name(h(api::update_list_controller))))));
+    r.handle("DELETE", "/api/{entity}/{id}", version(security::authenticate(api::reject_core_entity(api::reject_new_invalid_entity_name(h(api::delete_by_id_controller))))));
+    r.handle("DELETE", "/api/{entity}", version(security::authenticate(api::reject_core_entity(api::reject_new_invalid_entity_name(h(api::destroy_controller))))));
     r.handle("GET", "/api/{entity}/count", version(security::authenticate(api::reject_core_entity(h(api::count_controller)))));
     r.handle("GET", "/api/{entity}/{id}/exists", version(security::authenticate(api::reject_core_entity(h(api::exists_controller)))));
-    r.handle("POST", "/api/{entity}/migrate", version(security::authenticate_admin(api::reject_core_entity(h(api::migrate_controller)))));
+    r.handle("POST", "/api/{entity}/migrate", version(security::authenticate_admin(api::reject_core_entity(api::reject_new_invalid_entity_name(h(api::migrate_controller))))));
 
     r.handle("GET", "/api/entity/types", version(security::authenticate(h(api::get_entity_types_controller))));
     r.handle("GET", "/api/entity/types/name", version(security::authenticate(h(api::get_entity_types_names_controller))));
 
     if cfg.api.schema.enabled {
-        r.handle("POST", "/api/{entity}/create", version(security::authenticate_admin(api::reject_core_entity(h(api::create_type_controller)))));
+        r.handle("POST", "/api/{entity}/create", version(security::authenticate_admin(api::reject_core_entity(api::reject_invalid_entity_name(h(api::create_type_controller))))));
         r.handle("GET", "/api/{entity}/schema", version(security::authenticate(api::reject_core_entity(h(api::get_schema_controller)))));
-        r.handle("PUT", "/api/{entity}/schema", version(security::authenticate_admin(api::reject_core_entity(h(api::put_schema_controller)))));
+        r.handle("PUT", "/api/{entity}/schema", version(security::authenticate_admin(api::reject_core_entity(api::reject_new_invalid_entity_name(h(api::put_schema_controller))))));
     }
 
     r.handle("POST", "/api/tx/begin", version(security::authenticate(h(api_transaction::begin_transaction_controller))));
     r.handle("POST", "/api/tx/{txId}/rollback", version(security::authenticate(h(api_transaction::rollback_transaction_controller))));
-    r.handle("POST", "/api/tx/{txId}/entity/{entity}", version(security::authenticate(api::reject_core_entity(h(api_transaction::write_transaction_controller)))));
-    r.handle("PUT", "/api/tx/{txId}/entity/{entity}/{id}", version(security::authenticate(api::reject_core_entity(h(api_transaction::update_transaction_controller)))));
-    r.handle("DELETE", "/api/tx/{txId}/entity/{entity}/{id}", version(security::authenticate(api::reject_core_entity(h(api_transaction::delete_transaction_controller)))));
+    r.handle("POST", "/api/tx/{txId}/entity/{entity}", version(security::authenticate(api::reject_core_entity(api::reject_invalid_entity_name(h(api_transaction::write_transaction_controller))))));
+    r.handle("PUT", "/api/tx/{txId}/entity/{entity}/{id}", version(security::authenticate(api::reject_core_entity(api::reject_new_invalid_entity_name(h(api_transaction::update_transaction_controller))))));
+    r.handle("DELETE", "/api/tx/{txId}/entity/{entity}/{id}", version(security::authenticate(api::reject_core_entity(api::reject_new_invalid_entity_name(h(api_transaction::delete_transaction_controller))))));
     r.handle("POST", "/api/tx/{txId}/commit", version(security::authenticate(h(api_transaction::commit_transaction_controller))));
 
     r.handle("GET", "/config", version(security::authenticate_admin(h(controller::get_config_controller))));
@@ -86,14 +86,14 @@ pub fn register_routes(r: &mut Router) {
 
         r.handle("GET", "/api/acl/{user_name}/{entity}", version(adminui::admin_auth(http_security::selected_account(h(http_acl::get_acl_for_username_and_entity_controller)))));
         r.handle("GET", "/api/acl/{user_name}", version(adminui::admin_auth(http_security::selected_account(h(http_acl::get_all_acl_for_username)))));
-        r.handle("PUT", "/api/acl/{user_name}/{entity}", version(adminui::admin_auth(http_security::selected_account(h(http_acl::update_acl_for_username_and_entity_controller)))));
-        r.handle("PUT", "/api/acl/{user_name}/{entity}/default", version(adminui::admin_auth(http_security::selected_account(h(http_acl::set_default_acl_for_username_and_entity_controller)))));
+        r.handle("PUT", "/api/acl/{user_name}/{entity}", version(adminui::admin_auth(http_security::selected_account(api::reject_invalid_entity_name(h(http_acl::update_acl_for_username_and_entity_controller))))));
+        r.handle("PUT", "/api/acl/{user_name}/{entity}/default", version(adminui::admin_auth(http_security::selected_account(api::reject_invalid_entity_name(h(http_acl::set_default_acl_for_username_and_entity_controller))))));
     }
 
     if cfg.api.hooks.enabled {
         r.handle("GET", "/api/hook/{entity}", version(adminui::admin_auth(h(http_hook::get_hooks_for_entity_controller))));
         r.handle("GET", "/api/hook/id/{id}", version(adminui::admin_auth(h(http_hook::get_hook_by_id_controller))));
-        r.handle("POST", "/api/hook/{entity}", version(adminui::admin_auth(h(http_hook::create_hook_for_entity_controller))));
+        r.handle("POST", "/api/hook/{entity}", version(adminui::admin_auth(api::reject_invalid_entity_name(h(http_hook::create_hook_for_entity_controller)))));
         r.handle("DELETE", "/api/hook/{entity}/{id}", version(adminui::admin_auth(h(http_hook::delete_hook_by_id_controller))));
         r.handle("PUT", "/api/hook/id/{id}", version(adminui::admin_auth(h(http_hook::update_hook_by_id_controller))));
     }

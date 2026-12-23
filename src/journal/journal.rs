@@ -1559,6 +1559,17 @@ impl Journal {
         Ok(f)
     }
 
+    pub(crate) fn read_before(&self, loc: Location, len: usize) -> Option<Vec<u8>> {
+        let from = u64::from(loc.offset).checked_sub(len as u64)?;
+        let path = self.segment_path(loc.segment);
+        let f = self.fs.open_file(&path, OpenFlags::RDONLY, 0o600).ok()?;
+        let mut out = vec![0u8; len];
+        let (read, _) = f.read_at(&mut out, from);
+        let _ = f.close();
+
+        (read == len).then_some(out)
+    }
+
     fn create_segment(&self, path: &Path, id: u32) -> Result<Arc<dyn File>, BoxError> {
         let flags = OpenFlags::RDWR | OpenFlags::CREATE;
         match self.fs.open_file(path, flags | OpenFlags::EXCL, 0o600) {

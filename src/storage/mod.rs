@@ -1,4 +1,5 @@
 mod copy;
+pub mod restoring;
 #[allow(clippy::module_inception)]
 mod storage;
 mod wildcard;

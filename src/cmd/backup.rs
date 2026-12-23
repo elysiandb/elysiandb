@@ -31,30 +31,21 @@ const DISK_ERRORS: &str = "No archive was written. The disk returns read errors.
 
 const READ_STOPPED: &str = "No archive was written. This error does not mean that the document is lost: check the permissions of the data folder and the limit of open files, then run the backup again.";
 
-const NAMES_NOT_WRITTEN: &str = "No archive was written. These names are in the log. Copy the documents you want to keep first, then delete each entity, adding an admin session if the server asks for one. This deletes all its documents. `elysiandb backup --skip-unreadable` writes an incomplete archive without them.";
+const NAMES_NOT_WRITTEN: &str = "No archive was written. An archive cannot hold these entity names. First copy the whole data folder while the server is stopped. Then start the server and stop the writes to these entities. Use an account that may read them, with an admin session if the server asks for one. For each one: read all its pages (add 1000 to `offset` until the answer is `[]`; if a page is too large to be sent, lower `limit` and `offset` steps alike), send each page to a new name with `POST /api/<new name>` (a nested document that is more than a link also changes the linked document: see the documentation first), check that `/count` gives the same number for both, and that it is the number of documents in the `WARN` of the start. The manual schema, the access rules and the hooks are not copied: create them again for the new name. Then delete the old entity: this deletes all its documents. Then run the backup again. `elysiandb backup --skip-unreadable` writes an incomplete archive without them.";
 
 const SHOWN_COMMANDS: usize = 10;
 
-fn delete_command(name: &[u8]) -> Option<String> {
+fn way_out(name: &[u8]) -> Option<String> {
     if name
         .iter()
         .any(|&b| b == b'/' || b == b'?' || b == b'#' || b.is_ascii_control())
     {
         return None;
     }
-    let escaped: String = name
-        .iter()
-        .map(|&b| {
-            if b.is_ascii_alphanumeric() {
-                char::from(b).to_string()
-            } else {
-                format!("\\{b:03o}")
-            }
-        })
-        .collect();
+    let path = format!("/api/$(printf '{}')", archive::octal_name(name));
 
     Some(format!(
-        "curl -X DELETE --request-target \"/api/$(printf '{escaped}')\" \"http://<server>\""
+        "read:   curl --request-target \"{path}?limit=1000&offset=0\" \"http://<server>\"\n    count:  curl --request-target \"{path}/count\" \"http://<server>\"\n    delete: curl -X DELETE --request-target \"{path}\" \"http://<server>\""
     ))
 }
 
@@ -132,10 +123,14 @@ pub fn backup() {
                     printf(format!("{NAMES_NOT_WRITTEN}\n"));
                     let names = &unreadable.raw_entity_names;
                     for name in names.iter().take(SHOWN_COMMANDS) {
-                        let command = delete_command(name).unwrap_or_else(|| {
+                        let commands = way_out(name).unwrap_or_else(|| {
                             "no command is given: a request cannot carry the /, ?, # or control character of this name".to_string()
                         });
-                        printf(format!("  {}\n    {command}\n", quote(name)));
+                        let octal = archive::octal_name(name);
+                        printf(format!(
+                            "  {}, in octal {octal}\n    {commands}\n",
+                            quote(name)
+                        ));
                     }
                     if names.len() > SHOWN_COMMANDS {
                         printf(format!("  and {} more\n", names.len() - SHOWN_COMMANDS));

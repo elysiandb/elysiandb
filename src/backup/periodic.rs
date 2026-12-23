@@ -13,6 +13,7 @@ use crate::sync::{Stop, Ticker, spawn};
 
 use super::archive::{FILE_NAME_EXTENSION, FILE_NAME_PREFIX, INCOMPLETE_SUFFIX};
 use super::create::{Options, write_file_with};
+use super::restore::backup_pass;
 use super::status::{BACKUP_LOG, note_failure};
 
 const DEFAULT_KEPT_BACKUPS: i64 = 7;
@@ -68,7 +69,12 @@ pub fn run_periodic(folder: &str, keep: i64) {
             ..Options::default()
         };
         match write_file_with(path, Time::now().utc(), opts) {
-            Ok((written, _)) => prune_backups(path, keep, &written),
+            Ok((written, _)) => {
+                let Ok(_pass) = backup_pass() else {
+                    return;
+                };
+                prune_backups(path, keep, &written);
+            }
             Err(err) => {
                 let text = err.to_string();
                 BACKUP_LOG.error(

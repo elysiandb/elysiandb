@@ -875,11 +875,14 @@ impl Engine {
             segment: 1,
             offset: 0,
         };
+        let mut damaged_names = false;
         let mut unread = None;
         if let Some(m) = &m {
             self.journal().set_checkpointed_at(&m.created_at);
             if m.format == super::checkpoint::MANIFEST_FORMAT_PAGES {
-                unread = self.restore_pages(m)?;
+                let (exact, renamed) = self.exact_names(m);
+                damaged_names = renamed;
+                unread = self.restore_pages(&exact)?;
 
                 from = Position {
                     segment: m.segment,
@@ -1078,6 +1081,7 @@ impl Engine {
         if let Some(text) = &stats.missing_before {
             ENGINE_LOG.error(text, &[]);
         }
+        self.list_hidden_names(damaged_names);
         if stats.truncated > 0 {
             ENGINE_LOG.warn(
                 "torn batch dropped at the end of the log",
@@ -1477,6 +1481,9 @@ impl Engine {
                     };
 
                     let d = &mut drafts[pos];
+                    if replay {
+                        d.follow_generation(rec);
+                    }
                     match rec.kind {
                         journal::KIND_DOC_PUT | journal::KIND_DOC_MOVE => {
                             d.put(rec, prepared, replay)
