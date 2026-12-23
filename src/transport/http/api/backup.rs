@@ -6,15 +6,22 @@ use crate::durable;
 use crate::gocompat::errors::BoxError;
 use crate::gocompat::time::Time;
 use crate::httpd::{
-    RequestCtx, STATUS_INTERNAL_SERVER_ERROR, STATUS_OK, STATUS_SERVICE_UNAVAILABLE, StreamWriter,
+    Long, RequestCtx, STATUS_INTERNAL_SERVER_ERROR, STATUS_OK, STATUS_SERVICE_UNAVAILABLE,
+    StreamWriter,
 };
 use crate::kv;
 use crate::log;
 use crate::transport::http::observe;
 
+use super::guard::long_refused;
+
 const BACKUP_WRITE_IDLE: Duration = Duration::from_secs(10 * 60);
 
 pub fn backup_controller(ctx: &mut RequestCtx) {
+    if !ctx.long_exchange(Long::Transfer) {
+        return long_refused(ctx);
+    }
+
     let now = Time::now().utc();
     let start = Instant::now();
 

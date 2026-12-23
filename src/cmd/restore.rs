@@ -202,7 +202,7 @@ fn print_missing(skipped: &[EntityManifest], create_admin: bool, admin_stays_mis
         .any(|e| e.name.as_bytes() == USER_ENTITY.as_bytes() && e.documents > admin_only)
     {
         printf(
-            "Some accounts are missing. An account created again with the same name owns the documents stored under that name. If its permissions are missing too, it gets the default permissions of its role.\n",
+            "Some accounts are missing. An account created again with the same name owns the documents stored under that name and gets the default permissions of its role, even if its previous permissions were restored. Set its permissions before you give out its password.\n",
         );
     }
 }

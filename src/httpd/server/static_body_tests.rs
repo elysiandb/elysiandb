@@ -243,8 +243,18 @@ fn test_nothing_stays_counted_when_the_reader_of_a_static_body_leaves() {
 }
 
 #[test]
-fn test_a_static_body_left_unsent_ends_at_the_write_timeout() {
-    let s = Serving::with(ROOM, Duration::from_secs(1));
+fn test_a_static_body_left_unsent_ends_at_the_longer_of_its_two_delays() {
+    let (server, thread) = serving_with(|cfg| {
+        cfg.handler = handler(answer);
+        cfg.max_pending_write_bytes = ROOM;
+        cfg.write_timeout = Duration::from_secs(1);
+        cfg.write_buffer_size = BUFFER;
+        cfg.stall_window = Duration::from_secs(2);
+    });
+    let s = Serving {
+        server,
+        thread: Some(thread),
+    };
     let (st, mut peer) = pair();
     let conn = st.inner.clone();
     let from = Instant::now();
@@ -252,7 +262,7 @@ fn test_a_static_body_left_unsent_ends_at_the_write_timeout() {
     assert_eq!(pending(s.inner()), (0, 1));
 
     s.wait_pending((0, 0));
-    assert!(from.elapsed() >= Duration::from_secs(1));
+    assert!(from.elapsed() >= Duration::from_secs(2));
     assert!(conn.is_closed());
     assert!(read_all(&mut peer).len() < LARGE);
 }
@@ -274,7 +284,9 @@ fn test_a_worker_writes_the_head_and_the_static_body_without_room_to_reserve() {
         let mut seen = false;
         for _ in 0..10 {
             let (st, mut peer) = pair();
+            st.inner.send_whole(true);
             let filler = fill(&st);
+            st.inner.send_whole(false);
             let asked = request(
                 "GET",
                 &format!("/static/{length}"),
@@ -297,6 +309,52 @@ fn test_a_worker_writes_the_head_and_the_static_body_without_room_to_reserve() {
 }
 
 #[test]
+fn test_a_small_answer_waits_when_no_room_and_no_place_are_left() {
+    let s = Serving::with(0, Duration::from_secs(60));
+    let mut places = Vec::new();
+    while let Some(place) = s.inner().take_place(Long::List, None) {
+        places.push(place);
+    }
+    assert!(!places.is_empty());
+    let small = || {
+        let total = s.inner().small_bytes.lock();
+        (total.bytes, total.writes)
+    };
+    let asked = request(
+        "GET",
+        &format!("/copied/{SEND_BLOCK}"),
+        "Connection: close\r\nAuthorization: yes\r\n",
+    );
+    let mut seen = false;
+    for _ in 0..10 {
+        let (st, mut peer) = pair();
+        st.inner.send_whole(true);
+        let filler = fill(&st);
+        st.inner.send_whole(false);
+        s.run(st, &asked);
+        let (bytes, writes) = small();
+        let writing = s.server.path_view().writing;
+        let unchanged = small() == (bytes, writes);
+
+        let all = read_all(&mut peer);
+        assert!(without_date(&all[filler..]) == expected(SEND_BLOCK));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while small() != (0, 0) {
+            assert!(Instant::now() < deadline, "{:?}", small());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        s.wait_pending((0, 0));
+        if bytes > 0 {
+            assert_eq!(writes, 1);
+            assert!(!unchanged || writing == 1, "{writing}");
+            seen = true;
+            break;
+        }
+    }
+    assert!(seen, "the answer never had to wait for the socket");
+}
+
+#[test]
 fn test_a_write_resumes_anywhere_in_the_head_or_the_static_body() {
     let server = Server::new(ServerConfig::new(handler(|_| {})));
     let inner = &server.inner;
@@ -315,6 +373,7 @@ fn test_a_write_resumes_anywhere_in_the_head_or_the_static_body() {
                 write_from: Instant::now(),
             }),
             _hold: inner.reserve(4).expect("room to write"),
+            feed: None,
         });
         inner.flush_pending(st);
         assert_eq!(read_all(&mut peer), &whole[sent..], "{sent}");
