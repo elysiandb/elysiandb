@@ -586,6 +586,7 @@ fn test_bytes_kept_behind_an_answer_are_counted_until_the_end() {
                 write_from: Instant::now(),
             }),
             _hold: inner.reserve(6).expect("room to write"),
+            feed: None,
         });
         if flushed {
             inner.count_received(&mut st);

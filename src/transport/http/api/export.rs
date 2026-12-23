@@ -8,13 +8,15 @@ use crate::api;
 use crate::ariane::{self, Doc, NotAnObject, Snapshot, unlisted_entities};
 use crate::gocompat::errors::BoxError;
 use crate::gocompat::json;
-use crate::httpd::{RequestCtx, STATUS_OK, StreamWriter};
+use crate::httpd::{Long, RequestCtx, STATUS_OK, StreamWriter};
 use crate::kv;
 use crate::log::{self, Logger};
 use crate::schema;
 use crate::security;
 use crate::storage;
 use crate::transport::http::observe;
+
+use super::guard::long_refused;
 
 const API_LOG: Logger = log::for_component("api");
 
@@ -49,6 +51,10 @@ fn stream_export(ctx: &mut RequestCtx) {
         ctx.set_body_string("{}");
         return;
     };
+
+    if !ctx.long_exchange(Long::Transfer) {
+        return long_refused(ctx);
+    }
 
     let held = e.hold_files();
     let (snaps, types) = e.snapshot_with_types();

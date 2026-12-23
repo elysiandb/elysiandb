@@ -63,6 +63,7 @@ fn server(workers: usize, write_timeout: Duration, big: usize) -> (Running, Arc<
     }));
     cfg.workers = workers;
     cfg.write_timeout = write_timeout;
+    cfg.stall_window = write_timeout;
     (Running::start(cfg), served)
 }
 

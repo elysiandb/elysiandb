@@ -11,7 +11,7 @@ use crate::crypto::rand::os_random;
 use crate::globals;
 use crate::gocompat::strconv;
 use crate::httpd::{
-    HEADER_AUTHORIZATION, Handler, METHOD_DELETE, METHOD_GET, METHOD_PUT, RequestCtx,
+    CutLabels, HEADER_AUTHORIZATION, Handler, METHOD_DELETE, METHOD_GET, METHOD_PUT, RequestCtx,
     STATUS_FORBIDDEN, STATUS_INTERNAL_SERVER_ERROR, STATUS_UNAUTHORIZED,
 };
 use crate::httprouter::{self, PanicHandler};
@@ -182,6 +182,14 @@ pub fn route(ctx: &RequestCtx) -> String {
     match ctx.matched_route_path() {
         Some(route) if !route.is_empty() => route.to_string(),
         _ => UNMATCHED_ROUTE.to_string(),
+    }
+}
+
+pub fn cut_labels(ctx: &RequestCtx) -> CutLabels {
+    CutLabels {
+        method: String::from_utf8_lossy(ctx.method()).into_owned(),
+        route: route(ctx),
+        request_id: request_id(ctx),
     }
 }
 

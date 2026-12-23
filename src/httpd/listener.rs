@@ -4,7 +4,11 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, ToSoc
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::time::Duration;
 
-use super::sys::{TCP_KEEPIDLE_OPTION, somaxconn};
+use super::sys::{
+    TCP_KEEPIDLE_OPTION, TCP_NOTSENT_LOWAT_OPTION, TCP_USER_TIMEOUT_OPTION, somaxconn,
+};
+
+const NOTSENT_LOWAT: libc::c_int = 32 << 10;
 
 #[derive(Debug)]
 pub struct ListenError {
@@ -136,6 +140,22 @@ pub(crate) fn configure_accepted(stream: &TcpStream) {
     let _ = setsockopt_int(fd, libc::IPPROTO_TCP, TCP_KEEPIDLE_OPTION, 15);
     let _ = setsockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 15);
     let _ = setsockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 9);
+    let _ = throttle_sends(fd, true);
+}
+
+pub(crate) fn throttle_sends(fd: RawFd, throttled: bool) -> io::Result<()> {
+    let Some(name) = TCP_NOTSENT_LOWAT_OPTION else {
+        return Ok(());
+    };
+    let bytes = if throttled { NOTSENT_LOWAT } else { 0 };
+    setsockopt_int(fd, libc::IPPROTO_TCP, name, bytes)
+}
+
+pub(crate) fn set_stall_window(fd: RawFd, window: Duration) {
+    if let Some(name) = TCP_USER_TIMEOUT_OPTION {
+        let millis = libc::c_int::try_from(window.as_millis()).unwrap_or(libc::c_int::MAX);
+        let _ = setsockopt_int(fd, libc::IPPROTO_TCP, name, millis);
+    }
 }
 
 pub(crate) struct WakePipe {
@@ -205,19 +225,20 @@ pub(crate) enum Wait {
     Woken,
 }
 
-pub(crate) fn wait_readable(
+fn poll_pair(
     fd: RawFd,
-    wake: &WakePipe,
+    events: libc::c_short,
+    other: RawFd,
     timeout: Option<Duration>,
-) -> io::Result<Wait> {
+) -> io::Result<(bool, bool)> {
     let mut fds = [
         libc::pollfd {
             fd,
-            events: libc::POLLIN,
+            events,
             revents: 0,
         },
         libc::pollfd {
-            fd: wake.read_fd(),
+            fd: other,
             events: libc::POLLIN,
             revents: 0,
         },
@@ -235,9 +256,20 @@ pub(crate) fn wait_readable(
             }
             return Err(e);
         }
-        if fds[1].revents != 0 {
-            return Ok(Wait::Woken);
-        }
-        return Ok(Wait::Ready);
+        return Ok((fds[0].revents != 0, fds[1].revents != 0));
     }
+}
+
+pub(crate) fn wait_readable(
+    fd: RawFd,
+    wake: &WakePipe,
+    timeout: Option<Duration>,
+) -> io::Result<Wait> {
+    let (_, woken) = poll_pair(fd, libc::POLLIN, wake.read_fd(), timeout)?;
+    Ok(if woken { Wait::Woken } else { Wait::Ready })
+}
+
+pub(crate) fn wait_writable(fd: RawFd, timeout: Option<Duration>) -> io::Result<bool> {
+    let (ready, _) = poll_pair(fd, libc::POLLOUT, -1, timeout)?;
+    Ok(ready)
 }

@@ -15,7 +15,7 @@ use elysiandb::cmd;
 use elysiandb::configuration::Config;
 use elysiandb::globals;
 use elysiandb::gocompat::json::{Map, Value};
-use elysiandb::httpd::{Handler, Server, ServerConfig, bind_tcp4};
+use elysiandb::httpd::{Handler, Long, RequestCtx, Server, ServerConfig, bind_tcp4};
 use elysiandb::schema::ValidationError;
 use elysiandb::security;
 use elysiandb::storage;
@@ -338,6 +338,46 @@ fn test_every_command_that_opens_the_storage_refuses_after_an_interrupted_restor
         "the remote backup was refused: {text}"
     );
     assert_eq!(names(&folder), vec!["RESTORING".to_string()]);
+}
+
+#[test]
+fn a_refused_remote_backup_fails_and_leaves_no_file() {
+    let dir = TempDir::new();
+    let folder = dir.path().join("data");
+    let config = write_config(dir.path(), &folder, free_port());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("local addr"));
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut conn) = conn else { return };
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && conn.read_exact(&mut byte).is_ok() {
+                head.push(byte[0]);
+            }
+            let _ = conn.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nRetry-After: 1\r\nContent-Length: 23\r\nConnection: close\r\n\r\n{\"error\":\"server busy\"}",
+            );
+        }
+    });
+    let output = dir.path().join("out");
+    std::fs::create_dir_all(&output).expect("output folder");
+
+    let (code, text) = run_binary(
+        &config,
+        &[
+            "backup",
+            "--url",
+            &url,
+            "--output",
+            &output.to_string_lossy(),
+        ],
+    );
+
+    assert_ne!(code, Some(0), "{text}");
+    assert!(text.contains("503"), "{text}");
+    let left = std::fs::read_dir(&output).map(|d| d.count()).unwrap_or(0);
+    assert_eq!(left, 0, "{text}");
 }
 
 fn health(port: u16) -> bool {
@@ -1628,6 +1668,144 @@ fn test_a_restore_sent_during_another_is_refused_even_if_its_body_ends_later() {
     assert!(response.starts_with("HTTP/1.1 409 "), "{response}");
     assert!(response.contains(BUSY), "{response}");
     assert!(has_item("after"), "the second restore replaced the data");
+}
+
+struct Release(Arc<AtomicBool>);
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+fn assert_refusal(answer: &str, status: u16, error: &str, retry_after: Option<u32>) {
+    assert!(
+        answer.starts_with(&format!("HTTP/1.1 {status} ")),
+        "{answer}"
+    );
+    assert!(
+        answer.contains("Content-Type: application/json\r\n"),
+        "{answer}"
+    );
+    assert!(
+        answer.ends_with(&format!(r#"{{"error":"{error}"}}"#)),
+        "{answer}"
+    );
+    match retry_after {
+        Some(delay) => assert!(
+            answer.contains(&format!("\r\nRetry-After: {delay}\r\n")),
+            "{answer}"
+        ),
+        None => assert!(!answer.contains("Retry-After"), "{answer}"),
+    }
+}
+
+#[test]
+fn test_every_request_left_without_a_place_gets_its_own_answer() {
+    let _s = crate::hook::setup_with(|cfg| cfg.api.hooks.enabled = false);
+    many_documents();
+    let (data, folder, _) = archive_then_change();
+
+    let release = Release(Arc::new(AtomicBool::new(false)));
+    let released = release.0.clone();
+    let routes = server_handler();
+    let handler: Handler = Arc::new(move |ctx: &mut RequestCtx| {
+        if ctx.request.header.request_uri() == b"/hold" {
+            assert!(ctx.long_exchange(Long::Transfer), "no place was left");
+            while !released.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            return;
+        }
+        routes(ctx);
+    });
+    let mut cfg = ServerConfig::new(elysiandb::transport::http::api::close_after_unread_body(
+        handler,
+    ));
+    cfg.header_received = Some(elysiandb::transport::http::api::streaming_routes);
+    let listener = bind_tcp4("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let server = Server::new(cfg);
+    let serving = server.clone();
+    let served = thread::spawn(move || serving.serve(listener));
+
+    let send = |request: &str| {
+        let mut conn = TcpStream::connect(addr).expect("connect");
+        conn.set_read_timeout(Some(Duration::from_secs(20)))
+            .expect("read timeout");
+        conn.write_all(request.as_bytes()).expect("request");
+        conn
+    };
+    let holders: Vec<TcpStream> = (0..3)
+        .map(|_| send("GET /hold HTTP/1.1\r\nHost: h\r\n\r\n"))
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while server.long_exchanges().1 < holders.len() {
+        assert!(Instant::now() < deadline, "{:?}", server.long_exchanges());
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let three_requests = || {
+        [
+            "POST /api/restore HTTP/1.1\r\nHost: h\r\nContent-Type: application/gzip\r\nContent-Length: 10\r\n\r\n",
+            "GET /api/backup HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n",
+            "GET /api/export HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n",
+        ]
+        .map(|request| {
+            let mut out = Vec::new();
+            send(request)
+                .read_to_end(&mut out)
+                .expect("the connection was not closed");
+            String::from_utf8_lossy(&out).into_owned()
+        })
+    };
+    let during = |archive: Vec<u8>, gate: PathBuf| {
+        thread::scope(|scope| {
+            let (reached_tx, reached_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let gated = GatedReader {
+                inner: Cursor::new(archive),
+                marker: gate,
+                reached: Some(reached_tx),
+                release: release_rx,
+            };
+            let first = scope.spawn(move || backup::restore(gated).map_err(|e| e.to_string()));
+            reached_rx
+                .recv_timeout(Duration::from_secs(60))
+                .expect("the first restore did not start");
+
+            let answers = three_requests();
+            let _ = release_tx.send(());
+            let first = first.join().expect("the first restore panicked");
+            (answers, first)
+        })
+    };
+
+    let idle = three_requests();
+    let (verifying, rejected) = during(data[..20].to_vec(), folder.clone());
+    let kept = has_item("later");
+    let (replacing, replaced) = during(data.clone(), marker(&folder));
+
+    drop(release);
+    drop(holders);
+    let _ = server.shutdown_with_timeout(Duration::from_secs(5));
+    let _ = served.join();
+
+    for answer in &idle {
+        assert_refusal(answer, 503, "server busy", Some(1));
+    }
+    assert_refusal(&verifying[0], 409, BUSY, None);
+    assert_refusal(&verifying[1], 503, "server busy", Some(1));
+    assert_refusal(&verifying[2], 503, "server busy", Some(1));
+    assert_refusal(&replacing[0], 409, BUSY, None);
+    assert_refusal(&replacing[1], 503, "a restore is running", Some(30));
+    assert_refusal(&replacing[2], 503, "a restore is running", Some(30));
+
+    rejected.expect_err("a cut archive was restored");
+    assert!(kept, "the data changed before the restore replaced it");
+    replaced.unwrap_or_else(|err| panic!("the first restore failed: {err}"));
+    assert!(has_item("archived"));
+    assert!(!has_item("later"), "the data was not replaced");
 }
 
 #[test]

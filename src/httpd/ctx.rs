@@ -11,6 +11,7 @@ use super::header::DEFAULT_CONTENT_TYPE;
 use super::multipart::Form;
 use super::request::{MultipartFormError, Request};
 use super::response::{Response, StreamWriter};
+use super::server::{Long, LongPlace, Pass, PendingHold, ServerInner};
 use super::uri::URI;
 
 pub type HijackHandler = Box<dyn FnOnce(&mut RequestCtx, &mut HijackConn) + Send>;
@@ -43,6 +44,10 @@ pub struct RequestCtx {
     hijack_no_response: bool,
     authenticated: bool,
     admission_refused: bool,
+    server: Option<Arc<ServerInner>>,
+    place: Option<LongPlace>,
+    pass: Option<Pass>,
+    list_hold: Option<PendingHold>,
 }
 
 impl Default for RequestCtx {
@@ -80,6 +85,10 @@ impl RequestCtx {
             hijack_no_response: false,
             authenticated: false,
             admission_refused: false,
+            server: None,
+            place: None,
+            pass: None,
+            list_hold: None,
         }
     }
 
@@ -120,6 +129,53 @@ impl RequestCtx {
         self.hijack_no_response = false;
         self.authenticated = false;
         self.admission_refused = false;
+        self.place = None;
+        self.pass = None;
+        self.list_hold = None;
+    }
+
+    pub(crate) fn set_server_places(&mut self, server: Arc<ServerInner>) {
+        self.server = Some(server);
+    }
+
+    pub(crate) fn set_admission_pass(&mut self, pass: Option<Pass>) {
+        self.pass = pass;
+    }
+
+    pub(crate) fn drop_admission_pass(&mut self) {
+        self.pass = None;
+    }
+
+    pub fn long_exchange(&mut self, long: Long) -> bool {
+        if self.place.is_none()
+            && let Some(server) = &self.server
+        {
+            let pass = match long {
+                Long::List => self.pass.as_mut(),
+                Long::Transfer => None,
+            };
+            self.place = server.take_place(long, pass);
+            return self.place.is_some();
+        }
+
+        true
+    }
+
+    pub(crate) fn park_list(&mut self, size: usize) -> bool {
+        if let Some(server) = &self.server {
+            self.list_hold = server.reserve_list(size);
+            return self.list_hold.is_some();
+        }
+
+        true
+    }
+
+    pub(crate) fn take_list_hold(&mut self) -> Option<PendingHold> {
+        self.list_hold.take()
+    }
+
+    pub fn take_long_place(&mut self) -> Option<LongPlace> {
+        self.place.take()
     }
 
     pub fn refuse_admission(&mut self) {

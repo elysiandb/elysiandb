@@ -3,6 +3,7 @@ use std::io::{self, Read, Write};
 
 use super::bytesconv::LOWER_HEX;
 use super::header::ResponseHeader;
+use super::listed::Listed;
 
 pub type StreamWriterFn = Box<dyn FnOnce(&mut StreamWriter<'_>) + Send>;
 
@@ -11,6 +12,7 @@ const STREAM_CHUNK_SIZE: usize = 4096;
 enum BodyStream {
     Writer(StreamWriterFn),
     Reader(Box<dyn Read + Send>),
+    Listed(Listed),
 }
 
 #[derive(Default)]
@@ -192,6 +194,9 @@ impl Response {
                         out = e.to_string().into_bytes();
                     }
                 }
+                BodyStream::Listed(listed) => {
+                    let _ = listed.write_to(&mut out);
+                }
             }
             self.body = Cow::Owned(out);
         }
@@ -244,6 +249,47 @@ impl Response {
         self.header.set_content_length(-1);
     }
 
+    pub(crate) fn set_listed_body(&mut self, listed: Listed) {
+        self.reset_body();
+        let length = match &listed {
+            Listed::Whole(body) => i64::try_from(body.len()).unwrap_or(i64::MAX),
+            Listed::Parts(_) => -1,
+        };
+        self.body_stream = Some(BodyStream::Listed(listed));
+        self.header.set_content_length(length);
+    }
+
+    pub(crate) fn take_listed(&mut self) -> Option<(Listed, Vec<u8>, Vec<u8>)> {
+        if self.must_skip_body() {
+            return None;
+        }
+        match self.body_stream.take() {
+            Some(BodyStream::Listed(listed)) => {
+                let head = self.header.header().to_vec();
+                let tail = match listed {
+                    Listed::Whole(_) => Vec::new(),
+                    Listed::Parts(_) => {
+                        let mut tail = b"0\r\n".to_vec();
+                        tail.extend_from_slice(&self.header.trailer_header());
+                        tail
+                    }
+                };
+                Some((listed, head, tail))
+            }
+            other => {
+                self.body_stream = other;
+                None
+            }
+        }
+    }
+
+    pub(crate) fn copied_len(&self) -> usize {
+        match &self.body {
+            Cow::Owned(body) if !self.must_skip_body() => body.len(),
+            _ => 0,
+        }
+    }
+
     fn must_skip_body(&self) -> bool {
         let status = self.header.status_code();
         self.skip_body || status == 304 || status == 204 || (100..200).contains(&status)
@@ -286,6 +332,7 @@ impl Response {
             if send_body {
                 let copied = match stream {
                     BodyStream::Reader(mut r) => io::copy(&mut r, w)?,
+                    BodyStream::Listed(listed) => listed.write_to(w)?,
                     BodyStream::Writer(f) => {
                         let mut raw = Vec::new();
                         let mut sw = StreamWriter::new(Sink::Raw(&mut raw));
@@ -314,6 +361,11 @@ impl Response {
                 BodyStream::Writer(f) => {
                     let mut sw = StreamWriter::new(Sink::Chunked(w));
                     f(&mut sw);
+                    sw.finish()?;
+                }
+                BodyStream::Listed(listed) => {
+                    let mut sw = StreamWriter::new(Sink::Chunked(w));
+                    listed.write_to(&mut sw)?;
                     sw.finish()?;
                 }
                 BodyStream::Reader(mut r) => {

@@ -5,20 +5,21 @@ use std::fmt;
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, RawFd};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use super::bufio::BufReader;
 use super::conn::{
-    ConnHandle, ConnInner, ConnWriter, HijackConn, PrefixReader, ReadEnd, TryWriter, Unsent,
-    timeout_error,
+    ConnHandle, ConnInner, ConnWriter, HijackConn, PrefixReader, ReadEnd, SEND_BLOCK, TryWriter,
+    Unsent, timeout_error,
 };
 use super::ctx::{RequestCtx, next_conn_id};
 use super::date::server_date;
 use super::header::{ParseError, RequestHeader};
 use super::intake::{Chunks, Heading, Stage, Verdict, with_scratch};
-use super::listener::{Wait, WakePipe, configure_accepted, wait_readable};
+use super::listed::Feed;
+use super::listener::{Wait, WakePipe, configure_accepted, set_stall_window, wait_readable};
 use super::poller::{Host, Interest, Parked, Poller};
 use super::received::{MAX_RECEIVED_BYTES, Received, ReceivedHold};
 use super::request::{
@@ -26,7 +27,7 @@ use super::request::{
 };
 use super::workers::{Overload, Pool, PoolView, RESERVE_WORKERS, Turn, pool, started_pool};
 use crate::kv;
-use crate::log::{self, Logger, Throttle, for_component};
+use crate::log::{self, Logger, Throttle, ToValue, for_component};
 use crate::metrics::{self, PathTimes};
 use crate::sync::{Condvar, Mutex};
 
@@ -39,6 +40,7 @@ pub const DEFAULT_CONCURRENCY: usize = 256 * 1024;
 pub const MSG_TOO_MANY_CONNECTIONS: &str = "too many connections";
 pub const MSG_SERVER_BUSY: &str = r#"{"error":"server busy"}"#;
 pub const DEFAULT_MAX_PENDING_WRITE_BYTES: usize = 256 << 20;
+const SMALL_ANSWER_ROOM: usize = 64 << 20;
 
 const NEW_CONN_CLOSABLE_AFTER: Duration = Duration::from_secs(5);
 const WORKER_STACK_SIZE: usize = 8 << 20;
@@ -46,7 +48,14 @@ const RECEIVE_FIRST: usize = 4 << 10;
 const RECEIVE_STEP: usize = 16 << 10;
 const RECEIVE_EXACT: usize = 32 << 10;
 const CHUNKED_SLACK: usize = 64 << 10;
+const FEED_PASS: usize = 1 << 20;
 const REFUSAL_WRITE_WINDOW: Duration = Duration::from_secs(1);
+const STALL_WINDOW: Duration = Duration::from_secs(30);
+const TRANSFER_PLACES: usize = 3;
+const PLACES_KEPT_FROM_LISTS: usize = 4;
+const CUT_LOG_INTERVAL: Duration = Duration::from_secs(60);
+const CUT_NOT_READING: &str = "the client stopped reading";
+const CUT_NO_PLACE: &str = "too many long responses";
 const ACCEPT_RETRY_MIN: Duration = Duration::from_millis(5);
 const ACCEPT_RETRY_MAX: Duration = Duration::from_secs(1);
 const ADMISSION_QUEUE_PER_PERMIT: usize = 64;
@@ -76,6 +85,7 @@ pub struct RequestConfig {
     pub read_timeout: Option<Duration>,
     pub write_timeout: Option<Duration>,
     pub max_request_body_size: Option<usize>,
+    pub stall_window: Option<Duration>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -101,8 +111,17 @@ pub struct ServerConfig {
     pub idle_timeout: Duration,
     pub max_request_body_size: usize,
     pub max_pending_write_bytes: usize,
+    pub stall_window: Duration,
     pub observe_path: Option<PathObserver>,
     pub refused: Option<fn()>,
+    pub cut_labels: Option<fn(&RequestCtx) -> CutLabels>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CutLabels {
+    pub method: String,
+    pub route: String,
+    pub request_id: String,
 }
 
 impl ServerConfig {
@@ -123,8 +142,10 @@ impl ServerConfig {
             idle_timeout: Duration::ZERO,
             max_request_body_size: DEFAULT_MAX_REQUEST_BODY_SIZE,
             max_pending_write_bytes: DEFAULT_MAX_PENDING_WRITE_BYTES,
+            stall_window: STALL_WINDOW,
             observe_path: None,
             refused: None,
+            cut_labels: None,
         }
     }
 }
@@ -272,6 +293,7 @@ impl Drop for ServingMark<'_> {
 struct PendingTotal {
     bytes: usize,
     writes: i64,
+    lists: usize,
 }
 
 pub(crate) struct ConnState {
@@ -295,6 +317,9 @@ pub(crate) struct ConnState {
     admission_wait: Duration,
     interim: Option<usize>,
     held: Option<ReceivedHold>,
+    behind: bool,
+    stall: Duration,
+    labels: Option<Box<CutLabels>>,
 }
 
 impl ConnState {
@@ -340,11 +365,14 @@ impl ConnState {
 
 pub(crate) struct Pass {
     server: Arc<ServerInner>,
+    spent: bool,
 }
 
 impl Drop for Pass {
     fn drop(&mut self) {
-        self.server.leave_admission();
+        if !self.spent {
+            self.server.leave_admission();
+        }
     }
 }
 
@@ -358,6 +386,8 @@ struct Deferred {
 #[derive(Default)]
 struct GateState {
     running: usize,
+    long_lists: usize,
+    transfers: usize,
     queue: VecDeque<Deferred>,
     bytes: usize,
     started: bool,
@@ -365,6 +395,10 @@ struct GateState {
 }
 
 impl GateState {
+    fn list_room(&self, permits: usize, total: usize) -> usize {
+        permits.min(total.saturating_sub(self.long_lists + self.transfers))
+    }
+
     fn push(&mut self, d: Deferred) {
         self.bytes = self.bytes.saturating_add(d.size);
         self.queue.push_back(d);
@@ -428,6 +462,7 @@ struct Pending {
     timeout: Duration,
     timing: Box<PendingTiming>,
     _hold: PendingHold,
+    feed: Option<Box<Feed>>,
 }
 
 impl Pending {
@@ -452,15 +487,30 @@ struct PendingTiming {
     write_from: Instant,
 }
 
-struct PendingHold {
+pub(crate) struct PendingHold {
     total: Arc<Mutex<PendingTotal>>,
     n: usize,
+    list: bool,
+}
+
+impl PendingHold {
+    fn resize(&mut self, n: usize) {
+        let mut total = self.total.lock();
+        total.bytes = total.bytes.saturating_sub(self.n).saturating_add(n);
+        if self.list {
+            total.lists = total.lists.saturating_sub(self.n).saturating_add(n);
+        }
+        self.n = n;
+    }
 }
 
 impl Drop for PendingHold {
     fn drop(&mut self) {
         let mut total = self.total.lock();
         total.bytes = total.bytes.saturating_sub(self.n);
+        if self.list {
+            total.lists = total.lists.saturating_sub(self.n);
+        }
         total.writes -= 1;
     }
 }
@@ -478,11 +528,34 @@ impl Parked for ConnState {
     }
 
     fn interest(&self) -> Interest {
-        if self.out.is_some() || self.owes_interim() {
+        if self.out.is_some() || self.behind || self.owes_interim() {
             Interest::Write
         } else {
             Interest::Read
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Long {
+    List,
+    Transfer,
+}
+
+pub struct LongPlace {
+    server: Arc<ServerInner>,
+    long: Long,
+}
+
+impl fmt::Debug for LongPlace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("LongPlace").field(&self.long).finish()
+    }
+}
+
+impl Drop for LongPlace {
+    fn drop(&mut self) {
+        self.server.give_back(self.long);
     }
 }
 
@@ -497,6 +570,9 @@ pub(crate) struct ServerInner {
     last_held_log: Mutex<Option<Instant>>,
     own_pool: Option<Pool>,
     pending_bytes: Arc<Mutex<PendingTotal>>,
+    small_bytes: Arc<Mutex<PendingTotal>>,
+    cuts: Throttle,
+    longest_feed_pass: AtomicUsize,
     received: Arc<Received>,
     received_limit: usize,
     phases: Phases,
@@ -540,6 +616,7 @@ enum Outcome {
     Partial(ConnState),
     Requeue(ConnState),
     Writing(ConnState),
+    Behind(ConnState),
     Close(ConnState),
     Deferred,
     Detached,
@@ -575,6 +652,9 @@ impl Server {
                 last_overflow_log: Mutex::new(None),
                 last_held_log: Mutex::new(None),
                 pending_bytes: Arc::new(Mutex::new(PendingTotal::default())),
+                small_bytes: Arc::new(Mutex::new(PendingTotal::default())),
+                cuts: Throttle::new(CUT_LOG_INTERVAL),
+                longest_feed_pass: AtomicUsize::new(0),
                 received: Arc::new(Received::default()),
                 received_limit: MAX_RECEIVED_BYTES,
                 phases: Phases::default(),
@@ -595,13 +675,27 @@ impl Server {
         self.inner.pool().threads()
     }
 
+    pub fn long_exchanges(&self) -> (usize, usize) {
+        let gate = self.inner.gate.state.lock();
+        (gate.long_lists, gate.transfers)
+    }
+
+    pub fn pending_list_bytes(&self) -> usize {
+        self.inner.pending_bytes.lock().lists
+    }
+
+    pub fn longest_feed_pass(&self) -> usize {
+        self.inner.longest_feed_pass.load(Ordering::Relaxed)
+    }
+
     pub fn path_view(&self) -> PathView {
         let phases = &self.inner.phases;
         let left = phases.workers.left.load(Ordering::Relaxed);
         let picked = phases.workers.picked.load(Ordering::Relaxed);
         let requeued = phases.workers.requeued.load(Ordering::Relaxed);
         let dispatched = phases.poller.dispatched.load(Ordering::Relaxed);
-        let writing = self.inner.pending_bytes.lock().writes.max(0);
+        let writing = self.inner.pending_bytes.lock().writes.max(0)
+            + self.inner.small_bytes.lock().writes.max(0);
         let open = i64::from(self.inner.open.load(Ordering::SeqCst));
         let count = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
         let serving = count(picked.saturating_sub(left));
@@ -661,8 +755,8 @@ impl Host<ConnState> for ServerInner {
     }
 
     fn expired(self: &Arc<Self>, mut st: ConnState) {
-        if st.out.is_some() {
-            self.log_io_error(&st, &timeout_error());
+        if st.out.is_some() || st.behind {
+            self.log_cut(&st, st.labels.as_deref(), CUT_NOT_READING);
             self.close_conn(st);
             return;
         }
@@ -700,6 +794,16 @@ impl Host<ConnState> for ServerInner {
     fn ready(self: &Arc<Self>, mut st: ConnState) {
         if st.out.is_some() {
             self.flush_pending(st);
+            return;
+        }
+        if st.behind {
+            if st.inner.caught_up() {
+                st.behind = false;
+                self.after_response(st);
+            } else {
+                let (deadline, closable_at) = st.parked;
+                self.register(st, deadline, closable_at);
+            }
             return;
         }
         let now = poller_now();
@@ -1141,6 +1245,8 @@ impl ServerInner {
 
     fn accepted(self: &Arc<Self>, stream: std::net::TcpStream, remote: SocketAddr) {
         configure_accepted(&stream);
+        let stall = self.stall_window(None);
+        set_stall_window(stream.as_raw_fd(), stall);
         let local = stream.local_addr().unwrap_or(remote);
         let open = self.open.fetch_add(1, Ordering::SeqCst) + 1;
         if usize::try_from(open).unwrap_or(0) > self.concurrency() {
@@ -1180,6 +1286,9 @@ impl ServerInner {
             admission_wait: Duration::ZERO,
             interim: None,
             held: None,
+            behind: false,
+            stall,
+            labels: None,
         };
         self.register(st, None, Some(now + NEW_CONN_CLOSABLE_AFTER));
     }
@@ -1264,17 +1373,20 @@ impl ServerInner {
             return Some((st, Ticket::Late));
         }
         let permits = self.admission_permits(admission);
+        let total = self.long_total();
         let now = Instant::now();
         let mut released = Released::default();
         let mut gate = self.gate.state.lock();
-        sweep(&mut gate, permits, now, &mut released);
+        let room = gate.list_room(permits, total);
+        sweep(&mut gate, room, now, &mut released);
         let size = st.leftover.capacity();
-        let admitted = if gate.running < permits && gate.queue.is_empty() {
+        let admitted = if gate.running < room && gate.queue.is_empty() {
             gate.running += 1;
             Some((
                 st,
                 Ticket::Held(Pass {
                     server: self.clone(),
+                    spent: false,
                 }),
             ))
         } else if gate.queue.len() >= permits.saturating_mul(ADMISSION_QUEUE_PER_PERMIT)
@@ -1302,11 +1414,13 @@ impl ServerInner {
 
     fn admit_now(self: &Arc<Self>, admission: Admission) -> Option<Pass> {
         let permits = self.admission_permits(admission);
+        let total = self.long_total();
         let mut released = Released::default();
         let pass = {
             let mut gate = self.gate.state.lock();
-            sweep(&mut gate, permits, Instant::now(), &mut released);
-            if gate.running < permits && gate.queue.is_empty() {
+            let room = gate.list_room(permits, total);
+            sweep(&mut gate, room, Instant::now(), &mut released);
+            if gate.running < room && gate.queue.is_empty() {
                 gate.running += 1;
                 true
             } else {
@@ -1316,18 +1430,126 @@ impl ServerInner {
         self.resume(released);
         pass.then(|| Pass {
             server: self.clone(),
+            spent: false,
         })
     }
 
     fn leave_admission(self: &Arc<Self>) {
         let permits = self.cfg.admission.map_or(1, |a| self.admission_permits(a));
+        let total = self.long_total();
         let mut released = Released::default();
         {
             let mut gate = self.gate.state.lock();
             gate.running = gate.running.saturating_sub(1);
-            sweep(&mut gate, permits, Instant::now(), &mut released);
+            let room = gate.list_room(permits, total);
+            sweep(&mut gate, room, Instant::now(), &mut released);
         }
         self.resume(released);
+    }
+
+    fn long_total(&self) -> usize {
+        let workers = self.pool().threads().saturating_sub(RESERVE_WORKERS).max(1);
+        workers - workers / 4
+    }
+
+    pub(super) fn take_place(
+        self: &Arc<Self>,
+        long: Long,
+        pass: Option<&mut Pass>,
+    ) -> Option<LongPlace> {
+        let permits = self.cfg.admission.map_or(1, |a| self.admission_permits(a));
+        let total = self.long_total();
+        let lists = total.saturating_sub(PLACES_KEPT_FROM_LISTS).max(1);
+        let mut released = Released::default();
+        {
+            let mut gate = self.gate.state.lock();
+            match long {
+                Long::List if gate.long_lists < lists => gate.long_lists += 1,
+                Long::Transfer if gate.transfers < TRANSFER_PLACES => gate.transfers += 1,
+                _ => return None,
+            }
+            if let Some(pass) = pass.filter(|p| !p.spent) {
+                pass.spent = true;
+                gate.running = gate.running.saturating_sub(1);
+                let room = gate.list_room(permits, total);
+                sweep(&mut gate, room, Instant::now(), &mut released);
+            }
+        }
+        self.resume(released);
+
+        Some(LongPlace {
+            server: self.clone(),
+            long,
+        })
+    }
+
+    fn give_back(self: &Arc<Self>, long: Long) {
+        let permits = self.cfg.admission.map(|a| self.admission_permits(a));
+        let total = self.long_total();
+        let mut released = Released::default();
+        {
+            let mut gate = self.gate.state.lock();
+            match long {
+                Long::List => gate.long_lists = gate.long_lists.saturating_sub(1),
+                Long::Transfer => gate.transfers = gate.transfers.saturating_sub(1),
+            }
+            if let Some(permits) = permits {
+                let room = gate.list_room(permits, total);
+                sweep(&mut gate, room, Instant::now(), &mut released);
+            }
+        }
+        self.resume(released);
+    }
+
+    fn labels(&self, ctx: &RequestCtx) -> Option<Box<CutLabels>> {
+        self.cfg.cut_labels.map(|labels| Box::new(labels(ctx)))
+    }
+
+    pub(super) fn reserve_list(&self, n: usize) -> Option<PendingHold> {
+        let limit = self.cfg.max_pending_write_bytes;
+        let mut total = self.pending_bytes.lock();
+        let next = total.bytes.checked_add(n)?;
+        let lists = total.lists.checked_add(n)?;
+        if next > limit || lists > limit / 2 {
+            return None;
+        }
+        total.bytes = next;
+        total.lists = lists;
+        total.writes += 1;
+        Some(PendingHold {
+            total: self.pending_bytes.clone(),
+            n,
+            list: true,
+        })
+    }
+
+    fn log_cut(&self, st: &ConnState, labels: Option<&CutLabels>, reason: &str) {
+        let (method, route, request_id) =
+            labels.map_or(("", "", ""), |l| (&*l.method, &*l.route, &*l.request_id));
+        let (suppressed, ok) = self.cuts.allow(format!("{route} {reason}"));
+        if ok {
+            http_log().warn(
+                "response cut",
+                &log::with_suppressed(
+                    &[
+                        ("method", method.to_value()),
+                        ("route", route.to_value()),
+                        ("reason", reason.to_value()),
+                        ("request_id", request_id.to_value()),
+                        ("remote_addr", st.inner.remote().ip().to_string().to_value()),
+                    ],
+                    suppressed,
+                ),
+            );
+        }
+    }
+
+    fn log_response_failure(&self, st: &ConnState, labels: Option<&CutLabels>, e: &io::Error) {
+        if e.kind() == io::ErrorKind::TimedOut {
+            self.log_cut(st, labels, CUT_NOT_READING);
+        } else {
+            self.log_io_error(st, e);
+        }
     }
 
     fn resume(self: &Arc<Self>, released: Released) {
@@ -1337,6 +1559,7 @@ impl ServerInner {
         for d in released.handed.into_iter().rev() {
             let pass = Pass {
                 server: self.clone(),
+                spent: false,
             };
             self.hand_back(d, Some(pass));
         }
@@ -1496,6 +1719,7 @@ impl ServerInner {
                 write_from: picked,
             }),
             _hold: hold,
+            feed: None,
         });
         st.leftover = Vec::new();
         true
@@ -1546,6 +1770,7 @@ impl ServerInner {
             Outcome::Partial(st) => self.park_partial(st),
             Outcome::Requeue(st) => self.requeue(st),
             Outcome::Writing(st) => self.park_writing(st),
+            Outcome::Behind(st) => self.park_behind(st),
             Outcome::Close(st) => self.close_conn(st),
             Outcome::Deferred | Outcome::Detached => {}
         }
@@ -1576,6 +1801,34 @@ impl ServerInner {
         self.register(st, deadline, None);
     }
 
+    fn park_behind(&self, mut st: ConnState) {
+        if self.is_stopping() {
+            self.close_conn(st);
+            return;
+        }
+        st.behind = true;
+        let now = Instant::now();
+        let deadline = Some(now + st.stall);
+        self.register(st, deadline, Some(now));
+    }
+
+    fn stall_window(&self, route: Option<Duration>) -> Duration {
+        route
+            .unwrap_or(self.cfg.stall_window)
+            .max(self.cfg.stall_window)
+            .max(self.cfg.write_timeout)
+    }
+
+    fn after_response(self: &Arc<Self>, mut st: ConnState) {
+        let now = poller_now();
+        match self.next_request(&mut st, Some(now)) {
+            Next::Close => self.close_conn(st),
+            Next::Idle => self.park_idle(st),
+            Next::Partial => self.park_partial(st),
+            Next::Ready => self.dispatch(st, now),
+        }
+    }
+
     fn reserve(&self, n: usize) -> Option<PendingHold> {
         let limit = self.cfg.max_pending_write_bytes;
         let mut total = self.pending_bytes.lock();
@@ -1588,6 +1841,22 @@ impl ServerInner {
         Some(PendingHold {
             total: self.pending_bytes.clone(),
             n,
+            list: false,
+        })
+    }
+
+    fn reserve_small(&self, n: usize) -> Option<PendingHold> {
+        let mut total = self.small_bytes.lock();
+        let next = total.bytes.checked_add(n)?;
+        if next > SMALL_ANSWER_ROOM {
+            return None;
+        }
+        total.bytes = next;
+        total.writes += 1;
+        Some(PendingHold {
+            total: self.small_bytes.clone(),
+            n,
+            list: false,
         })
     }
 
@@ -1597,10 +1866,23 @@ impl ServerInner {
             return;
         };
         let mut progressed = false;
+        let mut passed = 0usize;
         loop {
             let rest = out.rest();
             if rest.is_empty() {
+                if let Some(feed) = out.feed.as_mut()
+                    && feed.fill(&mut out.bytes)
+                {
+                    out.sent = 0;
+                    continue;
+                }
                 break;
+            }
+            if passed >= FEED_PASS && out.feed.is_some() {
+                let deadline = out.deadline(true, st.parked.0, Instant::now());
+                st.out = Some(out);
+                self.register(st, deadline, None);
+                return;
             }
             match st.inner.send_available(rest) {
                 Ok(0) => {
@@ -1610,6 +1892,10 @@ impl ServerInner {
                 Ok(n) => {
                     out.sent = out.sent.saturating_add(n);
                     progressed = true;
+                    if out.feed.is_some() {
+                        passed += n;
+                        self.longest_feed_pass.fetch_max(passed, Ordering::Relaxed);
+                    }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     let deadline = out.deadline(progressed, st.parked.0, Instant::now());
@@ -1634,12 +1920,10 @@ impl ServerInner {
             self.close_conn(st);
             return;
         }
-        let now = poller_now();
-        match self.next_request(&mut st, Some(now)) {
-            Next::Close => self.close_conn(st),
-            Next::Idle => self.park_idle(st),
-            Next::Partial => self.park_partial(st),
-            Next::Ready => self.dispatch(st, now),
+        if st.inner.caught_up() {
+            self.after_response(st);
+        } else {
+            self.park_behind(st);
         }
     }
 
@@ -1744,6 +2028,7 @@ impl ServerInner {
             let hooked = st.hooked;
             st.stage = Stage::Idle;
             st.hooked = false;
+            st.labels = None;
             st.reserved = false;
 
             let mut br = BufReader::with_capacity(
@@ -1756,6 +2041,7 @@ impl ServerInner {
             );
 
             let mut max_body = self.max_body();
+            let mut route_window = None;
             let mut write_timeout = self.cfg.write_timeout;
 
             let mut result: Result<(), RequestError> = match ctx.request.read_header(&mut br, true)
@@ -1779,6 +2065,7 @@ impl ServerInner {
                             }
                         }
                     };
+                    route_window = conf.stall_window;
                     write_timeout = conf
                         .write_timeout
                         .filter(|d| !d.is_zero())
@@ -1807,6 +2094,12 @@ impl ServerInner {
                 }
             }
 
+            let stall = self.stall_window(route_window);
+            if stall != st.stall {
+                set_stall_window(st.inner.fd(), stall);
+                st.stall = stall;
+            }
+
             let mut connection_close = ctx.request.header.connection_close();
 
             if !name.is_empty() {
@@ -1823,9 +2116,12 @@ impl ServerInner {
 
             metrics::slot_wait_take();
             let handler_from = Instant::now();
+            ctx.set_server_places(self.clone());
+            ctx.set_admission_pass(pass);
             (self.cfg.handler)(&mut ctx);
+            let mut place = ctx.take_long_place();
             let handler_to = Instant::now();
-            drop(pass);
+            ctx.drop_admission_pass();
             let slot_wait = metrics::slot_wait_take();
             let times = PathTimes {
                 read: queued_read.saturating_add(handler_from.saturating_duration_since(begin)),
@@ -1865,11 +2161,45 @@ impl ServerInner {
                 ctx.response.header.set_server(&name);
             }
 
+            let list_hold = ctx.take_list_hold();
+            if !hijack_no_response
+                && hijack_handler.is_none()
+                && let Some(hold) = list_hold
+                && let Some((listed, head, tail)) = ctx.response.take_listed()
+            {
+                st.inner.send_whole(false);
+                if !connection_close {
+                    st.keep_rest(&mut br);
+                }
+                st.labels = self.labels(&ctx);
+                st.out = Some(Pending {
+                    bytes: head,
+                    fixed: &[],
+                    sent: 0,
+                    close_after: connection_close,
+                    rolling: true,
+                    timeout: write_timeout.max(st.stall),
+                    timing: Box::new(PendingTiming {
+                        times,
+                        write_from: handler_to,
+                    }),
+                    _hold: hold,
+                    feed: Some(Box::new(Feed::new(listed, tail))),
+                });
+                return Outcome::Writing(st);
+            }
+
             if !hijack_no_response {
                 let parkable = hijack_handler.is_none()
                     && !ctx.response.is_body_stream()
                     && !write_timeout.is_zero();
                 let mut rest = Unsent::default();
+                st.inner.send_whole(!parkable);
+                let mut held = None;
+                if parkable && ctx.response.copied_len() > SEND_BLOCK {
+                    held = self.reserve(ctx.response.copied_len());
+                    st.inner.send_whole(held.is_none());
+                }
                 let written = if parkable {
                     let mut w = TryWriter::new(&st.inner, self.cfg.write_buffer_size);
                     let mut fixed: &'static [u8] = &[];
@@ -1890,43 +2220,76 @@ impl ServerInner {
                     ctx.response.write(&mut w).and_then(|()| w.flush())
                 };
                 if let Err(e) = written {
-                    self.log_io_error(&st, &e);
+                    self.log_response_failure(&st, self.labels(&ctx).as_deref(), &e);
                     return Outcome::Close(st);
                 }
                 if !rest.is_empty() {
-                    match self.reserve(rest.bytes.len()) {
-                        Some(hold) => {
+                    let mut hold = held
+                        .take()
+                        .map(|mut hold| {
+                            hold.resize(rest.bytes.len());
+                            hold
+                        })
+                        .or_else(|| self.reserve(rest.bytes.len()));
+                    if hold.is_none() {
+                        st.inner.send_whole(true);
+                        if let Err(e) = rest.send_now(&st.inner) {
+                            self.log_io_error(&st, &e);
+                            return Outcome::Close(st);
+                        }
+                        if !rest.is_empty() {
+                            hold = self.reserve(rest.bytes.len());
+                            if hold.is_none()
+                                && ctx.authenticated()
+                                && rest.fixed.is_empty()
+                                && ctx.response.copied_len() <= SEND_BLOCK
+                            {
+                                hold = self.reserve_small(rest.bytes.capacity());
+                            }
+                        }
+                    }
+                    if !rest.is_empty() {
+                        if let Some(hold) = hold {
                             if !connection_close {
                                 st.keep_rest(&mut br);
                             }
+                            st.labels = self.labels(&ctx);
                             st.out = Some(Pending {
                                 bytes: rest.bytes,
                                 fixed: rest.fixed,
                                 sent: 0,
                                 close_after: connection_close,
                                 rolling: true,
-                                timeout: write_timeout,
+                                timeout: write_timeout.max(st.stall),
                                 timing: Box::new(PendingTiming {
                                     times,
                                     write_from: handler_to,
                                 }),
                                 _hold: hold,
+                                feed: None,
                             });
                             return Outcome::Writing(st);
                         }
-                        None if !ctx.authenticated() => return Outcome::Close(st),
-                        None => {
-                            let mut w =
-                                ConnWriter::new(st.inner.clone(), self.cfg.write_buffer_size)
-                                    .rolling(write_timeout);
-                            let written = w
-                                .write_all(&rest.bytes)
-                                .and_then(|()| w.write_all(rest.fixed))
-                                .and_then(|()| w.flush());
-                            if let Err(e) = written {
-                                self.log_io_error(&st, &e);
-                                return Outcome::Close(st);
-                            }
+                        if !ctx.authenticated() {
+                            self.log_cut(&st, self.labels(&ctx).as_deref(), CUT_NO_PLACE);
+                            return Outcome::Close(st);
+                        }
+                        if place.is_none() {
+                            place = self.take_place(Long::List, None);
+                        }
+                        if place.is_none() {
+                            self.log_cut(&st, self.labels(&ctx).as_deref(), CUT_NO_PLACE);
+                            return Outcome::Close(st);
+                        }
+                        let mut w = ConnWriter::new(st.inner.clone(), self.cfg.write_buffer_size)
+                            .rolling(write_timeout);
+                        let written = w
+                            .write_all(&rest.bytes)
+                            .and_then(|()| w.write_all(rest.fixed))
+                            .and_then(|()| w.flush());
+                        if let Err(e) = written {
+                            self.log_response_failure(&st, self.labels(&ctx).as_deref(), &e);
+                            return Outcome::Close(st);
                         }
                     }
                 }
@@ -1956,6 +2319,12 @@ impl ServerInner {
                 h(&mut ctx, &mut hc);
                 st.inner.close();
                 return Outcome::Detached;
+            }
+
+            drop(place);
+            if !st.inner.caught_up() {
+                st.labels = self.labels(&ctx);
+                return Outcome::Behind(st);
             }
 
             ctx.reset_for_next();
@@ -2108,6 +2477,9 @@ mod interim_tests {
             admission_wait: Duration::ZERO,
             interim: None,
             held: None,
+            behind: false,
+            stall: STALL_WINDOW,
+            labels: None,
         };
         (st, peer)
     }
@@ -2242,6 +2614,9 @@ mod shed_tests {
             admission_wait: Duration::ZERO,
             interim: None,
             held: None,
+            behind: false,
+            stall: STALL_WINDOW,
+            labels: None,
         };
         (st, peer)
     }
@@ -2285,6 +2660,20 @@ mod shed_tests {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    #[test]
+    fn test_a_silent_client_is_given_the_longest_of_its_delays() {
+        let minutes = |m: u64| Duration::from_secs(m * 60);
+        let of = |write: Duration, route: Option<Duration>| {
+            let mut cfg = ServerConfig::new(handler(|_| {}));
+            cfg.write_timeout = write;
+            Server::new(cfg).inner.stall_window(route)
+        };
+        assert_eq!(of(Duration::from_secs(3), None), STALL_WINDOW);
+        assert_eq!(of(minutes(10), None), minutes(10));
+        assert_eq!(of(Duration::from_secs(3), Some(minutes(10))), minutes(10));
+        assert_eq!(of(minutes(20), Some(minutes(10))), minutes(20));
     }
 
     pub(super) fn pending(inner: &ServerInner) -> (usize, i64) {
@@ -2520,5 +2909,21 @@ mod shed_tests {
 
         let _ = server.shutdown_with_timeout(Duration::from_secs(5));
         let _ = thread.join();
+    }
+}
+
+#[cfg(test)]
+mod long_place_tests {
+    use super::*;
+
+    #[test]
+    fn test_long_answers_count_against_the_total_and_not_the_reading_limit() {
+        let mut gate = GateState::default();
+        assert_eq!(gate.list_room(3, 12), 3);
+        gate.long_lists = 8;
+        assert_eq!(gate.list_room(3, 12), 3);
+        assert_eq!(gate.list_room(16, 12), 4);
+        gate.transfers = 3;
+        assert_eq!(gate.list_room(3, 12), 1);
     }
 }

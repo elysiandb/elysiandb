@@ -15,13 +15,15 @@ use crate::gocompat::errors::BoxError;
 use crate::gocompat::json;
 use crate::gocompat::strconv;
 use crate::httpd::{
-    BufReader, ChunkedReader, Handler, HijackConn, MultipartReader, RequestConfig, RequestCtx,
-    RequestHeader, STATUS_BAD_REQUEST, STATUS_CONFLICT, STATUS_INTERNAL_SERVER_ERROR, STATUS_OK,
-    STATUS_SERVICE_UNAVAILABLE, is_chunked_error,
+    BufReader, ChunkedReader, Handler, HijackConn, Long, MultipartReader, RequestConfig,
+    RequestCtx, RequestHeader, STATUS_BAD_REQUEST, STATUS_CONFLICT, STATUS_INTERNAL_SERVER_ERROR,
+    STATUS_OK, STATUS_SERVICE_UNAVAILABLE, is_chunked_error,
 };
 use crate::kv;
 use crate::log;
 use crate::transport::http::observe;
+
+use super::guard::long_refused;
 
 const RESTORE_PATH: &[u8] = b"/api/restore";
 const IMPORT_PATH: &[u8] = b"/api/import";
@@ -29,6 +31,8 @@ const BACKUP_PATH: &[u8] = b"/api/backup";
 pub const HIDDEN_BODY_HEADER: &str = "X-Elysian-Internal-Body-Length";
 const RESTORE_READ_IDLE: Duration = Duration::from_secs(5 * 60);
 const BACKUP_WRITE_WINDOW: Duration = Duration::from_secs(10 * 60);
+const BACKUP_STALL_WINDOW: Duration = Duration::from_secs(10 * 60);
+const RESTORE_STALL_WINDOW: Duration = Duration::from_secs(150);
 
 const MSG_UNEXPECTED_END: &str = "unexpected end of the request body";
 const MSG_INVALID_CHUNKED: &str = "invalid chunked body";
@@ -57,6 +61,7 @@ pub fn streaming_routes(h: &mut RequestHeader) -> RequestConfig {
     if h.is_get() && is_route(&uri, BACKUP_PATH) {
         return RequestConfig {
             write_timeout: Some(BACKUP_WRITE_WINDOW),
+            stall_window: Some(BACKUP_STALL_WINDOW),
             ..RequestConfig::default()
         };
     }
@@ -75,6 +80,10 @@ pub fn streaming_routes(h: &mut RequestHeader) -> RequestConfig {
             h.set(HIDDEN_BODY_HEADER, length.to_string());
             h.set_content_length(0);
         }
+        return RequestConfig {
+            stall_window: Some(RESTORE_STALL_WINDOW),
+            ..RequestConfig::default()
+        };
     }
 
     RequestConfig::default()
@@ -90,6 +99,15 @@ pub fn close_after_unread_body(next: Handler) -> Handler {
 }
 
 pub fn restore_controller(ctx: &mut RequestCtx) {
+    if !ctx.long_exchange(Long::Transfer) {
+        if backup::restore_is_running() {
+            ctx.response.header.set("Content-Type", "application/json");
+            refuse_overlapping(ctx);
+            return;
+        }
+        return long_refused(ctx);
+    }
+
     let hidden = ctx.request.header.peek(HIDDEN_BODY_HEADER).to_vec();
     if !hidden.is_empty()
         && let Ok(length) = strconv::atoi(&hidden)
@@ -240,9 +258,11 @@ fn restore_from_connection(ctx: &mut RequestCtx, length: i64) {
     let boundary = ctx.request.header.multipart_form_boundary().to_vec();
 
     let overlapping = backup::restore_is_running();
+    let place = ctx.take_long_place();
     observe::defer(ctx);
     ctx.hijack_set_no_response(true);
     ctx.hijack(move |ctx: &mut RequestCtx, c: &mut HijackConn| {
+        let _place = place;
         ctx.response.header.set("Content-Type", "application/json");
         ctx.response.header.set_connection_close();
 
