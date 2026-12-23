@@ -1774,9 +1774,9 @@ When you boot ElysianDB on a data folder that has no account, a default user (us
 
 ### Default admin password
 
-The `admin` / `admin` pair is only accepted from the machine that runs ElysianDB: a client connected through the loopback address (`127.0.0.1` or `::1`), without a reverse proxy in between. From any other address, log in fails as with a wrong password. While the default password is in use, ElysianDB prints a warning at startup.
+The `admin` / `admin` pair is only accepted from the machine that runs ElysianDB, at a local address: a client connected through the loopback address (`127.0.0.1` or `::1`), without a reverse proxy in between. Over HTTP, the address it asks for (the `Host` header) must also be local: `localhost`, `127.x.x.x` or `[::1]`, with or without a port. Otherwise, the login fails as with a wrong password. Change the default password before you put a proxy in front of ElysianDB, and set the proxy up as shown in [Reverse proxy](#reverse-proxy). While the default password is in use, ElysianDB prints a warning at startup.
 
-To log in remotely, change the password first, from the Admin UI opened on the machine itself (or through an SSH tunnel) or with `elysiandb change-password`. You can also choose the initial password: when the `ELYSIANDB_ADMIN_PASSWORD` environment variable is set at the first start, the `admin` account is created with its value instead of `admin`. The variable is only read when the account is created; changing it later has no effect.
+To log in remotely, change the password first: from the Admin UI opened on the machine itself (or through an SSH tunnel), or stop the server and run `elysiandb change-password`. You can also choose the initial password: when the `ELYSIANDB_ADMIN_PASSWORD` environment variable is set at the first start, the `admin` account is created with its value instead of `admin`. The variable is only read when the account is created; changing it later has no effect.
 
 ```bash
 ELYSIANDB_ADMIN_PASSWORD='a-long-password' elysiandb --config elysian.yaml
@@ -1822,7 +1822,7 @@ The `authentication` block must be nested under `security`. Written at the root 
 ## User Management (Basic Auth)
 
 When running in `basic` mode, users are stored in a core entity.
-Passwords are hashed with bcrypt after combining them with a server-generated secret stored in `users.key`, created when needed.
+Passwords are hashed with bcrypt after combining them with a server-generated secret stored in `users.key`, created at the first start.
 
 ---
 
@@ -1891,7 +1891,7 @@ After repeated failed logins, the server answers `429 Too Many Requests` with a 
 * Passwords are never stored in plaintext
 * Hashing is done using bcrypt
 * A per-instance secret key is used as part of the hashing process
-* Deleting `users.key` invalidates all stored password hashes
+* Keep a copy of `users.key`. If it is lost while accounts exist, no password can be verified, and in `basic` and `user` modes ElysianDB does not start: put the file back, or restore a backup. Without any copy, stop the server, run `openssl rand -hex 512 > users.key` in the data folder, then set a new password for each account with `elysiandb change-password`.
 * `GET /api/export` contains no password hashes: accounts and ACLs are left out of it
 * A backup archive holds `users.key` and the password hashes: store it like the data folder (see Backup and Restore)
 * In `token` mode, anyone with the token can fully access the API
@@ -1941,11 +1941,12 @@ For a request coming from a listed proxy, the client address is read from `X-For
 ```nginx
 location / {
     proxy_pass http://127.0.0.1:8089;
+    proxy_set_header Host $http_host;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_set_header X-Real-IP $remote_addr;
 }
 ```
- Without `trustedProxies`, ElysianDB ignores `X-Forwarded-For`, and every client of the proxy shares the proxy address for failed logins. A request that carries a forwarding header (`X-Forwarded-For`, `X-Real-IP` or `Forwarded`) never counts as coming from the local machine, so the default admin password is refused through a proxy that is not listed.
+ Without `trustedProxies`, ElysianDB ignores `X-Forwarded-For`, and every client of the proxy shares the proxy address for failed logins. A request that carries a forwarding header (`X-Forwarded-For`, `X-Real-IP` or `Forwarded`) never counts as coming from the local machine, so the default admin password is refused through a proxy that is not listed. Requests from an address listed in trustedProxies never count as local.
 
 ### HTTP response headers
 
@@ -3249,7 +3250,7 @@ docker run -d --name elysiandb \
 ```
 
 * The image contains the Admin UI: set `adminui.enabled: true` and `security.authentication.mode: user` to serve it at `/admin`.
-* Inside a container, clients connect through the Docker network, not the loopback address, so the default `admin` password is refused (see Default admin password). Set `ELYSIANDB_ADMIN_PASSWORD` the first time the container starts on an empty volume: `docker run -e ELYSIANDB_ADMIN_PASSWORD='a-long-password' ...`. For an existing volume, run `docker exec -it elysiandb elysiandb change-password`.
+* Inside a container, clients connect through the Docker network, not the loopback address, so the default `admin` password is refused (see Default admin password). Set `ELYSIANDB_ADMIN_PASSWORD` the first time the container starts on an empty volume: `docker run -e ELYSIANDB_ADMIN_PASSWORD='a-long-password' ...`. For an existing volume, stop and remove the container, run `docker run --rm -it -v elysian-data:/data -v "$(pwd)/elysian.yaml:/app/elysian.yaml:ro" taymour/elysiandb:latest change-password`, then start the server again.
 * The `HEALTHCHECK` calls `/health`, which works in every authentication mode.
 * Images report the version computed by `git describe` at build time. To build one yourself: `docker build --build-arg VERSION=$(git describe --tags --always) -t elysiandb .`. Without `VERSION`, from a source archive for example, the image reports `dev`.
 * The build compiles a static binary for the platform of the machine that runs it: on an amd64 machine, `docker build --platform linux/amd64 --build-arg VERSION=$(git describe --tags --always) -t elysiandb .` needs neither cross-compilation nor emulation. For another platform, `--platform linux/arm64` on an amd64 machine or the reverse, the binary is cross-compiled with `cargo-zigbuild` and only the few commands of the final Alpine stage run under emulation. The build needs BuildKit, the default builder of Docker since version 23.

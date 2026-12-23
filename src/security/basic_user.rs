@@ -1,9 +1,6 @@
 use std::fmt;
-use std::fs::{OpenOptions, Permissions};
-use std::io::{self, Seek, SeekFrom};
+use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use crate::acl::delete_user_acls_in;
@@ -14,11 +11,10 @@ use crate::api::storage::{
 };
 use crate::ariane::{Tx, Unreadable};
 use crate::crypto::{bcrypt, rand, sha256};
-use crate::durable::{self, Fs, FsError};
+use crate::durable::FsError;
 use crate::engine::{self, ByteFields, StoredDocument};
 use crate::gocompat::base64::STD_ENCODING;
 use crate::gocompat::errors::BoxError;
-use crate::gocompat::fmt::{ScanError, fscanf_word};
 use crate::gocompat::json::{
     self, Decode, DecodeState, Encode, EncodeState, Expected, Kind, Map, Value,
 };
@@ -34,11 +30,12 @@ use crate::sync::RwLock;
 use super::admin_account::{AdminAccount, admin_account, check_admin_account};
 use super::authentication::{basic_authentication_is_enabled, user_authentication_is_enabled};
 use super::login::authenticate_user_from;
-use super::login_source::login_source_from_request;
+use super::login_source::login_source_for_password;
 use super::session::{
     credentials_fingerprint, delete_user_sessions, delete_user_sessions_except, get_session,
 };
-use super::{config, text};
+use super::text;
+use super::users_key::{prepare_first_users_key, users_key_in_service};
 
 pub const KEY_FILENAME: &str = "users.key";
 pub const SESSIONS_FILENAME: &str = "sessions.json";
@@ -76,6 +73,8 @@ pub enum SecurityError {
     InvalidUserData(&'static str),
     Validation(String),
     KeyGeneration(io::Error),
+    KeyMissing(String),
+    KeyUnreadable(FsError),
     NoKeyFound(String),
     Random(io::Error),
     Hash(bcrypt::Error),
@@ -87,6 +86,15 @@ pub enum SecurityError {
 impl SecurityError {
     pub fn is_user_not_found(&self) -> bool {
         matches!(self, SecurityError::UserNotFoundWrapped(_))
+    }
+
+    pub fn is_users_key(&self) -> bool {
+        matches!(
+            self,
+            SecurityError::KeyMissing(_)
+                | SecurityError::KeyUnreadable(_)
+                | SecurityError::NoKeyFound(_)
+        )
     }
 
     pub fn message(&self) -> Vec<u8> {
@@ -163,6 +171,10 @@ impl fmt::Display for SecurityError {
             SecurityError::InvalidUserData(field) => write!(f, "invalid {field} in user data"),
             SecurityError::Validation(text) => f.write_str(text),
             SecurityError::KeyGeneration(e) => write!(f, "failed to generate key: {e}"),
+            SecurityError::KeyMissing(path) => {
+                write!(f, "the users key {path} is missing or empty")
+            }
+            SecurityError::KeyUnreadable(e) => e.fmt(f),
             SecurityError::NoKeyFound(path) => write!(f, "read {path}: no key found"),
             SecurityError::Random(e) => write!(f, "cannot read random bytes: {e}"),
             SecurityError::Hash(e) => e.fmt(f),
@@ -298,7 +310,7 @@ pub(super) fn hash_password(password: &[u8], key: &[u8]) -> Result<String, Secur
 
 impl BasicUser {
     pub fn to_hased_user(&self) -> Result<BasicHashedUser, SecurityError> {
-        let key = create_key_file_or_get_key()?;
+        let key = users_key_in_service()?;
         let password = hash_password(&self.password, &key)?;
 
         let role = if self.role.0.is_empty() {
@@ -435,6 +447,8 @@ pub fn init_admin_user_if_not_exists() -> Result<(), SecurityError> {
     if password.is_empty() {
         password = DEFAULT_ADMIN_PASSWORD.as_bytes().to_vec();
     }
+
+    prepare_first_users_key()?;
 
     let refused = storage::refused_writes();
     let account = BasicUser {
@@ -698,7 +712,7 @@ fn change_password(
         Some(session.credentials)
     };
 
-    let key = create_key_file_or_get_key()?;
+    let key = users_key_in_service()?;
 
     let password = hash_password(new_password, &key)?;
 
@@ -862,64 +876,6 @@ pub fn generate_key() -> Result<String, SecurityError> {
     Ok(hex_string(&b))
 }
 
-fn key_path() -> String {
-    format!("{}/{}", config().store.folder, KEY_FILENAME)
-}
-
-pub fn create_key_file_or_get_key() -> Result<Vec<u8>, SecurityError> {
-    let cfg = config();
-    let path = key_path();
-    let fs_error = |op: &'static str, e: io::Error| SecurityError::Fs(FsError::new(op, &path, e));
-
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(&path)
-        .map_err(|e| fs_error("open", e))?;
-
-    let _ = file.set_permissions(Permissions::from_mode(0o600));
-
-    let size = file.metadata().map_err(|e| fs_error("stat", e))?.len();
-
-    if size == 0 {
-        let key = generate_key()?;
-
-        file.write_all_at(key.as_bytes(), 0)
-            .map_err(|e| fs_error("write", e))?;
-
-        file.sync_all().map_err(|e| fs_error("sync", e))?;
-
-        let _ = durable::OS.sync_dir(Path::new(&cfg.store.folder));
-
-        return Ok(key.into_bytes());
-    }
-
-    file.seek(SeekFrom::Start(0))
-        .map_err(|e| fs_error("read", e))?;
-
-    let (key, result) = fscanf_word(&mut file);
-    match result {
-        Ok(()) => Ok(key),
-        Err(ScanError::Io(e)) => Err(fs_error("read", e)),
-        Err(_) => Err(SecurityError::NoKeyFound(path.clone())),
-    }
-}
-
-pub fn write_key(key: &[u8]) -> Result<(), SecurityError> {
-    let cfg = config();
-    let path = key_path();
-
-    durable::OS
-        .mkdir_all(Path::new(&cfg.store.folder), 0o755)
-        .map_err(SecurityError::Fs)?;
-
-    durable::write_file_atomic(&durable::OS, Path::new(&path), |w| w.write(key))
-        .map_err(SecurityError::Fs)
-}
-
 static DUMMY_PASSWORD_HASH: OnceLock<Vec<u8>> = OnceLock::new();
 
 fn spend_password_check(password: &[u8]) {
@@ -942,7 +898,10 @@ pub fn authenticate_user(username: &[u8], password: &[u8]) -> Option<BasicHashed
         return None;
     };
 
-    let key = create_key_file_or_get_key().ok()?;
+    let Ok(key) = users_key_in_service() else {
+        spend_password_check(password);
+        return None;
+    };
 
     let sum = digest(password, &key);
 
@@ -1017,7 +976,7 @@ fn default_check_basic_authentication(ctx: &RequestCtx) -> bool {
         return false;
     };
 
-    let (_, _, ok) = authenticate_user_from(username, password, login_source_from_request(ctx));
+    let (_, _, ok) = authenticate_user_from(username, password, login_source_for_password(ctx));
 
     ok
 }

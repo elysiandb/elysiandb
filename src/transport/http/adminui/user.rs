@@ -31,7 +31,7 @@ pub fn login_controller(ctx: &mut RequestCtx) {
         return;
     }
 
-    let source = security::login_source_from_request(ctx);
+    let source = security::login_source_for_password(ctx);
     let (user, retry_after, ok) =
         security::authenticate_user_from(req.username.as_bytes(), req.password.as_bytes(), source);
     if !retry_after.is_zero() {

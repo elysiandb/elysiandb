@@ -26,6 +26,13 @@ pub(crate) fn error_body(message: &[u8]) -> Vec<u8> {
 }
 
 pub(crate) fn write_error(ctx: &mut RequestCtx, status: u16, err: &SecurityError) {
+    if err.is_users_key() {
+        observe::set_error_bytes(ctx, err.message());
+        ctx.set_status_code(STATUS_INTERNAL_SERVER_ERROR);
+        ctx.set_body(error_body(b"cannot read the users key"));
+        return;
+    }
+
     if status >= STATUS_INTERNAL_SERVER_ERROR {
         observe::set_error_bytes(ctx, err.message());
     }

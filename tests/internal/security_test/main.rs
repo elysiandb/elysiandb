@@ -49,6 +49,7 @@ fn open_store(shards: i64) -> Store {
         stats: StatsConfig { enabled: false },
         ..Config::default()
     })));
+    security::write_key("0123456789abcdef".repeat(64).as_bytes()).expect("users key");
     storage::load_db();
     storage::load_json_db();
 

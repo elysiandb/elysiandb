@@ -424,7 +424,7 @@ impl ApiServer {
         }
 
         let request =
-            client::fasthttp_request(method, "test", path, body.as_ref(), &head, &cookies);
+            client::fasthttp_request(method, "localhost", path, body.as_ref(), &head, &cookies);
         let stream = self.handle.dial(self.ip)?;
         let resp = client::round_trip(stream, &request, method)?;
 

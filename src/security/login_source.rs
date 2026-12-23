@@ -5,6 +5,8 @@ use crate::globals;
 use crate::gocompat::strings;
 use crate::httpd::RequestCtx;
 
+use super::requested_host::{RequestedHost, requested_host};
+
 const IPV4_LEN: usize = 4;
 const IPV6_LEN: usize = 16;
 const V4_IN_V6_PREFIX: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
@@ -236,13 +238,29 @@ pub fn login_source_from_request(ctx: &RequestCtx) -> LoginSource {
     let peer = ctx.remote_ip().to_canonical();
     let proxies = trusted_proxies();
 
-    if ip_is_trusted(Some(peer), &proxies)
-        && let Some(client) = forwarded_client_ip(ctx, &proxies)
-    {
-        return LoginSource::new(Some(client), is_loopback(client));
+    let proxied = ip_is_trusted(Some(peer), &proxies);
+    if proxied && let Some(client) = forwarded_client_ip(ctx, &proxies) {
+        return LoginSource::new(Some(client), false);
     }
 
-    LoginSource::new(Some(peer), is_loopback(peer) && !request_is_forwarded(ctx))
+    LoginSource::new(
+        Some(peer),
+        !proxied && is_loopback(peer) && !request_is_forwarded(ctx),
+    )
+}
+
+pub fn login_source_for_password(ctx: &RequestCtx) -> LoginSource {
+    let mut source = login_source_from_request(ctx);
+    source.local &= requested_host_is_local(ctx);
+    source
+}
+
+fn requested_host_is_local(ctx: &RequestCtx) -> bool {
+    match requested_host(ctx) {
+        RequestedHost::Absent => false,
+        RequestedHost::Address(ip) => is_loopback(ip),
+        RequestedHost::Name(name) => name == b"localhost",
+    }
 }
 
 pub fn login_source_from_ip(ip: Option<IpAddr>) -> LoginSource {

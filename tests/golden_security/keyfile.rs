@@ -6,6 +6,7 @@ use crate::tempdir::TempDir;
 use crate::{assert_manifest_entry, flag, int_of, security_config};
 use elysiandb::globals;
 use elysiandb::security::{self, SecurityError};
+use elysiandb::storage;
 
 const ROWS: usize = 8;
 
@@ -24,9 +25,9 @@ fn keyfile_rows_match_go() {
             std::fs::write(&path, &content).expect("write key file");
         }
 
-        let result = security::create_key_file_or_get_key();
         if flag(row, "error") {
-            let err = result.expect_err("expected an error");
+            assert_eq!(security::parse_users_key(&content), None, "{row:?}");
+            let err = security::users_key().expect_err("expected an error");
             assert!(matches!(err, SecurityError::NoKeyFound(_)), "{row:?}");
             assert_eq!(
                 err.to_string(),
@@ -34,7 +35,15 @@ fn keyfile_rows_match_go() {
                 "{row:?}"
             );
         } else if flag(row, "generated") {
-            let key = result.expect("generated key");
+            let err = security::users_key().expect_err("nothing is created on a read");
+            assert!(matches!(err, SecurityError::KeyMissing(_)), "{row:?}");
+            assert!(!path.exists(), "{row:?}");
+
+            storage::load_db();
+            storage::load_json_db();
+            security::init_admin_user_if_not_exists().expect("init admin");
+            let key = security::users_key().expect("generated key");
+            let _ = storage::close();
             assert_eq!(key.len() as i64, int_of(row, "length"), "{row:?}");
             assert!(
                 key.iter().all(|b| b"0123456789abcdef".contains(b)),
@@ -43,8 +52,8 @@ fn keyfile_rows_match_go() {
             assert_eq!(std::fs::read(&path).expect("key file"), key);
         } else {
             assert_eq!(
-                result.expect("key"),
-                str_field(row, "key").as_bytes(),
+                security::parse_users_key(&content).as_deref(),
+                Some(str_field(row, "key").as_bytes()),
                 "{row:?}"
             );
         }

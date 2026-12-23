@@ -53,6 +53,7 @@ fn setup() -> Store {
     cfg.api.schema.strict = false;
     cfg.security.authentication.enabled = false;
     globals::set_config(Some(Arc::new(cfg)));
+    security::write_key("0123456789abcdef".repeat(64).as_bytes()).expect("users key");
 
     storage::load_db();
     storage::load_json_db();

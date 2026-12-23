@@ -210,7 +210,15 @@ fn login_source_from_request() {
             headers: &[("X-Forwarded-For", "127.0.0.1")],
             proxies: &["10.0.0.2"],
             ip: "127.0.0.1",
-            local: true,
+            local: false,
+        },
+        Case {
+            name: "trusted proxy without a forwarding header",
+            peer: "127.0.0.1",
+            headers: &[],
+            proxies: &["127.0.0.1"],
+            ip: "127.0.0.1",
+            local: false,
         },
         Case {
             name: "invalid forwarded value",

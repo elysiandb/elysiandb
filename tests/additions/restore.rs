@@ -1162,6 +1162,7 @@ fn archive_without_accounts(dir: &Path) -> PathBuf {
     globals::set_config(Some(Arc::new(cfg)));
     storage::load_db();
     storage::load_json_db();
+    security::write_key("0123456789abcdef".repeat(64).as_bytes()).expect("users key");
     add_account_item("d1");
     backup::write_file(dir, elysiandb::gocompat::time::Time::now())
         .unwrap_or_else(|err| panic!("the backup failed: {err}"))
@@ -1447,4 +1448,86 @@ fn test_the_restore_command_runs_again_after_a_key_write_failure() {
     let output = output.to_string_lossy().into_owned();
     let (code, text) = run_binary(&config, &["backup", "--output", &output]);
     assert_eq!(code, Some(0), "{text}");
+}
+
+fn with_half_zeroed_key(archive: &[u8]) -> Vec<u8> {
+    let gz = elysiandb::archive::gzip::new_reader(archive).expect("a gzip archive");
+    let mut reader = elysiandb::archive::tar::Reader::new(gz);
+    let mut entries = Vec::new();
+    while let Some(header) = reader.next().expect("a tar archive") {
+        let mut data = Vec::new();
+        reader.read_to_end(&mut data).expect("an entry");
+        entries.push((header.name, data));
+    }
+
+    let mut manifest = Map::new();
+    elysiandb::gocompat::json::unmarshal(&entries[0].1, &mut manifest).expect("a manifest");
+    let mut sums = Map::new();
+    for (name, data) in entries.iter_mut().skip(1) {
+        if name.as_slice() == b"security/users.key" {
+            data[512..].fill(0);
+        }
+        let sum: String = elysiandb::crypto::sha256::sum256(data)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        sums.insert(
+            String::from_utf8_lossy(name).into_owned(),
+            Value::String(sum),
+        );
+    }
+    manifest.insert("files".to_string(), Value::Object(sums));
+    entries[0].1 = elysiandb::gocompat::json::marshal(&manifest).expect("a manifest");
+
+    let gz = elysiandb::archive::gzip::Writer::new_level(
+        Vec::new(),
+        elysiandb::archive::gzip::BEST_SPEED,
+    )
+    .expect("a gzip writer");
+    let mut writer = elysiandb::archive::tar::Writer::new(gz);
+    for (name, data) in &entries {
+        writer
+            .write_header(&elysiandb::archive::tar::Header {
+                name: name.clone(),
+                mode: 0o600,
+                size: data.len() as i64,
+                typeflag: elysiandb::archive::tar::TYPE_REG,
+                ..Default::default()
+            })
+            .expect("a header");
+        std::io::Write::write_all(&mut writer, data).expect("an entry");
+    }
+    writer.close().expect("close the archive");
+    let mut gz = writer.into_inner();
+    gz.close().expect("close the archive");
+    gz.get_ref().clone()
+}
+
+#[test]
+fn test_a_restore_refuses_a_users_key_with_a_zero_byte() {
+    let dir = TempDir::new();
+    let folder = dir.path().join("data");
+    let config = write_config(dir.path(), &folder, free_port());
+    let archives = dir.path().join("archives");
+    std::fs::create_dir_all(&archives).expect("create the archive folder");
+    let archives_text = archives.to_string_lossy().into_owned();
+    let (code, text) = run_binary(&config, &["backup", "--output", &archives_text]);
+    assert_eq!(code, Some(0), "the backup failed: {text}");
+    let archive = archives.join(names(&archives).remove(0));
+    let data = std::fs::read(&archive).expect("the archive");
+    std::fs::write(&archive, with_half_zeroed_key(&data)).expect("write the archive");
+    let key = std::fs::read(folder.join("users.key")).expect("the key");
+
+    let archive_text = archive.to_string_lossy().into_owned();
+    let (code, text) = run_binary(&config, &["restore", &archive_text, "--force"]);
+    assert_eq!(code, Some(1), "the restore was accepted: {text}");
+    assert!(
+        text.contains("security/users.key does not hold a valid key"),
+        "{text}"
+    );
+    assert!(!marker(&folder).exists(), "{text}");
+    assert_eq!(
+        std::fs::read(folder.join("users.key")).expect("the key"),
+        key
+    );
 }

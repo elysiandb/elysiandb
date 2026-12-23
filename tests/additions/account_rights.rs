@@ -140,6 +140,7 @@ fn init_cmd_store(mut cfg: Config) -> Option<TempDir> {
     globals::set_config(Some(Arc::new(cfg)));
     storage::load_db();
     storage::load_json_db();
+    security::write_key("0123456789abcdef".repeat(64).as_bytes()).expect("users key");
     dir
 }
 
@@ -399,6 +400,7 @@ fn output_on_a_failing_log(errno: i32, command: fn(), input: &str) -> String {
     let _hooks = HooksGuard(previous);
     storage::load_db();
     storage::load_json_db();
+    security::write_key("0123456789abcdef".repeat(64).as_bytes()).expect("users key");
     create_basic_user("bob", "password-one", Role::user());
 
     let _stdin = mock_stdin(input);

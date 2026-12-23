@@ -8,6 +8,7 @@ mod monitoring;
 mod server;
 mod stat;
 mod tcp;
+mod users_key;
 
 pub use acl::boot_acl;
 pub use admin_account::{refuse_damaged_admin, refuse_unreadable_admin};
@@ -33,3 +34,4 @@ pub use tcp::{
     AddrError, CLOSED_BY_CLIENT, CONNECTION_CLOSED, LINE_TOO_LONG, READ_TIMED_OUT, init_tcp,
     listen_tcp, resolve_tcp_addr, split_host_port, stop_tcp, tcp_listener_addr, tcp_worker_threads,
 };
+pub use users_key::{refuse_unusable_users_key, report_default_admin_failure};

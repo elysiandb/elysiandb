@@ -24,6 +24,7 @@ fn start(folder: &Path) {
     globals::set_config(Some(Arc::new(cfg)));
     storage::load_db();
     storage::load_json_db();
+    elysiandb::security::write_key("0123456789abcdef".repeat(64).as_bytes()).expect("users key");
 }
 
 fn seed_entity_without_name() {

@@ -45,6 +45,7 @@ fn setup_hook_test() -> Store {
     cfg.security.authentication.enabled = true;
     cfg.api.hooks.enabled = true;
     globals::set_config(Some(Arc::new(cfg)));
+    security::write_key("0123456789abcdef".repeat(64).as_bytes()).expect("users key");
 
     storage::load_db();
     storage::load_json_db();

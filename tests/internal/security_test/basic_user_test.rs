@@ -36,11 +36,12 @@ fn generate_key() {
 #[test]
 fn create_key_file_or_get_key_create() {
     let store = setup();
-
-    let key = security::create_key_file_or_get_key().expect("key");
-    assert!(!key.is_empty(), "empty key");
-
     let path = Path::new(&store.path()).join(security::KEY_FILENAME);
+    std::fs::remove_file(&path).expect("remove the key");
+
+    security::init_admin_user_if_not_exists().expect("init admin");
+
+    assert!(!security::users_key().expect("key").is_empty(), "empty key");
     assert!(path.exists(), "expected key file to exist");
 }
 
@@ -48,8 +49,8 @@ fn create_key_file_or_get_key_create() {
 fn create_key_file_or_get_key_read_same_key() {
     let _store = setup();
 
-    let k1 = security::create_key_file_or_get_key().expect("k1");
-    let k2 = security::create_key_file_or_get_key().expect("k2");
+    let k1 = security::users_key().expect("k1");
+    let k2 = security::users_key().expect("k2");
     assert_eq!(k1, k2, "expected same key, got {k1:?} and {k2:?}");
 }
 

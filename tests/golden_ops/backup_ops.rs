@@ -12,6 +12,7 @@ use elysiandb::globals;
 use elysiandb::gocompat::json::{self, Map};
 use elysiandb::gocompat::time::Time;
 use elysiandb::log::{self, Options as LogOptions};
+use elysiandb::security;
 use elysiandb::storage;
 
 use super::archives::archive;
@@ -77,6 +78,7 @@ fn each_backup_end_updates_the_status_and_logs_once() {
     let _restore = Restore;
     let capture = capture_logs();
     let _store = open_store();
+    security::write_key("0123456789abcdef".repeat(64).as_bytes()).expect("users key");
 
     api::write_entity(b"books", &mut object(r#"{"id":"b1"}"#));
     api::write_entity(b"books", &mut object(r#"{"id":"b2"}"#));
@@ -158,6 +160,7 @@ fn periodic_backups_log_their_failures_and_keep_the_newest_archives() {
     let _restore = Restore;
     let capture = capture_logs();
     let store = open_store();
+    security::write_key("0123456789abcdef".repeat(64).as_bytes()).expect("users key");
 
     let file = store.path().join("not-a-folder");
     std::fs::write(&file, b"x").expect("file");
@@ -369,6 +372,7 @@ fn a_backup_without_an_open_store_spools_its_entries_in_a_private_folder() {
     cfg.store.folder = dir.path().join("data").to_string_lossy().into_owned();
     globals::set_config(Some(Arc::new(cfg)));
     std::fs::create_dir(dir.path().join("data")).expect("data");
+    security::write_key("0123456789abcdef".repeat(64).as_bytes()).expect("users key");
 
     let mut src = backup::prepare(Time::now()).expect("prepare");
     let folders: Vec<_> = std::fs::read_dir(&spool)
@@ -438,6 +442,7 @@ fn deeply_nested_documents_are_backed_up_and_restored_without_recursion() {
     cfg.store.folder = dir.path().join("data").to_string_lossy().into_owned();
     cfg.store.shards = 4;
     globals::set_config(Some(Arc::new(cfg)));
+    security::write_key("0123456789abcdef".repeat(64).as_bytes()).expect("users key");
     storage::load_db();
 
     let bytes = deep_document();

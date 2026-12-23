@@ -8,10 +8,12 @@ mod login;
 mod login_guard;
 mod login_source;
 mod private_file;
+mod requested_host;
 mod session;
 mod session_cookie;
 mod token;
 mod user_auth;
+mod users_key;
 
 use std::sync::Arc;
 
@@ -35,11 +37,10 @@ pub use basic_user::{
     MIN_PASSWORD_LENGTH, ROLE_ADMIN, ROLE_USER, Role, SESSIONS_FILENAME, SecurityError,
     USER_ENTITY, authenticate_user, basic_user_exists, change_selected_user_password,
     change_selected_user_role, change_user_password, change_user_password_keeping_session,
-    change_user_role, check_basic_authentication, create_basic_user, create_key_file_or_get_key,
-    decoded_account_name, delete_basic_user, delete_selected_user, generate_key,
-    get_basic_user_by_username, init_admin_user_if_not_exists, init_basic_users_storage,
-    list_basic_users, parse_basic_header, set_check_basic_authentication, user_entity_schema,
-    validate_password, validate_username, write_key,
+    change_user_role, check_basic_authentication, create_basic_user, decoded_account_name,
+    delete_basic_user, delete_selected_user, generate_key, get_basic_user_by_username,
+    init_admin_user_if_not_exists, init_basic_users_storage, list_basic_users, parse_basic_header,
+    set_check_basic_authentication, user_entity_schema, validate_password, validate_username,
 };
 pub use cors::{cors, origin_is_allowed};
 pub use http_protection::{
@@ -54,9 +55,10 @@ pub use login::{
 };
 pub use login_guard::{Clock, reset_login_attempts, set_login_clock};
 pub use login_source::{
-    IpNet, LoginSource, login_source_from_addr, login_source_from_ip, login_source_from_request,
-    parse_ip, parse_network,
+    IpNet, LoginSource, login_source_for_password, login_source_from_addr, login_source_from_ip,
+    login_source_from_request, parse_ip, parse_network,
 };
+pub use requested_host::{RequestedHost, read_host, requested_host};
 pub use session::{
     SESSION_TTL, Session, SessionsFile, active_session_count, create_session,
     create_verified_session, credentials_fingerprint, current_session,
@@ -68,6 +70,11 @@ pub use session_cookie::{clear_session_cookie, request_is_secure, set_session_co
 pub use token::{check_token_authentication, set_check_token_authentication, token_matches};
 pub use user_auth::{
     Middleware, ROLE_KEY, SESSION_COOKIE_NAME, USERNAME_KEY, set_user_auth, user_auth,
+};
+pub use users_key::{
+    COMPLETE_KEY_LENGTH, KeyContent, check_users_key, parse_users_key, prepare_first_users_key,
+    report_short_users_key, users_key, users_key_content, users_key_in_service, users_key_path,
+    write_key,
 };
 
 fn config() -> Arc<Config> {

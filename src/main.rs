@@ -210,12 +210,17 @@ fn run() {
     }
     if uses_accounts(&args[0]) {
         boot::refuse_damaged_admin(args[0] == cmd::CHANGE_PASSWORD_COMMAND.as_bytes());
+        boot::refuse_unusable_users_key();
     }
     if args[0] == cmd::RESTORE_COMMAND.as_bytes()
+        || args[0] == cmd::RESET_COMMAND.as_bytes()
         || api::count_entities(security::USER_ENTITY.as_bytes()) > 0
         || args[0] == cmd::BACKUP_COMMAND.as_bytes()
             && api::entity_type_exists(security::USER_ENTITY.as_bytes())
     {
+        if args[0] == cmd::BACKUP_COMMAND.as_bytes() {
+            prepare_backup_key();
+        }
         security::protect_sessions_file();
     } else {
         init_admin();
@@ -248,7 +253,17 @@ fn uses_accounts(command: &[u8]) -> bool {
     .any(|name| command == name.as_bytes())
 }
 
+fn prepare_backup_key() {
+    if let Err(err) = security::prepare_first_users_key() {
+        log::error(
+            "cannot create the users key",
+            kv!["component" => "security", "err" => log::display(&err)],
+        );
+    }
+}
+
 fn init_admin() {
+    let first_start = api::count_entities(security::USER_ENTITY.as_bytes()) == 0;
     match security::init_admin_user_if_not_exists() {
         Ok(()) => {}
         Err(
@@ -268,10 +283,7 @@ fn init_admin() {
             "default admin creation failed",
             kv!["component" => "security", "err" => log::display(&err)],
         ),
-        Err(err) => log::error(
-            "default admin creation failed",
-            kv!["component" => "security", "err" => log::display(&err)],
-        ),
+        Err(err) => boot::report_default_admin_failure(&err, first_start),
     }
     security::protect_sessions_file();
 }

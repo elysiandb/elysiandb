@@ -289,6 +289,20 @@ fn capture(pattern: &str, raw: &[u8]) -> Option<String> {
     None
 }
 
+fn named_locally(data: Vec<u8>) -> Vec<u8> {
+    const RECORDED: &[u8] = b"Host: h\r\n";
+
+    match data.windows(RECORDED.len()).position(|w| w == RECORDED) {
+        Some(at) => [
+            &data[..at],
+            b"Host: localhost\r\n",
+            &data[at + RECORDED.len()..],
+        ]
+        .concat(),
+        None => data,
+    }
+}
+
 fn exchange(case: &Case, addr: SocketAddr, captured: &BTreeMap<String, String>) -> (Vec<u8>, bool) {
     let mut conn = TcpStream::connect(addr).unwrap_or_else(|e| panic!("{}: {e}", case.id));
     for (file, pause) in &case.steps {
@@ -302,6 +316,9 @@ fn exchange(case: &Case, addr: SocketAddr, captured: &BTreeMap<String, String>) 
             if text.contains(&placeholder) {
                 data = text.replace(&placeholder, value).into_bytes();
             }
+        }
+        if matches!(case.scenario.as_str(), "basic" | "user") {
+            data = named_locally(data);
         }
         let _ = conn.write_all(&data);
     }
