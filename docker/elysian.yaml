@@ -5,7 +5,6 @@ store:
   crashRecovery: { enabled: true, maxLogMB: 100 }
 server:
   http: { enabled: true, host: 0.0.0.0, port: 8089, allowedHosts: [] }
-  tcp:  { enabled: false, host: 0.0.0.0, port: 8088 }
 log:
   level: info
   format: text
