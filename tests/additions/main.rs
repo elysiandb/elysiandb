@@ -30,6 +30,7 @@ mod cached;
 mod checkpoint;
 mod checks;
 mod clients;
+mod closed_store;
 mod commit;
 mod crash_recovery_limits;
 mod damaged_admin;
