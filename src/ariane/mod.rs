@@ -22,6 +22,7 @@ mod pointintime;
 mod release;
 mod trigram;
 mod tx;
+mod unreadable;
 mod warm;
 
 pub use advisor::{
@@ -76,4 +77,6 @@ pub use trigram::{
     pattern_trigrams, posting_add, posting_each, posting_key, posting_remove, search_grams,
     search_spec,
 };
-pub use tx::{Tx, TxBytes};
+pub use tx::{Tx, TxBytes, is_too_deep_inferred_schema};
+pub use unreadable::Unreadable;
+pub(crate) use unreadable::shown_name;

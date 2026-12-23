@@ -1,11 +1,13 @@
 use crate::acl;
 use crate::engine;
 use crate::gocompat::errors::{self, BoxError};
-use crate::httpd::{RequestCtx, STATUS_BAD_REQUEST, STATUS_INTERNAL_SERVER_ERROR, STATUS_OK};
+use crate::httpd::{RequestCtx, STATUS_BAD_REQUEST, STATUS_OK};
 use crate::kv;
 use crate::transport::http::observe;
 
-use super::put_schema::{SchemaPayloadError, encode_storable, schema_fields};
+use super::put_schema::{
+    SchemaPayloadError, encode_storable, refuse_too_deep, report_unsaved, schema_fields,
+};
 
 fn refuse_type(ctx: &mut RequestCtx, err: &BoxError) {
     ctx.set_status_code(STATUS_BAD_REQUEST);
@@ -35,12 +37,16 @@ pub fn create_type_controller(ctx: &mut RequestCtx) {
             return;
         }
     };
+    if engine::schema_too_deep(&entity, &fields_raw) {
+        refuse_too_deep(ctx);
+
+        return;
+    }
 
     let storable = match engine::try_create_entity_type_with_schema(&entity, &fields_raw) {
         Ok(Some(storable)) => storable,
         Ok(None) => {
-            ctx.set_status_code(STATUS_INTERNAL_SERVER_ERROR);
-            ctx.set_body_string(r#"{"error":"Error processing request"}"#);
+            report_unsaved(ctx);
 
             return;
         }

@@ -35,7 +35,8 @@ fn merge_analyzed_schema_keeps_absent_fields_and_takes_the_latest_types() {
         b"inf",
         Some(&existing),
         &obj(vec![("a", Value::Number(5.0)), ("c", Value::Bool(true))]),
-    );
+    )
+    .expect("a schema");
 
     let got = field_type(field_of(&merged, &["a"]));
     if got != Some("number") {
@@ -79,7 +80,8 @@ fn merge_analyzed_schema_keeps_absent_fields_and_takes_the_latest_types() {
         b"m",
         Some(&manual),
         &obj(vec![("title", Value::Number(1.0))]),
-    );
+    )
+    .expect("a schema");
     let field = field_of(&merged, &["title"]);
     if field_type(field) != Some("number") || field.get("required") != Some(&Value::Bool(true)) {
         panic!("expected a type change to keep the required flag, got {field:?}");
@@ -91,7 +93,8 @@ fn merge_analyzed_schema_without_existing_schema() {
     let _serial = serial();
     set_schema_config(true);
 
-    let merged = schema::merge_analyzed_schema(b"inf", None, &obj(vec![("a", s("x"))]));
+    let merged =
+        schema::merge_analyzed_schema(b"inf", None, &obj(vec![("a", s("x"))])).expect("a schema");
     let field = field_of(&merged, &["a"]);
     if field_type(field) != Some("string") || field.get("required") != Some(&Value::Bool(true)) {
         panic!("expected the analyzed schema, got {field:?}");
@@ -109,7 +112,8 @@ fn merge_analyzed_schema_upgrades_unknown_types() {
         b"nul",
         Some(&existing),
         &obj(vec![("x", s("a")), ("y", Value::Null)]),
-    );
+    )
+    .expect("a schema");
 
     let got = field_type(field_of(&merged, &["x"]));
     if got != Some("string") {
@@ -147,7 +151,8 @@ fn merge_analyzed_schema_merges_nested_objects_and_arrays() {
                 Value::Array(vec![object(obj(vec![("qty", Value::Number(1.0))]))]),
             ),
         ]),
-    );
+    )
+    .expect("a schema");
 
     if field_type(field_of(&merged, &["author", "name"])) != Some("string")
         || field_type(field_of(&merged, &["author", "age"])) != Some("number")
@@ -187,7 +192,8 @@ fn merge_analyzed_schema_keeps_manual_flag_and_required_flags() {
         b"m",
         Some(&existing),
         &obj(vec![("title", s("x")), ("extra", Value::Number(1.0))]),
-    );
+    )
+    .expect("a schema");
 
     if merged.get("_manual") != Some(&Value::Bool(true)) {
         panic!("expected the manual flag to be kept, got {merged:?}");

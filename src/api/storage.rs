@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -22,9 +22,14 @@ use crate::uuid;
 use super::filter::filters_match_entity;
 use super::guard::{self, Guard, GuardError};
 use super::include::{apply_includes_with, extract_auto_includes, merge_includes};
+use super::kept::KeptCopies;
+use super::listing::ListedIds;
 use super::plan::{ListQuery, plan};
-use super::references::{batch_end, reference_count};
-use super::relationship::{extract_sub_entities, merge_with_existing};
+use super::references::{batch_end, nested_errors, reference_count};
+use super::relationship::{
+    extract_sub_entities, extract_sub_entities_keeping, merge_with_existing, relink_copies,
+};
+use super::unreadable::report_unreadable;
 
 pub const CORE_ENTITY_TYPE_PREFIX: &str = "_elysiandb_core_";
 
@@ -132,6 +137,17 @@ where
     e.update(f)
 }
 
+pub(super) fn rehearse<F>(f: F) -> Result<(), BoxError>
+where
+    F: FnMut(&mut Tx<'_>) -> Result<(), BoxError>,
+{
+    let Some(e) = db() else {
+        return Err(Box::new(NotOpen));
+    };
+
+    e.rehearse(f)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WriteFailure {
     Closed,
@@ -140,6 +156,7 @@ pub enum WriteFailure {
     ReferencePathTooLong,
     TooManyReferences,
     TooLarge,
+    Unreadable,
 }
 
 thread_local! {
@@ -164,6 +181,10 @@ impl std::error::Error for Unencodable {}
 fn failure_of(err: &BoxError) -> Option<WriteFailure> {
     if err.downcast_ref::<Unencodable>().is_some() {
         return Some(WriteFailure::Unencodable);
+    }
+
+    if errors::find::<ariane::Unreadable>(err.as_ref()).is_some() {
+        return Some(WriteFailure::Unreadable);
     }
 
     if err.downcast_ref::<NotOpen>().is_some()
@@ -206,6 +227,9 @@ pub fn note_write_failure(err: &BoxError) -> bool {
     let Some(failure) = failure_of(err) else {
         return false;
     };
+    if let Some(document) = errors::find::<ariane::Unreadable>(err.as_ref()) {
+        report_unreadable(document);
+    }
 
     WRITE_FAILURE.with(|f| {
         if f.get().is_none() {
@@ -224,6 +248,7 @@ fn failure_message(err: &BoxError) -> String {
         Some(WriteFailure::ReferencePathTooLong) => "reference path too long",
         Some(WriteFailure::TooManyReferences) => "too many references",
         Some(WriteFailure::TooLarge) => "write too large",
+        Some(WriteFailure::Unreadable) => "Error processing request",
         None if stops_import(err) => return err.to_string(),
         None => "Error processing request",
     };
@@ -247,6 +272,9 @@ pub(crate) fn log_write_error(op: &str, entity: &[u8], err: Result<(), BoxError>
     }
 
     note_write_failure(&err);
+    if failure_of(&err) == Some(WriteFailure::Unreadable) {
+        return;
+    }
     if refuses_references(&err) && op != "import" {
         return;
     }
@@ -432,6 +460,18 @@ pub fn delete_entity_by_id(entity: &[u8], id: &[u8]) {
     );
 }
 
+pub fn entity_ids(entity: &[u8]) -> Vec<Vec<u8>> {
+    let mut ids = Vec::new();
+    if let Some(engine) = db() {
+        engine.snapshot(entity).ascend(0, |doc| {
+            ids.push(doc.id().into_owned());
+            true
+        });
+    }
+
+    ids
+}
+
 pub fn entity_exists(entity: &[u8], id: &[u8]) -> bool {
     db().is_some_and(|e| e.snapshot(entity).get(id).is_some())
 }
@@ -461,6 +501,58 @@ pub fn delete_entity_documents(entity: &[u8]) {
     log_write_error("delete_documents", entity, reset_documents(entity));
 }
 
+fn read_schema_for_import(tx: &mut Tx<'_>, entity: &[u8]) {
+    if schema_enabled() && entity != schema_entity() {
+        tx.read_shared(schema_entity(), entity);
+    }
+}
+
+fn check_import_reads<T: ImportItem>(data: &BTreeMap<Vec<u8>, Vec<T>>, listed: &ListedIds) -> bool {
+    let mut entities: BTreeSet<Vec<u8>> = data.keys().cloned().collect();
+    let mut kept: BTreeSet<(Vec<u8>, Vec<u8>)> = BTreeSet::new();
+    for (entity, items) in data {
+        for item in items.iter().filter_map(ImportItem::document) {
+            let mut copy = deep_copy_document(item);
+            for sub in extract_sub_entities_keeping(entity, &mut copy, |sub| listed.keeps(sub)) {
+                if listed.covers(&sub) {
+                    continue;
+                }
+                let name = string_field(&sub, "@entity").to_vec();
+                if !data.contains_key(&name) || name > *entity {
+                    kept.insert((name.clone(), string_field(&sub, "id").to_vec()));
+                }
+                entities.insert(name);
+            }
+        }
+    }
+    let result = update(|tx| {
+        for entity in &entities {
+            read_schema_for_import(tx, entity);
+        }
+        for (entity, id) in &kept {
+            tx.read(entity, id);
+        }
+        Ok(())
+    });
+    let Err(err) = result else {
+        return true;
+    };
+    if failure_of(&err) != Some(WriteFailure::Unreadable) {
+        return true;
+    }
+    log_write_error("import", b"*", Err(err));
+
+    false
+}
+
+fn empty_for_import(entity: &[u8]) -> Result<(), BoxError> {
+    update(|tx| {
+        read_schema_for_import(tx, entity);
+        tx.reset_entity(entity);
+        Ok(())
+    })
+}
+
 #[derive(Debug)]
 struct ValidationFailed;
 
@@ -487,7 +579,7 @@ pub(crate) fn schema_strict() -> bool {
     current_config().api.schema.strict
 }
 
-fn schema_entity() -> &'static [u8] {
+pub(super) fn schema_entity() -> &'static [u8] {
     schema::SCHEMA_ENTITY.as_bytes()
 }
 
@@ -596,11 +688,7 @@ fn write_entity_tx_as(
         return errors;
     }
 
-    let has_id = matches!(data.get("id"), Some(Value::String(s)) if !s.is_empty());
-    if !has_id {
-        data.insert("id".to_string(), Value::String(uuid::new_v7()));
-    }
-
+    ensure_document_id(data);
     write_sub_entities(tx, entity, data, owner);
 
     persist_entity(tx, entity, data, fields);
@@ -609,26 +697,120 @@ fn write_entity_tx_as(
     Vec::new()
 }
 
-fn write_sub_entities(tx: &mut Tx<'_>, entity: &[u8], data: &mut Map, owner: Option<&[u8]>) {
-    let subs = extract_sub_entities(entity, data);
-    for mut sub in subs {
-        let sub_entity = match sub.remove("@entity").as_ref() {
-            Some(Value::String(s)) => s.clone(),
-            _ => String::new(),
-        };
-        let id = string_field(&sub, "id").to_vec();
-        let existing = tx.read(sub_entity.as_bytes(), &id);
-        let fields = sub_entity_owner_fields(&mut sub, existing.is_some(), owner);
-        let mut merged = merge_with_existing(sub, existing);
-        write_entity_tx_as(
-            tx,
-            sub_entity.as_bytes(),
-            &mut merged,
-            false,
-            &fields,
-            owner,
-        );
+fn write_imported_document(
+    tx: &mut Tx<'_>,
+    entity: &[u8],
+    data: &mut Map,
+    listed: &ListedIds,
+    kept: &mut KeptCopies,
+) -> Vec<ValidationError> {
+    let errors = validate_write(tx, entity, data, false);
+    if !errors.is_empty() {
+        return errors;
     }
+
+    ensure_document_id(data);
+    for sub in extract_sub_entities_keeping(entity, data, |copy| listed.keeps(copy)) {
+        if !listed.covers(&sub) {
+            let name = string_field(&sub, "@entity").to_vec();
+            kept.record(&name, &sub);
+            let errors = write_sub_entity(tx, sub, None, listed);
+            if !errors.is_empty() {
+                return nested_errors(&name, "", errors);
+            }
+        }
+    }
+
+    kept.record(entity, data);
+    persist_entity(tx, entity, data, &ByteFields::new());
+    update_schema_if_needed(tx, entity, data);
+
+    Vec::new()
+}
+
+fn ensure_document_id(data: &mut Map) {
+    let has_id = matches!(data.get("id"), Some(Value::String(s)) if !s.is_empty());
+    if !has_id {
+        data.insert("id".to_string(), Value::String(uuid::new_v7()));
+    }
+}
+
+fn write_sub_entities(tx: &mut Tx<'_>, entity: &[u8], data: &mut Map, owner: Option<&[u8]>) {
+    for sub in extract_sub_entities(entity, data) {
+        write_sub_entity(tx, sub, owner, &ListedIds::default());
+    }
+}
+
+pub(super) struct SubEntity {
+    pub(super) entity: String,
+    pub(super) doc: Map,
+    fields: ByteFields,
+}
+
+fn is_readable(tx: &mut Tx<'_>, entity: &[u8], id: &[u8]) -> bool {
+    match tx.try_read(entity, id) {
+        Ok(found) => found.is_some(),
+        Err(err) => {
+            if let Some(document) = errors::find::<ariane::Unreadable>(err.as_ref()) {
+                report_unreadable(document);
+            }
+            false
+        }
+    }
+}
+
+pub(super) fn relink_readable_copies(tx: &mut Tx<'_>, data: &mut Map) {
+    relink_copies(data, |entity, id| is_readable(tx, entity, id));
+}
+
+pub(super) fn load_sub_entity(
+    tx: &mut Tx<'_>,
+    mut sub: Map,
+    owner: Option<&[u8]>,
+    listed: &ListedIds,
+) -> SubEntity {
+    let entity = match sub.remove("@entity").as_ref() {
+        Some(Value::String(s)) => s.clone(),
+        _ => String::new(),
+    };
+    let id = string_field(&sub, "id").to_vec();
+    let mut existing = tx.read(entity.as_bytes(), &id);
+    if let Some(existing) = &mut existing {
+        relink_copies(existing, |entity, id| {
+            !listed.drops(entity, id) && is_readable(tx, entity, id)
+        });
+    }
+    let fields = sub_entity_owner_fields(&mut sub, existing.is_some(), owner);
+
+    SubEntity {
+        entity,
+        doc: merge_with_existing(sub, existing),
+        fields,
+    }
+}
+
+pub(super) fn check_sub_entity(tx: &mut Tx<'_>, sub: &SubEntity) -> Vec<ValidationError> {
+    validate_write(tx, sub.entity.as_bytes(), &sub.doc, false)
+}
+
+pub(super) fn store_sub_entity(tx: &mut Tx<'_>, sub: &SubEntity) {
+    persist_entity(tx, sub.entity.as_bytes(), &sub.doc, &sub.fields);
+    update_schema_if_needed(tx, sub.entity.as_bytes(), &sub.doc);
+}
+
+pub(super) fn write_sub_entity(
+    tx: &mut Tx<'_>,
+    sub: Map,
+    owner: Option<&[u8]>,
+    listed: &ListedIds,
+) -> Vec<ValidationError> {
+    let sub = load_sub_entity(tx, sub, owner, listed);
+    let errors = check_sub_entity(tx, &sub);
+    if errors.is_empty() {
+        store_sub_entity(tx, &sub);
+    }
+
+    errors
 }
 
 fn sub_entity_owner_fields(sub: &mut Map, exists: bool, owner: Option<&[u8]>) -> ByteFields {
@@ -646,43 +828,60 @@ fn sub_entity_owner_fields(sub: &mut Map, exists: bool, owner: Option<&[u8]>) ->
     fields
 }
 
-fn manual_schema(entity: &[u8], fields_raw: &Map) -> Map {
-    let fields = schema::map_to_fields(fields_raw);
-
-    let entity_schema = schema::Entity {
-        id: entity.to_vec(),
-        fields,
-    };
-
-    let mut storable = schema::schema_entity_to_storable_structure(&entity_schema);
-    storable.insert("_manual".to_string(), Value::Bool(true));
-
-    storable
-}
+pub const SCHEMA_TOO_DEEP_MESSAGE: &str = "schema is too deep: at most 10000 levels";
 
 pub fn update_entity_schema(entity: &[u8], fields_raw: &Map) -> Map {
-    let mut storable = manual_schema(entity, fields_raw);
-    write_entity_bytes(schema_entity(), &mut storable, &ByteFields::id(entity));
+    try_update_entity_schema(entity, fields_raw).unwrap_or_default()
+}
 
-    storable
+fn manual_schema(entity: &[u8], fields_raw: &Map) -> Option<Map> {
+    let entity_schema = schema::Entity {
+        id: entity.to_vec(),
+        fields: schema::map_to_fields(fields_raw),
+    };
+
+    let mut storable = schema::storable_within_limit(&entity_schema)?;
+    storable.insert("_manual".to_string(), Value::Bool(true));
+
+    Some(storable)
+}
+
+pub fn schema_too_deep(entity: &[u8], fields_raw: &Map) -> bool {
+    manual_schema(entity, fields_raw).is_none()
+}
+
+pub fn try_update_entity_schema(entity: &[u8], fields_raw: &Map) -> Option<Map> {
+    save_manual_schema(entity, fields_raw, false).ok().flatten()
 }
 
 pub fn try_create_entity_type_with_schema(
     entity: &[u8],
     fields_raw: &Map,
 ) -> Result<Option<Map>, BoxError> {
-    let mut storable = manual_schema(entity, fields_raw);
+    save_manual_schema(entity, fields_raw, true)
+}
+
+fn save_manual_schema(
+    entity: &[u8],
+    fields_raw: &Map,
+    new_type: bool,
+) -> Result<Option<Map>, BoxError> {
+    let Some(mut storable) = manual_schema(entity, fields_raw) else {
+        return Ok(None);
+    };
     let fields = ByteFields::id(entity);
     fields.apply(&mut storable);
     let mut written = None;
     let mut taken = false;
     let result = update(|tx| {
-        tx.exists(schema_entity(), entity);
-        taken = tx.type_exists(entity);
-        if taken {
-            return Ok(());
+        if new_type {
+            tx.exists(schema_entity(), entity);
+            taken = tx.type_exists(entity);
+            if taken {
+                return Ok(());
+            }
+            tx.ensure_type(entity);
         }
-        tx.ensure_type(entity);
         let mut attempt = deep_copy_document(&storable);
         write_entity_tx(tx, schema_entity(), &mut attempt, true, &fields);
         written = Some(attempt);
@@ -690,7 +889,7 @@ pub fn try_create_entity_type_with_schema(
         Ok(())
     });
     let saved = result.is_ok();
-    log_write_error("create_type", entity, result);
+    log_write_error("write", entity, result);
     if taken {
         return Err(type_taken(entity));
     }
@@ -753,7 +952,7 @@ fn put_document(
     tx.put_bytes(entity, id, value, decoded)
 }
 
-fn persist_entity(tx: &mut Tx<'_>, entity: &[u8], data: &Map, fields: &ByteFields) {
+pub(super) fn persist_entity(tx: &mut Tx<'_>, entity: &[u8], data: &Map, fields: &ByteFields) {
     let id = fields
         .value_in(data, "id")
         .unwrap_or_else(|| string_field(data, "id"));
@@ -769,7 +968,7 @@ fn persist_entity(tx: &mut Tx<'_>, entity: &[u8], data: &Map, fields: &ByteField
     tx.ensure_type(entity);
 }
 
-fn update_schema_if_needed(tx: &mut Tx<'_>, entity: &[u8], data: &Map) {
+pub(super) fn update_schema_if_needed(tx: &mut Tx<'_>, entity: &[u8], data: &Map) {
     if !schema_enabled() || entity == schema_entity() {
         return;
     }
@@ -783,7 +982,9 @@ fn update_schema_if_needed(tx: &mut Tx<'_>, entity: &[u8], data: &Map) {
     }
 
     let schema_fields = ByteFields::id(entity);
-    let mut merged = schema::merge_analyzed_schema(entity, current.as_deref(), data);
+    let Some(mut merged) = schema::merge_analyzed_schema(entity, current.as_deref(), data) else {
+        return;
+    };
     if let Some(current) = &current {
         if merged == **current {
             return;
@@ -865,38 +1066,77 @@ pub fn get_entity_schema(entity: &[u8]) -> Option<Map> {
     read_entity_by_id(schema_entity(), entity)
 }
 
-fn delete_all_entities_tx(tx: &mut Tx<'_>, entity: &[u8]) {
-    let current = tx.read(schema_entity(), entity);
-    if !schema::is_manual_schema(entity, current.as_ref()) {
-        tx.delete(schema_entity(), entity);
-    }
+fn delete_all_entities_tx(tx: &mut Tx<'_>, entity: &[u8]) -> Result<Option<BoxError>, BoxError> {
+    let damaged = match tx.try_read(schema_entity(), entity) {
+        Ok(current) => {
+            if !current
+                .as_ref()
+                .is_some_and(|current| schema::is_manual_schema(entity, Some(current)))
+            {
+                tx.delete(schema_entity(), entity);
+            }
+            None
+        }
+        Err(err) => {
+            if !errors::find::<ariane::Unreadable>(err.as_ref())
+                .is_some_and(ariane::Unreadable::is_damaged)
+            {
+                return Err(err);
+            }
+            tx.delete(schema_entity(), entity);
+            Some(err)
+        }
+    };
 
     tx.reset_entity(entity);
     tx.drop_type(entity);
+
+    Ok(damaged)
+}
+
+fn log_removed_schema(entity: &[u8], err: &BoxError) {
+    API_LOG.error(
+        "removing an unreadable schema with its entity type",
+        kv!["entity" => entity, "err" => log::display(err)],
+    );
 }
 
 pub fn delete_all_entities(entity: &[u8]) {
-    log_write_error(
-        "delete_all",
-        entity,
-        update(|tx| {
-            delete_all_entities_tx(tx, entity);
-            Ok(())
-        }),
-    );
+    try_delete_all_entities(entity);
+}
+
+pub fn try_delete_all_entities(entity: &[u8]) -> bool {
+    let mut damaged = None;
+    let result = update(|tx| {
+        damaged = delete_all_entities_tx(tx, entity)?;
+        Ok(())
+    });
+    let deleted = result.is_ok();
+    if let Some(err) = damaged.filter(|_| deleted) {
+        log_removed_schema(entity, &err);
+    }
+    log_write_error("delete_all", entity, result);
+
+    deleted
 }
 
 pub fn delete_all() {
-    log_write_error(
-        "delete_all",
-        b"*",
-        update(|tx| {
-            for entity in list_entity_types() {
-                delete_all_entities_tx(tx, &entity);
+    let mut damaged = Vec::new();
+    let result = update(|tx| {
+        damaged.clear();
+        for entity in list_entity_types() {
+            if let Some(err) = delete_all_entities_tx(tx, &entity)? {
+                damaged.push((entity, err));
             }
-            Ok(())
-        }),
-    );
+        }
+        Ok(())
+    });
+    if result.is_ok() {
+        for (entity, err) in &damaged {
+            log_removed_schema(entity, err);
+        }
+    }
+    log_write_error("delete_all", b"*", result);
 }
 
 pub fn update_entity_by_id(entity: &[u8], id: &[u8], updated: &Map) -> Option<Map> {
@@ -920,7 +1160,7 @@ pub fn update_entity_by_id_as(
     result
 }
 
-pub(crate) fn update_entity_by_id_tx(
+fn update_entity_by_id_tx(
     tx: &mut Tx<'_>,
     entity: &[u8],
     id: &[u8],
@@ -929,10 +1169,12 @@ pub(crate) fn update_entity_by_id_tx(
 ) -> Option<Map> {
     let mut existing = tx.read(entity, id)?;
 
-    existing.extend(deep_copy_document(updated));
+    let mut sent = deep_copy_document(updated);
+    sent.retain(|key, value| existing.get(key) != Some(value));
+    write_sub_entities(tx, entity, &mut sent, owner);
+    existing.extend(sent);
+    relink_readable_copies(tx, &mut existing);
     existing.insert("id".to_string(), Value::String(text_of(id)));
-
-    write_sub_entities(tx, entity, &mut existing, owner);
 
     persist_entity(tx, entity, &existing, &ByteFields::id(id));
     update_schema_if_needed(tx, entity, &existing);
@@ -1098,8 +1340,39 @@ fn unwritten_rejection<T: ImportItem>(
 }
 
 pub fn import_all<T: ImportItem>(data: &mut BTreeMap<Vec<u8>, Vec<T>>) -> Vec<ImportRejection> {
+    if let Some(rejections) = try_import_all(data) {
+        return rejections;
+    }
+
+    let mut rejections = Vec::new();
+    for (entity, items) in data.iter() {
+        for (index, item) in items.iter().enumerate() {
+            let message = "Error processing request";
+            rejections.push(unwritten_rejection(entity, index, item, message));
+        }
+    }
+
+    rejections
+}
+
+pub fn try_import_all<T: ImportItem>(
+    data: &mut BTreeMap<Vec<u8>, Vec<T>>,
+) -> Option<Vec<ImportRejection>> {
+    try_import_listed(data, &ListedIds::default()).map(|(rejections, _, _)| rejections)
+}
+
+pub fn try_import_listed<T: ImportItem>(
+    data: &mut BTreeMap<Vec<u8>, Vec<T>>,
+    listed: &ListedIds,
+) -> Option<(Vec<ImportRejection>, bool, KeptCopies)> {
+    if !check_import_reads(data, listed) {
+        return None;
+    }
+
     let mut rejections = Vec::new();
     let mut stopped: Option<String> = None;
+    let mut may_have_written = false;
+    let mut kept = KeptCopies::default();
     for (entity, items) in data.iter_mut() {
         if stopped.is_none()
             && let Some(err) = storage::write_refusal()
@@ -1108,16 +1381,21 @@ pub fn import_all<T: ImportItem>(data: &mut BTreeMap<Vec<u8>, Vec<T>>) -> Vec<Im
             stopped = Some(err.to_string());
         }
         let mut abandoned = stopped.clone();
-        if abandoned.is_none()
-            && let Err(err) = reset_documents(entity)
-        {
-            abandoned = Some(failure_message(&err));
-            if stops_import(&err) {
-                stopped.clone_from(&abandoned);
+        if abandoned.is_none() && items.is_empty() {
+            match empty_for_import(entity) {
+                Ok(()) => may_have_written = true,
+                Err(err) => {
+                    abandoned = Some(failure_message(&err));
+                    if stops_import(&err) {
+                        may_have_written = true;
+                        stopped.clone_from(&abandoned);
+                    }
+                    log_write_error("delete_documents", entity, Err(err));
+                }
             }
-            log_write_error("delete_documents", entity, Err(err));
         }
 
+        let mut emptied = items.is_empty();
         let mut written = 0;
         let mut start = 0;
         while abandoned.is_none() && start < items.len() {
@@ -1128,9 +1406,15 @@ pub fn import_all<T: ImportItem>(data: &mut BTreeMap<Vec<u8>, Vec<T>>) -> Vec<Im
             });
             let mut invalid: Vec<ImportRejection> = Vec::new();
             let mut attempts: Vec<(usize, Map)> = Vec::new();
+            let mut batch_kept = KeptCopies::default();
             let result = update(|tx| {
                 invalid = Vec::new();
                 attempts = Vec::new();
+                batch_kept = KeptCopies::default();
+                if !emptied {
+                    read_schema_for_import(tx, entity);
+                    tx.reset_entity(entity);
+                }
                 for (index, item) in items.iter().enumerate().take(end).skip(start) {
                     let Some(item) = item.document() else {
                         let empty = Map::new();
@@ -1142,19 +1426,28 @@ pub fn import_all<T: ImportItem>(data: &mut BTreeMap<Vec<u8>, Vec<T>>) -> Vec<Im
                         std::panic::panic_any(NULL_DOCUMENT_PANIC.to_string());
                     };
                     let mut attempt = deep_copy_document(item);
-                    let errs = write_entity_tx(tx, entity, &mut attempt, false, &ByteFields::new());
+                    let mark = batch_kept.mark();
+                    let errs =
+                        write_imported_document(tx, entity, &mut attempt, listed, &mut batch_kept);
                     if !errs.is_empty() {
+                        batch_kept.rewind(mark);
                         invalid.push(new_import_rejection(entity, index, item, errs));
                         continue;
                     }
                     attempts.push((index, attempt));
+                }
+                if !emptied && attempts.is_empty() {
+                    return Err(Box::new(ValidationFailed));
                 }
                 Ok(())
             });
 
             match result {
                 Ok(()) => {
+                    emptied = true;
+                    may_have_written = true;
                     written += attempts.len();
+                    kept.merge(batch_kept);
                     for (index, attempt) in attempts {
                         if let Some(item) = items[index].document_mut() {
                             replace_contents(item, attempt);
@@ -1162,10 +1455,16 @@ pub fn import_all<T: ImportItem>(data: &mut BTreeMap<Vec<u8>, Vec<T>>) -> Vec<Im
                     }
                     rejections.append(&mut invalid);
                 }
+                Err(err) if err.downcast_ref::<ValidationFailed>().is_some() => {
+                    rejections.append(&mut invalid);
+                }
                 Err(err) => {
                     let message = failure_message(&err);
                     if stops_import(&err) {
+                        may_have_written = true;
                         stopped = Some(message.clone());
+                    }
+                    if stopped.is_some() || !emptied {
                         abandoned = Some(message.clone());
                     }
                     log_write_error("import", entity, Err(err));
@@ -1196,7 +1495,7 @@ pub fn import_all<T: ImportItem>(data: &mut BTreeMap<Vec<u8>, Vec<T>>) -> Vec<Im
         );
     }
 
-    rejections
+    Some((rejections, may_have_written, kept))
 }
 
 #[derive(Clone, Debug, Default)]

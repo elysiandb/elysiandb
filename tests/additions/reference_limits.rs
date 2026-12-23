@@ -1227,7 +1227,7 @@ fn test_import_checks_nested_entities_of_an_entity_it_replaces() {
         (b"aaa".to_vec(), vec![item("a1")]),
         (b"owners".to_vec(), vec![fresh.clone()]),
     ]);
-    assert_eq!(api::import_reference_rejections(&before).len(), 1);
+    assert!(api::import_reference_rejections(&before).is_empty());
 
     let after: BTreeMap<Vec<u8>, Vec<Map>> = BTreeMap::from([
         (b"owners".to_vec(), vec![fresh]),
@@ -1238,7 +1238,8 @@ fn test_import_checks_nested_entities_of_an_entity_it_replaces() {
 
 fn import_refused(dump: &mut BTreeMap<Vec<u8>, Vec<Map>>) -> bool {
     api::take_write_failure();
-    let rejected = api::import_all(dump);
+    let listed = api::ListedIds::of(dump);
+    let (rejected, _, _) = api::try_import_listed(dump, &listed).expect("the dump is readable");
     let refused = matches!(
         api::take_write_failure(),
         Some(WriteFailure::ReferencePathTooLong | WriteFailure::TooManyReferences)
@@ -1258,7 +1259,38 @@ fn import_refused(dump: &mut BTreeMap<Vec<u8>, Vec<Map>>) -> bool {
     refused
 }
 
-const SCHEMA_CASE: &str = "a nested entity that breaks a manual schema, then another one";
+#[test]
+fn test_import_checks_and_imports_refuse_the_same_nested_document() {
+    let _setup = crate::hook::setup_with(|cfg| {
+        open_config(cfg);
+        cfg.api.schema.enabled = true;
+    });
+    api::update_entity_schema(b"owners", &map(r#"{"name":"string"}"#));
+    let item = map(&body("i1", "x", &owner_link("o1", "name", "5")));
+    let mut dump: BTreeMap<Vec<u8>, Vec<Map>> = BTreeMap::from([(ENTITY.to_vec(), vec![item])]);
+
+    let checked = api::import_reference_rejections(&dump);
+    assert_eq!(checked.len(), 1, "{checked:?}");
+    assert!(
+        checked[0].errors.iter().any(|e| e.field == "x.name"),
+        "{checked:?}"
+    );
+
+    api::take_write_failure();
+    let listed = api::ListedIds::of(&dump);
+    let (rejected, _, _) =
+        api::try_import_listed(&mut dump, &listed).expect("the dump is readable");
+    assert_eq!(rejected.len(), 1, "{rejected:?}");
+    assert!(
+        rejected[0].errors.iter().any(|e| e.field == "name"
+            && e.message
+                .starts_with(r#"nested document of entity "owners": "#)),
+        "{rejected:?}"
+    );
+    assert_eq!(api::take_write_failure(), None);
+    assert!(stored(ENTITY, "i1").is_none());
+    assert!(stored(b"owners", "o1").is_none());
+}
 
 #[test]
 fn test_import_checks_and_imports_agree_with_stored_documents() {
@@ -1301,7 +1333,7 @@ fn test_import_checks_and_imports_agree_with_stored_documents() {
             true,
         ),
         (
-            "an entity imported later keeps its stored documents until then",
+            "a listed document wins over its copy in an earlier entity",
             MAX_REFERENCES,
             vec![
                 (
@@ -1310,10 +1342,10 @@ fn test_import_checks_and_imports_agree_with_stored_documents() {
                 ),
                 (b"owners".to_vec(), vec![body("o1", "name", r#""fresh""#)]),
             ],
-            true,
+            false,
         ),
         (
-            "an entity imported earlier is replaced first",
+            "a listed document wins over its copy in a later entity",
             MAX_REFERENCES,
             vec![
                 (b"owners".to_vec(), vec![body("o1", "name", r#""fresh""#)]),
@@ -1325,7 +1357,7 @@ fn test_import_checks_and_imports_agree_with_stored_documents() {
             false,
         ),
         (
-            "a document written earlier in the same entity",
+            "a listed document wins over its copy in the same entity",
             0,
             vec![(
                 b"owners".to_vec(),
@@ -1334,7 +1366,7 @@ fn test_import_checks_and_imports_agree_with_stored_documents() {
                     body("o2", "peer", &owner_link("o1", "extra", &extra())),
                 ],
             )],
-            true,
+            false,
         ),
         (
             "a stored document of an entity the import empties",
@@ -1422,29 +1454,10 @@ fn test_import_checks_and_imports_agree_with_stored_documents() {
             )],
             true,
         ),
-        (
-            SCHEMA_CASE,
-            0,
-            vec![(
-                ENTITY.to_vec(),
-                vec![format!(
-                    r#"{{"id":"i1","x":{{"@entity":"owners","id":"o1","name":5,"a":{}}},"y":{}}}"#,
-                    references(half + 1),
-                    owner_link("o1", "b", &references(MAX_REFERENCES - half))
-                )],
-            )],
-            false,
-        ),
     ];
 
     for (name, stored_friends, entities, refused) in cases {
-        let _setup = crate::hook::setup_with(|cfg| {
-            open_config(cfg);
-            cfg.api.schema.enabled = name == SCHEMA_CASE;
-        });
-        if name == SCHEMA_CASE {
-            api::update_entity_schema(b"owners", &map(r#"{"name":"string"}"#));
-        }
+        let _setup = crate::hook::setup_with(open_config);
         if stored_friends > 0 {
             write_owner("o1", stored_friends);
         }

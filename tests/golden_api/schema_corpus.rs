@@ -174,7 +174,8 @@ fn schema_corpus_matches_go() {
                 set_config(false);
                 let existing = &analyzed[index_field(row, "existing")];
                 let doc = decode(str_field(row, "doc"));
-                let out = schema::merge_analyzed_schema(b"ent", Some(existing), &doc);
+                let out =
+                    schema::merge_analyzed_schema(b"ent", Some(existing), &doc).expect("a schema");
                 assert_eq!(encode(&out), str_field(row, "out"), "line {line}");
                 merge += 1;
             }

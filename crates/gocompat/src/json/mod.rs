@@ -16,6 +16,8 @@ pub use encode::{Encode, EncodeQuoted, EncodeState, compact, indent, marshal, ma
 pub use error::{Error, ErrorKind, Expected, Kind, Path, PathSegment, Subject};
 pub use fold::{append_folded_name, fold_name};
 pub use quote::{append_quote_text, append_string, quote_text};
-pub use scanner::{Scan, Scanner, SyntaxError, SyntaxReason, check_valid, valid};
+pub use scanner::{
+    MAX_NESTING_DEPTH, Scan, Scanner, SyntaxError, SyntaxReason, check_valid, valid,
+};
 pub use stream::{Decoder, Encoder, Token};
 pub use value::{Map, Value, unmarshal_value, unmarshal_value_with_integers};

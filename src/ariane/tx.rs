@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -6,14 +7,16 @@ use std::time::{Duration, Instant};
 
 use crate::durable::find_errno;
 use crate::gocompat::errors::BoxError;
-use crate::gocompat::json::{self, Map, Value};
+use crate::gocompat::json::{self, Map, SyntaxReason, Value};
 use crate::journal::{self, Kind, Record, Ticket};
 use crate::log;
+use crate::schema::SCHEMA_ENTITY;
 use crate::sync::MutexGuard;
 
 use super::engine::{ENGINE_LOG, Engine, Error, WRITE_FAILURES};
 use super::entity::{DocRef, Entity, EntityState, Prepared, decode_doc, decode_map};
 use super::indexkey::{RefPath, limited_document_refs, unique_document_refs};
+use super::unreadable::Unreadable;
 use super::warm::{Warm, WarmDoc};
 
 const OPTIMISTIC_ATTEMPTS: usize = 8;
@@ -50,6 +53,24 @@ pub struct Tx<'e> {
     decoded: HashMap<Vec<u8>, Decoded>,
     failure: Option<BoxError>,
     ensured: BTreeSet<Vec<u8>>,
+    rehearsal: bool,
+}
+
+struct Writing<'e>(&'e Engine);
+
+impl Drop for Writing<'_> {
+    fn drop(&mut self) {
+        self.0.writers.done();
+    }
+}
+
+const INFERRED_SCHEMA_START: &[u8] = br#"{"fields":{"#;
+
+pub fn is_too_deep_inferred_schema(value: &[u8], err: &json::Error) -> bool {
+    value.starts_with(INFERRED_SCHEMA_START)
+        && err
+            .syntax()
+            .is_some_and(|err| matches!(err.reason, SyntaxReason::NestingTooDeep))
 }
 
 fn doc_key(entity: &[u8], id: &[u8]) -> Vec<u8> {
@@ -104,7 +125,13 @@ impl Engine {
             decoded: HashMap::new(),
             failure: None,
             ensured: BTreeSet::new(),
+            rehearsal: false,
         }
+    }
+
+    fn writing(&self) -> Writing<'_> {
+        self.writers.add(1);
+        Writing(self)
     }
 
     pub fn update<F>(&self, mut f: F) -> Result<(), BoxError>
@@ -115,14 +142,7 @@ impl Engine {
             return Err(Box::new(Error::Closed));
         }
 
-        self.writers.add(1);
-        struct Done<'a>(&'a Engine);
-        impl Drop for Done<'_> {
-            fn drop(&mut self) {
-                self.0.writers.done();
-            }
-        }
-        let _done = Done(self);
+        let _writing = self.writing();
 
         self.wait_for_dirty();
         self.wait_for_backlog();
@@ -130,10 +150,11 @@ impl Engine {
         let mut attempt = 0usize;
         loop {
             let mut tx = self.new_tx();
-            f(&mut tx)?;
+            let result = f(&mut tx);
             if let Some(err) = tx.failure.take() {
                 return Err(err);
             }
+            result?;
 
             match self.commit(&mut tx) {
                 Err(err) if super::engine::is_error(err.as_ref(), Error::Conflict) => {
@@ -154,6 +175,25 @@ impl Engine {
         }
     }
 
+    pub(crate) fn rehearse<F>(&self, mut f: F) -> Result<(), BoxError>
+    where
+        F: FnMut(&mut Tx<'_>) -> Result<(), BoxError>,
+    {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(Box::new(Error::Closed));
+        }
+
+        let _writing = self.writing();
+        let mut tx = self.new_tx();
+        tx.rehearsal = true;
+        let result = f(&mut tx);
+        if let Some(err) = tx.failure.take() {
+            return Err(err);
+        }
+
+        result
+    }
+
     fn update_locked<F>(&self, mut names: BTreeSet<Vec<u8>>, f: &mut F) -> Result<(), BoxError>
     where
         F: FnMut(&mut Tx<'_>) -> Result<(), BoxError>,
@@ -168,10 +208,11 @@ impl Engine {
                 ents.iter().map(|ent| ent.lock_for_commit()).collect();
 
             let mut tx = self.new_tx();
-            f(&mut tx)?;
+            let result = f(&mut tx);
             if let Some(err) = tx.failure.take() {
                 return Err(err);
             }
+            result?;
 
             let written = self.written_entities(&tx);
             let held = |n: &Vec<u8>| ents.iter().any(|ent| ent.name == *n);
@@ -613,7 +654,13 @@ impl<'e> Tx<'e> {
         let lsn = doc.lsn();
         self.reads.entry(key).or_insert(lsn);
 
-        doc.bytes().ok().map(TxBytes::Stored)
+        match doc.bytes() {
+            Ok(bytes) => Some(TxBytes::Stored(bytes)),
+            Err(err) => {
+                self.fail_read(entity, id, &err);
+                None
+            }
+        }
     }
 
     pub fn read_shared(&mut self, entity: &[u8], id: &[u8]) -> Option<Arc<Map>> {
@@ -635,16 +682,23 @@ impl<'e> Tx<'e> {
             return c.doc.clone();
         }
 
-        let decoded = match &keep {
-            Some(a) => decode_map(a),
-            None => {
-                let i = self.overlay[&key];
-                decode_map(&self.ops[i].value)
-            }
+        let value: &[u8] = match &keep {
+            Some(a) => a,
+            None => &self.ops[self.overlay[&key]].value,
         };
+        let decoded = decode_map(value);
+        let is_schema = entity == SCHEMA_ENTITY.as_bytes();
+        let rebuilt = decoded
+            .as_ref()
+            .is_err_and(|err| is_schema && is_too_deep_inferred_schema(value, err));
         let doc = match decoded {
-            Ok(Some(m)) => Some(Arc::new(m)),
-            _ => None,
+            Ok(m) => m.map(Arc::new),
+            Err(err) => {
+                if !rebuilt {
+                    self.fail_decode(entity, id, &err);
+                }
+                None
+            }
         };
 
         self.decoded.insert(
@@ -662,14 +716,45 @@ impl<'e> Tx<'e> {
 
     pub fn read(&mut self, entity: &[u8], id: &[u8]) -> Option<Map> {
         let b = self.read_bytes(entity, id)?;
-        match decode_map(&b) {
-            Ok(Some(m)) => Some(m),
-            _ => None,
+        let decoded = decode_map(&b);
+        let is_schema = entity == SCHEMA_ENTITY.as_bytes();
+        let rebuilt = decoded
+            .as_ref()
+            .is_err_and(|err| is_schema && is_too_deep_inferred_schema(&b, err));
+        match decoded {
+            Ok(m) => m,
+            Err(err) => {
+                if !rebuilt {
+                    self.fail_decode(entity, id, &err);
+                }
+                None
+            }
+        }
+    }
+
+    pub(crate) fn try_read(&mut self, entity: &[u8], id: &[u8]) -> Result<Option<Map>, BoxError> {
+        let before = self.failure.take();
+        let doc = self.read(entity, id);
+        match std::mem::replace(&mut self.failure, before) {
+            Some(err) => Err(err),
+            None => Ok(doc),
         }
     }
 
     pub fn exists(&mut self, entity: &[u8], id: &[u8]) -> bool {
-        self.read_bytes(entity, id).is_some()
+        let key = doc_key(entity, id);
+        if let Some(&i) = self.overlay.get(&key) {
+            return self.ops[i].kind != journal::KIND_DOC_DELETE;
+        }
+        if self.resets.contains(entity) || self.clear {
+            return false;
+        }
+        let found = self.e.snapshot(entity).get(id);
+        self.reads
+            .entry(key)
+            .or_insert(found.as_ref().map_or(0, |doc| doc.lsn()));
+
+        found.is_some()
     }
 
     pub fn put(&mut self, entity: &[u8], id: &[u8], doc: &Map) -> Result<(), BoxError> {
@@ -733,6 +818,13 @@ impl<'e> Tx<'e> {
 
     fn record(&mut self, op: TxOp) {
         let key = doc_key(&op.entity, &op.id);
+        if self.rehearsal
+            && let Some(&at) = self.overlay.get(&key)
+        {
+            self.decoded.remove(&key);
+            self.ops[at] = op;
+            return;
+        }
         self.ops.push(op);
         self.overlay.insert(key, self.ops.len() - 1);
     }
@@ -814,6 +906,22 @@ impl<'e> Tx<'e> {
 
     pub fn is_empty(&self) -> bool {
         self.ops.is_empty()
+    }
+
+    fn fail_read(&mut self, entity: &[u8], id: &[u8], cause: &dyn fmt::Display) {
+        if self.e.is_closed() {
+            self.fail(Box::new(Error::Closed));
+            return;
+        }
+        self.fail(Box::new(Unreadable::new(entity, id, cause)));
+    }
+
+    pub(crate) fn has_failed(&self) -> bool {
+        self.failure.is_some()
+    }
+
+    fn fail_decode(&mut self, entity: &[u8], id: &[u8], cause: &dyn fmt::Display) {
+        self.fail(Box::new(Unreadable::damaged(entity, id, cause)));
     }
 
     pub fn fail(&mut self, err: BoxError) {

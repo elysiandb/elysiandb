@@ -67,6 +67,10 @@ fn tags() -> Vec<Map> {
 }
 
 fn limit_owners_to_a_thousand_more() {
+    limit_owners_to(1000);
+}
+
+fn limit_owners_to(left: u64) {
     let Some(e) = storage::engine() else {
         panic!("the storage engine is not open");
     };
@@ -97,7 +101,7 @@ fn limit_owners_to_a_thousand_more() {
     let edited = format!(
         "{}{}{}",
         &manifest[..start],
-        LAST_SEQ - 1000,
+        LAST_SEQ - left,
         &manifest[end..]
     );
     if let Err(err) = std::fs::write(&path, edited) {
@@ -259,7 +263,7 @@ fn test_the_import_audit_counts_only_the_documents_written() {
     assert_eq!(reply.status, 507, "{}", reply.body);
     assert_eq!(
         reply.body,
-        r#"{"error":"entity cannot hold more documents"}"#
+        r#"{"error":"entity cannot hold more documents","warning":"the import may be partial"}"#
     );
     assert_eq!(logs.count(r#"msg="import done""#), 1);
     assert_eq!(logs.count("entity_types=2 entities=1010 rejected=500 "), 1);
@@ -454,7 +458,10 @@ fn setup_on_a_fillable_disk(marker: &str) -> (crate::hook::Setup, FailingDisk, A
 fn assert_disk_full(reply: &Reply) {
     assert_eq!(storage::write_refusal(), Some(ERR_DISK_FULL));
     assert_eq!(reply.status, 507, "{}", reply.body);
-    assert_eq!(reply.body, r#"{"error":"disk full"}"#);
+    assert_eq!(
+        reply.body,
+        r#"{"error":"disk full","warning":"the import may be partial"}"#
+    );
     assert_eq!(reply.retry_after, "30");
 }
 
@@ -532,13 +539,13 @@ fn test_a_disk_that_fills_before_empty_entities_leaves_them_as_they_were() {
 struct Meddling {
     doc: Map,
     accesses: Cell<usize>,
-    change_on_second_access: bool,
+    change_inside_the_batch: bool,
 }
 
 impl Meddling {
     fn accessed(&self) {
         self.accesses.set(self.accesses.get() + 1);
-        if self.change_on_second_access && self.accesses.get() == 2 {
+        if self.change_inside_the_batch && self.accesses.get() == 3 {
             let Some(e) = storage::engine() else {
                 panic!("the storage engine is not open");
             };
@@ -571,6 +578,40 @@ fn conflicts() -> i64 {
 }
 
 #[test]
+fn test_a_batch_run_again_counts_each_kept_copy_once() {
+    let _setup = crate::hook::setup_with(open_config);
+    let items: Vec<Meddling> = (0..4)
+        .map(|i| {
+            let mut item = shelf(i);
+            for (field, entity) in [("owner", "owners"), ("tag", "tags")] {
+                let copy = Map::from([
+                    ("@entity".to_string(), text(entity)),
+                    ("id".to_string(), text(&format!("o{i}"))),
+                    ("name".to_string(), text("new")),
+                ]);
+                item.insert(field.to_string(), Value::Object(copy));
+            }
+            Meddling {
+                doc: item,
+                accesses: Cell::new(0),
+                change_inside_the_batch: i == 3,
+            }
+        })
+        .collect();
+    let mut dump = BTreeMap::from([(SHELVES.to_vec(), items)]);
+    let listed = api::ListedIds::of(&BTreeMap::from([(TAGS.to_vec(), Vec::<Map>::new())]));
+
+    let before = conflicts();
+    let (rejected, _, kept) =
+        api::try_import_listed(&mut dump, &listed).expect("the dump is readable");
+
+    assert_eq!(conflicts(), before + 1);
+    assert!(rejected.is_empty(), "{rejected:?}");
+    assert_eq!(kept.total(), 4);
+    assert_eq!(kept.entries().len(), 4);
+}
+
+#[test]
 fn test_a_batch_run_again_writes_every_nested_entity_and_rejects_once() {
     let _setup = crate::hook::setup_with(open_config);
     enable_schemas();
@@ -597,7 +638,7 @@ fn test_a_batch_run_again_writes_every_nested_entity_and_rejects_once() {
             Meddling {
                 doc: item,
                 accesses: Cell::new(0),
-                change_on_second_access: i == 3,
+                change_inside_the_batch: i == 3,
             }
         })
         .collect();
@@ -690,7 +731,7 @@ impl Repairing {
 impl ImportItem for Repairing {
     fn document(&self) -> Option<&Map> {
         self.accesses.set(self.accesses.get() + 1);
-        if self.accesses.get() == 3
+        if self.accesses.get() == 4
             && let Some(fs) = &self.repair
         {
             fs.fail_log_writes(false);
@@ -786,4 +827,155 @@ fn test_an_import_refused_for_disk_space_succeeds_once_space_comes_back() {
     }
     assert_eq!(api::count_entities(ZINES), 0);
     assert_eq!(api::count_entities(b"zones"), 0);
+}
+
+#[test]
+fn test_an_import_keeps_an_entity_whose_first_batch_is_refused() {
+    let _setup = crate::hook::setup_with(open_config);
+    limit_owners_to(10);
+    seed(SHELVES, "old-shelf");
+    let shelves: Vec<Map> = (0..1500)
+        .map(|i| {
+            if i < 1000 {
+                shelf(i)
+            } else {
+                doc(&shelf_id(i), "new")
+            }
+        })
+        .collect();
+    let submitted = shelves.clone();
+    let mut dump: Dump = BTreeMap::from([(SHELVES.to_vec(), shelves), (TAGS.to_vec(), tags())]);
+
+    api::take_write_failure();
+    let rejected = api::import_all(&mut dump);
+    assert_eq!(api::take_write_failure(), Some(WriteFailure::EntityFull));
+
+    assert_eq!(rejected.len(), 1500);
+    for (i, rejection) in rejected.iter().enumerate() {
+        assert_eq!(rejection.entity, SHELVES);
+        assert_eq!(rejection.index, i as i64);
+        assert_eq!(messages(rejection), [FULL], "{i}");
+    }
+    assert_eq!(dump[SHELVES], submitted);
+    let assert_nothing_replaced = || {
+        assert_kept(SHELVES, "old-shelf");
+        assert_eq!(api::count_entities(OWNERS), 1);
+        assert_eq!(api::count_entities(TAGS), 10);
+    };
+    assert_nothing_replaced();
+
+    let reply = post_import(vec![("shelves", submitted.clone())]);
+    assert_eq!(reply.status, 507, "{}", reply.body);
+    assert_eq!(
+        reply.body,
+        r#"{"error":"entity cannot hold more documents"}"#
+    );
+    let reply = post_import(vec![("shelves", submitted), ("tags", tags())]);
+    assert_eq!(reply.status, 507, "{}", reply.body);
+    assert_nothing_replaced();
+
+    if let Err(err) = storage::close() {
+        panic!("cannot close the store: {err}");
+    }
+    storage::load_db();
+    assert_nothing_replaced();
+}
+
+#[test]
+fn test_a_restart_finds_the_old_documents_or_the_first_batch() {
+    let (_setup, disk) = setup_on_a_failing_disk();
+    seed(BOOKS, "old-book");
+    let mut dump: Dump =
+        BTreeMap::from([(BOOKS.to_vec(), vec![doc("b1", "new"), doc("b2", MARKER)])]);
+    disk.fs.fill_log_disk_at(MARKER);
+
+    let rejected = api::import_all(&mut dump);
+
+    assert_rejected(
+        &rejected,
+        &[(BOOKS, 0, "b1"), (BOOKS, 1, "b2")],
+        "disk full",
+    );
+    let Some(e) = storage::engine() else {
+        panic!("the storage engine is not open");
+    };
+    e.abandon();
+    drop(e);
+    let _ = storage::close();
+    disk.fs.free_log_disk();
+    storage::load_db();
+    assert_kept(BOOKS, "old-book");
+}
+
+fn mistyped(id: &str) -> Map {
+    let mut item = doc(id, "new");
+    item.insert("title".to_string(), Value::Number(7.0));
+    item
+}
+
+#[test]
+fn test_the_old_documents_go_with_the_first_batch_that_writes() {
+    let _setup = crate::hook::setup_with(open_config);
+    seed(BOOKS, "old-book");
+    seed(SHELVES, "old-shelf");
+    seed(TAGS, "old-tag");
+    enable_schemas();
+    for entity in [BOOKS, SHELVES] {
+        let required = Map::from([
+            ("type".to_string(), text("string")),
+            ("required".to_string(), Value::Bool(true)),
+        ]);
+        api::update_entity_schema(
+            entity,
+            &Map::from([("title".to_string(), Value::Object(required))]),
+        );
+    }
+    let shelves: Vec<Map> = (0..1002)
+        .map(|i| {
+            let mut item = doc(&shelf_id(i), "new");
+            let title = if i < 1000 {
+                Value::Number(7.0)
+            } else {
+                text("kept")
+            };
+            item.insert("title".to_string(), title);
+            item
+        })
+        .collect();
+    let mut dump: Dump = BTreeMap::from([
+        (BOOKS.to_vec(), vec![mistyped("b1"), mistyped("b2")]),
+        (SHELVES.to_vec(), shelves),
+        (TAGS.to_vec(), Vec::new()),
+    ]);
+
+    let rejected = api::import_all(&mut dump);
+
+    assert_eq!(rejected.len(), 1002);
+    assert_kept(BOOKS, "old-book");
+    assert_eq!(api::count_entities(SHELVES), 2);
+    assert_eq!(stored_value(SHELVES, "old-shelf"), None);
+    assert_eq!(api::count_entities(TAGS), 0);
+}
+
+#[test]
+fn test_a_write_to_an_entity_named_import_carries_no_warning() {
+    let (_setup, disk) = setup_on_a_failing_disk();
+    seed(b"import", "i1");
+    disk.fs.fill_log_disk_at(MARKER);
+    let h = boot::new_http_handler(boot::new_router());
+    let mut req = Request::new();
+    req.header.set_method("PUT");
+    req.set_request_uri("/api/import");
+    req.header.set_content_type("application/json");
+    req.set_body(format!(r#"[{{"id":"i1","value":"{MARKER}"}}]"#).as_bytes());
+    let mut ctx = RequestCtx::new();
+    ctx.init(&req, None);
+
+    h(&mut ctx);
+
+    assert_eq!(ctx.response.status_code(), 507);
+    assert_eq!(
+        String::from_utf8_lossy(ctx.response.body()),
+        r#"{"error":"disk full"}"#
+    );
 }
