@@ -13,6 +13,7 @@ use crate::gocompat::json;
 use crate::gocompat::strconv;
 use crate::gocompat::time::{self as gotime, Time};
 use crate::hash::crc32c;
+use crate::journal::record::{BATCH_HEADER_SIZE, encoded_len};
 use crate::journal::{Location, Position};
 use crate::json_struct;
 use crate::log;
@@ -20,6 +21,7 @@ use crate::memory::{self, Level};
 use crate::pagetree::{Noted, Pins, Ref, Token, Tree};
 use crate::sync::MutexGuard;
 
+use super::compact::SegmentLive;
 use super::engine::{ENGINE_LOG, Engine, MANIFEST_FILE};
 use super::entity::{Entity, Index, Indexes, Root, Slot, add_live, encode_slot};
 use super::indexkey::{IndexSpec, RefPath, parse_index_name, seq_key};
@@ -561,7 +563,16 @@ impl Engine {
             }
         }
 
-        for r in m.roots() {
+        let roots: Vec<PageRoot> = if m.version.is_empty() {
+            m.entities
+                .iter()
+                .flat_map(|me| [me.slots.clone(), me.ids.clone()])
+                .collect()
+        } else {
+            m.roots()
+        };
+
+        for r in roots {
             if r.id == 0 {
                 continue;
             }
@@ -673,13 +684,7 @@ impl Engine {
 
             let mut indexes: Indexes = BTreeMap::new();
             for ci in &ce.indexes {
-                indexes.insert(
-                    ci.spec.name(),
-                    Index::ready(
-                        ci.spec.clone(),
-                        Tree::from_sorted(Some(self.loader.clone()), &ci.keys, None::<&[Vec<u8>]>),
-                    ),
-                );
+                indexes.insert(ci.spec.name(), Index::dormant(ci.spec.clone()));
             }
 
             if let Some(extras) = &ck.extras
@@ -707,6 +712,7 @@ impl Engine {
         }
 
         self.live.reset(&live);
+        self.older_folder.store(true, Ordering::SeqCst);
 
         self.restore_kv(
             ck.kv
@@ -751,6 +757,8 @@ impl Engine {
 
     pub(crate) fn restore_pages(&self, m: &Manifest) -> Result<(), BoxError> {
         self.catalog.write().types = m.types.clone();
+        let older = m.version.is_empty();
+        self.older_folder.store(older, Ordering::SeqCst);
 
         for me in &m.entities {
             let ent = self.entity_or_create(&me.name);
@@ -769,7 +777,7 @@ impl Engine {
                     )));
                 };
 
-                if mi.dormant {
+                if mi.dormant || older {
                     indexes.insert(mi.name.clone(), Index::dormant(spec));
                     continue;
                 }
@@ -805,6 +813,7 @@ impl Engine {
             live.insert(id as u32, n);
         }
         self.live.reset(&live);
+        self.plan_recount(m);
 
         if m.kv.is_empty() {
             return Ok(());
@@ -906,6 +915,7 @@ impl Engine {
 
         let start = Instant::now();
         let current = self.pages.current_segment();
+        let no_moves = self.moves.lock_first();
         let pos = self.journal().position();
         let lsn = self.journal().next_lsn().wrapping_sub(1);
         let last = self.last_checkpoint();
@@ -916,6 +926,7 @@ impl Engine {
         let ents = self.all_entities();
         let mut snaps: Vec<EntitySnapshot> = Vec::with_capacity(ents.len());
         let mut doc_live = self.live.snapshot();
+        let exact = self.recount.exact();
         for ent in ents {
             let g = ent.lock_first();
             let r = ent.root.load_full();
@@ -931,6 +942,7 @@ impl Engine {
                 lag,
             });
         }
+        drop(no_moves);
 
         let types = {
             let _g = self.types_mu.lock();
@@ -979,7 +991,7 @@ impl Engine {
                 if origin != ORIGIN_QUERY.as_bytes() {
                     me.origins.insert(name.clone(), origin);
                 }
-                if idx.dormant {
+                if idx.dormant || !idx.ready {
                     me.add_index(
                         &idx.spec,
                         ManifestIndex {
@@ -1055,6 +1067,7 @@ impl Engine {
         }
 
         let mut live: BTreeMap<u32, i64> = doc_live.clone();
+        let mut weight: BTreeMap<u32, i64> = doc_live.clone();
 
         m.kv = format!("kv-{lsn:016}.ckpt").into_bytes();
         let mut records: Vec<KvRecord> = Vec::with_capacity(kv.len());
@@ -1069,6 +1082,9 @@ impl Engine {
                 length: loc.length,
             });
             *live.entry(loc.segment).or_default() += i64::from(loc.length);
+            let written = BATCH_HEADER_SIZE
+                + encoded_len(0, entry.expires_at, 0, key.len(), loc.length as usize);
+            *weight.entry(loc.segment).or_default() += written as i64;
         }
 
         let sync_ms = log::since(step);
@@ -1085,6 +1101,9 @@ impl Engine {
         }
 
         m.created_at = Time::now().utc().format(gotime::RFC3339).into_bytes();
+        if exact {
+            m.version = crate::globals::version().into_bytes();
+        }
         if let Some(cur) = &ck.current {
             m.previous = cur.lsn;
         }
@@ -1105,11 +1124,16 @@ impl Engine {
         ck.previous = ck.current.take();
         ck.current = Some(Arc::new(m));
         self.remove_old_checkpoints(&ck);
+        if exact {
+            self.segment_live.store(Some(Arc::new(SegmentLive {
+                bytes: live.clone(),
+                weight,
+            })));
+        }
         self.ck_state.store(Some(Arc::new(CheckpointState {
             pos,
             at: Some(Instant::now()),
         })));
-        self.segment_live.store(Some(Arc::new(live.clone())));
         self.stats.checkpoints.fetch_add(1, Ordering::SeqCst);
         self.ahead_stopped.store(false, Ordering::SeqCst);
         self.stats
@@ -1127,7 +1151,9 @@ impl Engine {
         }
         let manifest_ms = log::since(step);
         let step = Instant::now();
-        self.retire_dead_segments(retain, &live);
+        if exact {
+            self.retire_dead_segments(retain, &live);
+        }
         let mut cleaning = Cleaning::default();
         self.guarded("page cleaning", || {
             cleaning = self.clean_pages(&snaps, current, &mut ck);

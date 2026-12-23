@@ -1572,7 +1572,9 @@ fn test_compaction_never_brings_back_a_skipped_batch() {
             panic!("{err}");
         }
     }
-    put(&e, &names("f", 12), "dead");
+    for _ in 0..3 {
+        put(&e, &names("f", 12), "dead");
+    }
     for round in 0..20 {
         put_in(&e, LATER, &names("r", 10), &format!("{filler}{round}"));
     }

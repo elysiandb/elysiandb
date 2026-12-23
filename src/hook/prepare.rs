@@ -235,15 +235,18 @@ fn apply(p: &mut PreparedState, e: &Arc<Engine>, want: &BTreeSet<IndexNeed>) {
     let e = e.clone();
     drop(crate::sync::spawn("hook-index-prepare", move || {
         for n in fresh {
-            if (e.type_exists(n.entity.as_bytes()) || !e.snapshot(n.entity.as_bytes()).is_empty())
-                && !has_filter_index(&e, &n)
-            {
-                e.ensure_index_with(
-                    n.entity.as_bytes(),
-                    &filter_spec(&n.field),
-                    ORIGIN_HOOK.as_bytes(),
-                );
-            }
+            e.guarded("hook index", || {
+                if (e.type_exists(n.entity.as_bytes())
+                    || !e.snapshot(n.entity.as_bytes()).is_empty())
+                    && !has_filter_index(&e, &n)
+                {
+                    e.ensure_index_with(
+                        n.entity.as_bytes(),
+                        &filter_spec(&n.field),
+                        ORIGIN_HOOK.as_bytes(),
+                    );
+                }
+            });
         }
     }));
 }

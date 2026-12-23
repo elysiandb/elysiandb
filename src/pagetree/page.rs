@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::error::Error as StdError;
 use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -38,6 +39,64 @@ impl fmt::Display for CorruptPage {
 impl StdError for CorruptPage {}
 
 pub const ERR_CORRUPT_PAGE: CorruptPage = CorruptPage;
+
+#[derive(Debug)]
+pub struct UnreadablePage {
+    page: u64,
+    action: &'static str,
+    cause: BoxError,
+}
+
+impl UnreadablePage {
+    pub(super) fn not_loaded(page: u64, cause: BoxError) -> UnreadablePage {
+        UnreadablePage {
+            page,
+            action: "load",
+            cause,
+        }
+    }
+
+    pub(super) fn not_read(page: u64, cause: BoxError) -> UnreadablePage {
+        UnreadablePage {
+            page,
+            action: "read",
+            cause,
+        }
+    }
+
+    pub fn page(&self) -> u64 {
+        self.page
+    }
+
+    pub fn cause(&self) -> &(dyn StdError + Send + Sync + 'static) {
+        self.cause.as_ref()
+    }
+}
+
+impl fmt::Display for UnreadablePage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "pagetree: cannot {} page {}: {}",
+            self.action, self.page, self.cause
+        )
+    }
+}
+
+impl StdError for UnreadablePage {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        Some(self.cause.as_ref())
+    }
+}
+
+pub fn tolerate<T>(task: impl FnOnce() -> T) -> Result<T, UnreadablePage> {
+    catch_unwind(AssertUnwindSafe(task)).map_err(|payload| {
+        match payload.downcast::<UnreadablePage>() {
+            Ok(unreadable) => *unreadable,
+            Err(other) => resume_unwind(other),
+        }
+    })
+}
 
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 
@@ -350,7 +409,7 @@ impl Page {
         &self.keys[self.koff[i] as usize..self.koff[i + 1] as usize]
     }
 
-    pub(super) fn val(&self, i: usize) -> &[u8] {
+    pub fn val(&self, i: usize) -> &[u8] {
         &self.vals[self.voff[i] as usize..self.voff[i + 1] as usize]
     }
 

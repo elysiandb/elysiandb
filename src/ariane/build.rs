@@ -236,7 +236,6 @@ impl Engine {
         let Some((snap, pass, jobs, more)) = self.claim(ent) else {
             return false;
         };
-
         let _panicked = PanickedPass {
             engine: self,
             ent,

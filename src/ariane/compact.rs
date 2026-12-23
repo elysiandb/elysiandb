@@ -1,11 +1,13 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::gocompat::errors::BoxError;
-use crate::journal::{self, Position, Record};
+use crate::journal::record::{BATCH_HEADER_SIZE, encoded_len};
+use crate::journal::{self, Position, Record, SegmentInfo};
 use crate::log;
+use crate::sync::{Mutex, MutexGuard};
 
 use super::build::{IDLE_SWEEP_INTERVAL, INDEX_IDLE_AFTER};
 use super::engine::{ENGINE_LOG, Engine, WRITE_FAILURES, Wake};
@@ -22,6 +24,89 @@ pub const RECLAIM_ROUNDS: i32 = 3;
 pub const RECLAIM_SPACING: Duration = Duration::from_secs(2);
 pub const MAX_FLUSH_PAUSE: Duration = Duration::from_millis(250);
 pub const MAX_COMPACTION_BATCH: usize = 8;
+const EXAMINE_AGAIN_AFTER: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Default)]
+pub(crate) struct MoveLock {
+    held: Mutex<()>,
+    gate: Mutex<()>,
+    waiting: AtomicU32,
+}
+
+impl MoveLock {
+    fn lock_for_move(&self) -> MutexGuard<'_, ()> {
+        if self.waiting.load(Ordering::Acquire) > 0 {
+            drop(self.gate.lock());
+        }
+
+        self.held.lock()
+    }
+
+    pub(crate) fn lock_first(&self) -> MutexGuard<'_, ()> {
+        let gate = self.gate.lock();
+        self.waiting.fetch_add(1, Ordering::AcqRel);
+        let held = self.held.lock();
+        self.waiting.fetch_sub(1, Ordering::AcqRel);
+        drop(gate);
+
+        held
+    }
+}
+
+pub(crate) struct SegmentLive {
+    pub(crate) bytes: BTreeMap<u32, i64>,
+    pub(crate) weight: BTreeMap<u32, i64>,
+}
+
+#[derive(Default)]
+pub(crate) struct CompactionState {
+    examined: BTreeMap<u32, Examined>,
+    last: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Examined {
+    weight: Option<i64>,
+    again_at: Option<Instant>,
+}
+
+impl Examined {
+    fn is_due(&self, weight: i64, size: i64, now: Instant) -> bool {
+        self.again_at.is_some_and(|at| now >= at)
+            || self
+                .weight
+                .is_some_and(|seen| seen - weight >= (seen / 4).min(size / 16).max(1))
+    }
+}
+
+#[derive(Default)]
+struct Copied {
+    moved: usize,
+    postponed: bool,
+}
+
+enum CopyError {
+    Read(BoxError),
+    Write(BoxError),
+}
+
+enum CheckpointDue {
+    Blocked,
+    Nothing,
+    PageRetry,
+    Reclaim,
+    Regular { volume: bool, urgent: bool },
+}
+
+fn written_len(rec: &Record) -> usize {
+    encoded_len(
+        rec.r#gen,
+        rec.expires_at,
+        rec.entity.len(),
+        rec.key.len(),
+        rec.value.len(),
+    )
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EngineStats {
@@ -97,7 +182,8 @@ impl Engine {
                     && !self.checkpoints_stopped()
                 {
                     last_compaction = Instant::now();
-                    match self.compact(self.compaction_budget()) {
+                    let budget = self.compaction_budget();
+                    match self.compact_until_due(budget, volume, compacted) {
                         Err(err) => ENGINE_LOG
                             .error("compaction failed", crate::kv!["err" => log::display(&err)]),
                         Ok(n) if n > 0 => compacted = true,
@@ -122,26 +208,140 @@ impl Engine {
             return 1;
         };
 
-        let mut reclaimable = 0usize;
-        for seg in &segments {
-            if seg.size > 0
-                && (live.get(&seg.id).copied().unwrap_or(0) as f64) / (seg.size as f64)
-                    < COMPACTION_RATIO
-            {
-                reclaimable += 1;
-            }
-        }
+        let ckpt = self.last_checkpoint().pos;
+        let now = self.compaction_now();
+        let reclaimable = segments
+            .iter()
+            .filter(|seg| self.due_weight(&live, seg, ckpt, now).is_some())
+            .count();
 
         (reclaimable / 2).clamp(1, MAX_COMPACTION_BATCH)
     }
 
-    fn maintain(&self, volume: bool, compacted: &mut bool) -> bool {
+    fn compaction_now(&self) -> Instant {
+        match &self.opts.compaction_clock {
+            Some(clock) => clock(),
+            None => Instant::now(),
+        }
+    }
+
+    fn postponed(&self, key: &[u8]) -> bool {
+        self.opts
+            .compaction_postpone
+            .as_ref()
+            .is_some_and(|postpone| postpone(key))
+    }
+
+    fn due_checkpoint(&self, signalled: bool, compacted: bool) -> CheckpointDue {
         if self.checkpoints_stopped() {
-            return false;
+            return CheckpointDue::Blocked;
         }
 
         if let Some(due) = self.page_sync_retry_due() {
             if due && !self.patient.load(Ordering::SeqCst) {
+                return CheckpointDue::PageRetry;
+            }
+            return CheckpointDue::Blocked;
+        }
+
+        if self.recount.counted() && self.segment_live.load().is_none() {
+            return CheckpointDue::Regular {
+                volume: true,
+                urgent: true,
+            };
+        }
+
+        if !signalled
+            && self.dirty.load(Ordering::SeqCst) < self.dirty_flush_bytes()
+            && self.reclaim_due()
+        {
+            return CheckpointDue::Reclaim;
+        }
+
+        let volume = signalled || self.dirty.load(Ordering::SeqCst) >= self.dirty_flush_bytes();
+        let forced = self.log_since_checkpoint() >= self.forced_checkpoint_log();
+        if volume || ((compacted || self.checkpoint_due()) && (self.checkpoint_spaced() || forced))
+        {
+            return CheckpointDue::Regular {
+                volume,
+                urgent: volume || forced,
+            };
+        }
+
+        CheckpointDue::Nothing
+    }
+
+    fn checkpoint_waits(&self, signalled: bool, compacted: bool) -> bool {
+        let signalled = signalled || self.bell.flush_requested();
+
+        matches!(
+            self.due_checkpoint(signalled, compacted),
+            CheckpointDue::PageRetry | CheckpointDue::Regular { urgent: true, .. }
+        )
+    }
+
+    fn due_weight(
+        &self,
+        live: &SegmentLive,
+        seg: &SegmentInfo,
+        ckpt: Position,
+        now: Instant,
+    ) -> Option<i64> {
+        if seg.id >= ckpt.segment
+            || seg.size <= 0
+            || live.bytes.get(&seg.id).copied().unwrap_or(0) == 0
+        {
+            return None;
+        }
+
+        let weight = live.weight.get(&seg.id).copied().unwrap_or(0);
+        if weight as f64 / seg.size as f64 >= COMPACTION_RATIO {
+            return None;
+        }
+
+        match self.compaction.lock().examined.get(&seg.id) {
+            Some(seen) if !seen.is_due(weight, seg.size, now) => None,
+            _ => Some(weight),
+        }
+    }
+
+    fn record_examined(&self, id: u32, weight: Option<i64>, again_at: Option<Instant>) {
+        self.compaction
+            .lock()
+            .examined
+            .insert(id, Examined { weight, again_at });
+    }
+
+    fn segment_exists(&self, id: u32) -> bool {
+        match self.journal().segments() {
+            Ok(segments) => segments.iter().any(|seg| seg.id == id),
+            Err(_) => true,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn examined_segments(&self) -> Vec<u32> {
+        self.compaction.lock().examined.keys().copied().collect()
+    }
+
+    #[doc(hidden)]
+    pub fn compact_then_maintain(&self, max_segments: usize) -> Result<usize, BoxError> {
+        let done = self.compact_until_due(max_segments, false, false)?;
+        let mut compacted = done > 0;
+        self.maintain(false, &mut compacted);
+
+        Ok(done)
+    }
+
+    #[doc(hidden)]
+    pub fn measure_dirty_now(&self) -> i64 {
+        self.measure_dirty()
+    }
+
+    fn maintain(&self, volume: bool, compacted: &mut bool) -> bool {
+        match self.due_checkpoint(volume, *compacted) {
+            CheckpointDue::Blocked => false,
+            CheckpointDue::PageRetry => {
                 *compacted = false;
                 let res = self.checkpoint_try(true);
                 self.report_checkpoint(&res);
@@ -152,45 +352,34 @@ impl Engine {
                 }
                 self.measure_dirty();
                 self.signal_flushed();
+                false
             }
-            return false;
-        }
-
-        if !volume
-            && self.dirty.load(Ordering::SeqCst) < self.dirty_flush_bytes()
-            && self.reclaim_due()
-        {
-            *compacted = false;
-            let res = self.reclaim_round();
-            self.report_checkpoint(&res);
-            if let Err(err) = res {
-                self.log_checkpoint_failure(&err);
+            CheckpointDue::Reclaim => {
+                *compacted = false;
+                let res = self.reclaim_round();
+                self.report_checkpoint(&res);
+                if let Err(err) = res {
+                    self.log_checkpoint_failure(&err);
+                }
+                self.measure_dirty();
+                self.signal_flushed();
+                false
             }
-            self.measure_dirty();
-            self.signal_flushed();
-            return false;
-        }
-
-        let volume = volume || self.dirty.load(Ordering::SeqCst) >= self.dirty_flush_bytes();
-        if volume
-            || ((*compacted || self.checkpoint_due())
-                && (self.checkpoint_spaced()
-                    || self.log_since_checkpoint() >= self.forced_checkpoint_log()))
-        {
-            *compacted = false;
-            let res = self.checkpoint_with(volume);
-            self.report_checkpoint(&res);
-            if let Err(err) = res
-                && !self.page_sync_waiting()
-            {
-                self.log_checkpoint_failure(&err);
+            CheckpointDue::Regular { volume, .. } => {
+                *compacted = false;
+                let res = self.checkpoint_with(volume);
+                self.report_checkpoint(&res);
+                if let Err(err) = res
+                    && !self.page_sync_waiting()
+                {
+                    self.log_checkpoint_failure(&err);
+                }
+                self.measure_dirty();
+                self.signal_flushed();
+                false
             }
-            self.measure_dirty();
-            self.signal_flushed();
-            return false;
+            CheckpointDue::Nothing => self.write_ahead_if_due(),
         }
-
-        self.write_ahead_if_due()
     }
 
     fn report_checkpoint(&self, res: &Result<(), BoxError>) {
@@ -289,84 +478,228 @@ impl Engine {
     }
 
     pub fn compact(&self, max_segments: usize) -> Result<usize, BoxError> {
-        let Some(live) = self.segment_live.load_full() else {
+        self.compact_until_due(max_segments, false, false)
+    }
+
+    fn compact_until_due(
+        &self,
+        max_segments: usize,
+        signalled: bool,
+        compacted: bool,
+    ) -> Result<usize, BoxError> {
+        if self.segment_live.load().is_none() {
             return Ok(0);
-        };
+        }
 
         let segments = self.journal().segments()?;
 
         let ckpt = self.last_checkpoint().pos;
 
+        let first = {
+            let mut state = self.compaction.lock();
+            state
+                .examined
+                .retain(|id, _| segments.binary_search_by_key(id, |seg| seg.id).is_ok());
+            segments.partition_point(|seg| seg.id <= state.last)
+        };
+        let (before, after) = segments.split_at(first);
+
+        let limit = max_segments.max(MAX_COMPACTION_BATCH);
         let mut done = 0usize;
-        for seg in segments {
-            if done >= max_segments {
+        let mut examined = 0usize;
+        for seg in after.iter().chain(before) {
+            if done >= max_segments
+                || examined >= limit
+                || self.closed.load(Ordering::SeqCst)
+                || (examined > 0 && self.checkpoint_waits(signalled, compacted))
+            {
                 break;
             }
 
-            if seg.id >= ckpt.segment || seg.size <= 0 {
+            let Some(live) = self.segment_live.load_full() else {
+                break;
+            };
+            let Some(weight) = self.due_weight(&live, seg, ckpt, self.compaction_now()) else {
                 continue;
+            };
+
+            examined += 1;
+            self.compaction.lock().last = seg.id;
+            if self.examine_segment(seg, weight)? {
+                done += 1;
             }
-
-            let l = live.get(&seg.id).copied().unwrap_or(0);
-            let ratio = l as f64 / seg.size as f64;
-            if l == 0 || ratio >= COMPACTION_RATIO {
-                continue;
-            }
-
-            let start = Instant::now();
-            let moved = self.compact_segment(seg.id)?;
-
-            done += 1;
-            self.stats.compacted_segments.fetch_add(1, Ordering::SeqCst);
-            self.stats
-                .compacted_bytes
-                .fetch_add(seg.size, Ordering::SeqCst);
-            ENGINE_LOG.debug(
-                "log segment compacted",
-                crate::kv![
-                    "segment" => seg.id,
-                    "moved" => moved,
-                    "bytes" => seg.size,
-                    "duration_ms" => log::since(start),
-                ],
-            );
         }
 
         Ok(done)
     }
 
-    fn compact_segment(&self, id: u32) -> Result<usize, BoxError> {
-        let mut moved = 0usize;
+    fn examine_segment(&self, seg: &SegmentInfo, weight: i64) -> Result<bool, BoxError> {
+        let start = Instant::now();
+        let measured = self.measure_segment(seg.id);
+        if self.closed.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+
+        if let Ok(bytes) = measured
+            && bytes as f64 / seg.size as f64 >= COMPACTION_RATIO
+        {
+            self.record_examined(seg.id, Some(weight), None);
+            return Ok(false);
+        }
+
+        let mut copied = Copied::default();
+        match self.compact_segment(seg.id, &mut copied) {
+            Ok(()) => {
+                let again_at = copied
+                    .postponed
+                    .then(|| self.compaction_now() + EXAMINE_AGAIN_AFTER);
+                self.record_examined(seg.id, Some(weight), again_at);
+            }
+            Err(_) if self.closed.load(Ordering::SeqCst) => return Ok(false),
+            Err(CopyError::Read(err)) => {
+                if !self.segment_exists(seg.id) {
+                    self.compaction.lock().examined.remove(&seg.id);
+                    return Ok(false);
+                }
+                self.record_examined(
+                    seg.id,
+                    None,
+                    Some(self.compaction_now() + EXAMINE_AGAIN_AFTER),
+                );
+                return Err(err);
+            }
+            Err(CopyError::Write(err)) => return Err(err),
+        }
+
+        if copied.moved == 0 {
+            return Ok(false);
+        }
+
+        self.stats.compacted_segments.fetch_add(1, Ordering::SeqCst);
+        self.stats
+            .compacted_bytes
+            .fetch_add(seg.size, Ordering::SeqCst);
+        ENGINE_LOG.debug(
+            "log segment compacted",
+            crate::kv![
+                "segment" => seg.id,
+                "moved" => copied.moved,
+                "bytes" => seg.size,
+                "duration_ms" => log::since(start),
+            ],
+        );
+
+        Ok(true)
+    }
+
+    fn measure_segment(&self, id: u32) -> Result<i64, BoxError> {
+        let mut bytes = 0usize;
         self.journal().scan_segment(id, |recs| {
-            let mut docs: BTreeMap<Vec<u8>, Vec<&Record>> = BTreeMap::new();
-            let mut kvs: Vec<&Record> = Vec::new();
+            let mut docs: BTreeMap<&[u8], Vec<&Record>> = BTreeMap::new();
             for rec in recs.iter() {
                 match rec.kind {
                     journal::KIND_DOC_PUT | journal::KIND_DOC_MOVE => {
-                        docs.entry(rec.entity.clone()).or_default().push(rec);
+                        docs.entry(rec.entity.as_slice()).or_default().push(rec);
                     }
-                    journal::KIND_KV_PUT | journal::KIND_KV_MOVE => kvs.push(rec),
+                    journal::KIND_KV_PUT | journal::KIND_KV_MOVE => {
+                        let live = self
+                            .kv
+                            .shard(&rec.key)
+                            .read()
+                            .get(&rec.key)
+                            .is_some_and(|entry| entry.lsn == rec.lsn);
+                        if live {
+                            bytes += BATCH_HEADER_SIZE + written_len(rec);
+                        }
+                    }
                     _ => {}
                 }
             }
 
-            for (name, list) in &docs {
-                moved += self.move_docs(name, list)?;
-            }
-
-            for rec in kvs {
-                if self.move_kv(rec)? {
-                    moved += 1;
-                }
+            for (name, list) in docs {
+                bytes += self.measure_docs(name, &list);
             }
 
             Ok(())
         })?;
 
-        Ok(moved)
+        Ok(bytes as i64)
     }
 
-    fn move_docs(&self, name: &[u8], recs: &[&Record]) -> Result<usize, BoxError> {
+    fn measure_docs(&self, name: &[u8], recs: &[&Record]) -> usize {
+        let Some(ent) = self.entity(name, false) else {
+            return 0;
+        };
+
+        let mut bytes = 0usize;
+        for chunk in recs.chunks(COMPACTION_BATCH) {
+            let r = ent.root.load_full();
+            let live: usize = chunk
+                .iter()
+                .filter(|rec| {
+                    r.slot_by_id(&rec.key).is_some_and(|s| {
+                        s.lsn == rec.lsn && rec.r#gen == r.gen_ && s.loc == rec.loc
+                    })
+                })
+                .map(|rec| written_len(rec))
+                .sum();
+            if live > 0 {
+                bytes += BATCH_HEADER_SIZE + live;
+            }
+        }
+
+        bytes
+    }
+
+    fn compact_segment(&self, id: u32, copied: &mut Copied) -> Result<(), CopyError> {
+        let mut refused = false;
+        let scanned = self.journal().scan_segment(id, |recs| {
+            let res = self.move_records(recs, copied);
+            refused = res.is_err();
+            res
+        });
+
+        scanned.map_err(|err| {
+            if refused {
+                CopyError::Write(err)
+            } else {
+                CopyError::Read(err)
+            }
+        })
+    }
+
+    fn move_records(&self, recs: &[Record], copied: &mut Copied) -> Result<(), BoxError> {
+        let mut docs: BTreeMap<Vec<u8>, Vec<&Record>> = BTreeMap::new();
+        let mut kvs: Vec<&Record> = Vec::new();
+        for rec in recs.iter() {
+            match rec.kind {
+                journal::KIND_DOC_PUT | journal::KIND_DOC_MOVE => {
+                    docs.entry(rec.entity.clone()).or_default().push(rec);
+                }
+                journal::KIND_KV_PUT | journal::KIND_KV_MOVE => kvs.push(rec),
+                _ => {}
+            }
+        }
+
+        for (name, list) in &docs {
+            copied.moved += self.move_docs(name, list, &mut copied.postponed)?;
+        }
+
+        for rec in kvs {
+            if self.move_kv(rec, &mut copied.postponed)? {
+                copied.moved += 1;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn move_docs(
+        &self,
+        name: &[u8],
+        recs: &[&Record],
+        postponed: &mut bool,
+    ) -> Result<usize, BoxError> {
         let Some(ent) = self.entity(name, false) else {
             return Ok(0);
         };
@@ -376,13 +709,9 @@ impl Engine {
         while start < recs.len() {
             let end = (start + COMPACTION_BATCH).min(recs.len());
 
-            let mut guard = match ent.apply.try_lock() {
-                Some(g) => g,
-                None => {
-                    self.warm_slots(&ent, recs[start..end].iter().map(|rec| rec.key.as_slice()));
-                    ent.apply.lock()
-                }
-            };
+            self.warm_slots(&ent, recs[start..end].iter().map(|rec| rec.key.as_slice()));
+            let _moving = self.moves.lock_for_move();
+            let mut guard = ent.apply.lock();
             let r = ent.root.load_full();
             let mut batch: Vec<Record> = Vec::new();
             for rec in &recs[start..end] {
@@ -390,6 +719,10 @@ impl Engine {
                     continue;
                 };
                 if s.lsn != rec.lsn || rec.r#gen != r.gen_ {
+                    continue;
+                }
+                if self.postponed(&rec.key) {
+                    *postponed = true;
                     continue;
                 }
 
@@ -430,13 +763,17 @@ impl Engine {
         Ok(moved)
     }
 
-    fn move_kv(&self, rec: &Record) -> Result<bool, BoxError> {
+    fn move_kv(&self, rec: &Record, postponed: &mut bool) -> Result<bool, BoxError> {
         let mut sh = self.kv.shard(&rec.key).write();
 
         let Some(entry) = sh.get(&rec.key).cloned() else {
             return Ok(false);
         };
         if entry.lsn != rec.lsn {
+            return Ok(false);
+        }
+        if self.postponed(&rec.key) {
+            *postponed = true;
             return Ok(false);
         }
         let Ok(value) = entry.value.clone() else {
@@ -492,7 +829,7 @@ impl Engine {
         }
 
         if let Some(live) = self.segment_live.load_full() {
-            for b in live.values() {
+            for b in live.bytes.values() {
                 s.live_bytes += b;
             }
         }

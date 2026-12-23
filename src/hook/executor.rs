@@ -1070,7 +1070,10 @@ impl Request {
                 drop(ManuallyDrop::into_inner(holder));
                 r
             }
-            Err(p) => resume_unwind(p),
+            Err(p) => {
+                drop(ManuallyDrop::into_inner(holder));
+                resume_unwind(p)
+            }
         };
 
         let broken = c

@@ -1,0 +1,78 @@
+{
+  "format": 2,
+  "kv": "kv-0000000000000602.ckpt",
+  "lsn": 602,
+  "segment": 4,
+  "offset": 9450,
+  "created_at": "2026-12-23T11:33:49Z",
+  "types": [
+    "member",
+    "movie"
+  ],
+  "entities": [
+    {
+      "name": "member",
+      "gen": 0,
+      "next_seq": 300,
+      "version": 301,
+      "refs": [
+        {
+          "Path": "owner",
+          "Target": "filler"
+        }
+      ],
+      "slots": {
+        "id": 4294974576,
+        "size": 146
+      },
+      "ids": {
+        "id": 4294979920,
+        "size": 209
+      },
+      "indexes": [
+        {
+          "name": "f:v",
+          "root": {
+            "id": 4294990227,
+            "size": 403
+          }
+        }
+      ]
+    },
+    {
+      "name": "movie",
+      "gen": 0,
+      "next_seq": 300,
+      "version": 602,
+      "refs": [
+        {
+          "Path": "owner",
+          "Target": "filler"
+        }
+      ],
+      "slots": {
+        "id": 4294997781,
+        "size": 146
+      },
+      "ids": {
+        "id": 4295002825,
+        "size": 200
+      },
+      "indexes": [
+        {
+          "name": "f:v",
+          "root": {
+            "id": 4295013123,
+            "size": 403
+          }
+        }
+      ]
+    }
+  ],
+  "live": {
+    "1": 23963,
+    "2": 24070,
+    "3": 24251,
+    "4": 6996
+  }
+}

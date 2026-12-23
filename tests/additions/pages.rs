@@ -1,13 +1,21 @@
+use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
+use elysiandb::backup;
+use elysiandb::configuration::Config;
 use elysiandb::durable;
+use elysiandb::globals;
 use elysiandb::gocompat::errors::{self, BoxError};
+use elysiandb::gocompat::time::Time;
 use elysiandb::memory;
 use elysiandb::pagetree::{self, Loader, Page, Ref, Token, Tree, UpsertOut};
+use elysiandb::storage;
 use elysiandb::sync::Mutex;
+use elysiandb::transport::http::observe;
 
 use crate::tempdir::TempDir;
 
@@ -843,4 +851,148 @@ fn test_changes_below_pages_written_during_a_batch_reach_the_disk() {
             "key {i} reads back wrong from disk"
         );
     }
+}
+
+const LOST: &str = "pagetree: cannot load page 7: disk gone";
+
+struct Lost {
+    leaf: Option<Arc<Page>>,
+}
+
+impl Loader for Lost {
+    fn load(&self, _r: &Arc<Ref>) -> Result<Arc<Page>, BoxError> {
+        match &self.leaf {
+            Some(p) => Ok(p.clone()),
+            None => Err(errors::new("disk gone")),
+        }
+    }
+
+    fn peek(&self, _r: &Arc<Ref>) -> Option<Result<Arc<Page>, BoxError>> {
+        Some(Err(errors::new("disk gone")))
+    }
+}
+
+fn lost_tree(leaf: Option<Arc<Page>>) -> Tree {
+    let ld: Arc<dyn Loader> = Arc::new(Lost { leaf });
+    Tree::open(Some(ld), Some(Ref::stored(7, 0)))
+}
+
+fn a_leaf() -> Arc<Page> {
+    let w = Tree::new(None).put(b"a", b"1").0;
+    let Some(root) = w.root() else { unreachable!() };
+    w.page(root).into_arc()
+}
+
+#[test]
+fn test_a_page_that_cannot_be_loaded_has_its_own_type() {
+    let _serial = crate::serial();
+    let t = lost_tree(None);
+
+    let err = pagetree::tolerate(|| t.get(b"a")).expect_err("the page was loaded");
+
+    assert_eq!(err.page(), 7);
+    assert_eq!(err.cause().to_string(), "disk gone");
+    assert_eq!(err.to_string(), LOST);
+    let source = std::error::Error::source(&err).map(ToString::to_string);
+    assert_eq!(source.as_deref(), Some("disk gone"));
+}
+
+#[test]
+fn test_a_page_that_cannot_be_read_in_a_scan_has_the_same_type() {
+    let _serial = crate::serial();
+    let t = lost_tree(Some(a_leaf()));
+
+    let err = pagetree::tolerate(|| t.scan(|_, _| true)).expect_err("the page was read");
+
+    assert_eq!(err.page(), 7);
+    assert_eq!(err.to_string(), "pagetree: cannot read page 7: disk gone");
+}
+
+#[test]
+fn test_a_task_that_reads_its_pages_keeps_its_result() {
+    let _serial = crate::serial();
+    let t = lost_tree(Some(a_leaf()));
+
+    let found = pagetree::tolerate(|| t.get(b"a").map(|v| v.to_vec()));
+
+    assert_eq!(found.expect("no page error"), Some(b"1".to_vec()));
+}
+
+#[derive(Debug)]
+struct Unrelated;
+
+fn not_tolerated(task: impl FnOnce()) -> Box<dyn std::any::Any + Send> {
+    let escaped = catch_unwind(AssertUnwindSafe(|| pagetree::tolerate(task).is_err()));
+    match escaped {
+        Ok(tolerated) => panic!("the panic did not go on, tolerated: {tolerated}"),
+        Err(payload) => payload,
+    }
+}
+
+#[test]
+fn test_another_panic_is_not_tolerated() {
+    let _serial = crate::serial();
+
+    let payload = not_tolerated(|| std::panic::panic_any(String::from(LOST)));
+    assert_eq!(
+        payload.downcast_ref::<String>().map(String::as_str),
+        Some(LOST)
+    );
+
+    let payload = not_tolerated(|| std::panic::panic_any(Unrelated));
+    assert!(payload.is::<Unrelated>());
+
+    let t = Tree::open(None, Some(Ref::stored(7, 0)));
+    let payload = not_tolerated(|| drop(t.get(b"a")));
+    assert_eq!(
+        payload.downcast_ref::<String>().map(String::as_str),
+        Some("pagetree: page 7 is not in memory and the tree has no loader")
+    );
+}
+
+struct ReadsALostPage(Tree);
+
+impl io::Write for ReadsALostPage {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let _ = self.0.get(b"a");
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn test_a_page_error_shows_the_same_message_as_before() {
+    let _serial = crate::serial();
+    let t = lost_tree(None);
+    let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(t.get(b"a")))) else {
+        panic!("the page was loaded");
+    };
+
+    assert_eq!(elysiandb::sync::panic_message(payload.as_ref()), LOST);
+    assert_eq!(observe::panic_message(payload.as_ref()), LOST);
+
+    let dir = TempDir::new();
+    let mut cfg = Config::default();
+    cfg.store.folder = dir.path().to_string_lossy().into_owned();
+    cfg.store.shards = 4;
+    globals::set_config(Some(Arc::new(cfg)));
+    storage::load_db();
+
+    let mut src = match backup::prepare(Time::now()) {
+        Ok(src) => src,
+        Err(err) => panic!("cannot prepare the backup: {err}"),
+    };
+    let written = src.write_archive(ReadsALostPage(t), backup::Options::default());
+    src.close();
+    if let Err(err) = storage::close() {
+        panic!("cannot close the store: {err}");
+    }
+
+    let Err(err) = written else {
+        panic!("the backup was written without its page");
+    };
+    assert_eq!(err.to_string(), format!("the backup stopped: {LOST}"));
 }

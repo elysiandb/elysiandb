@@ -6,7 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::page::{
-    EDGE_BYTES, EDGE_ENTRIES, MAX_BYTES, MAX_ENTRIES, MIN_ENTRIES, Page, Ref, Token, compare_keys,
+    EDGE_BYTES, EDGE_ENTRIES, MAX_BYTES, MAX_ENTRIES, MIN_ENTRIES, Page, Ref, Token,
+    UnreadablePage, compare_keys,
 };
 use crate::gocompat::errors::{self, BoxError};
 
@@ -272,7 +273,7 @@ impl Tree {
 
         match ld.load(r) {
             Ok(p) => PageRef(p),
-            Err(err) => panic_any(format!("pagetree: cannot load page {}: {}", r.id(), err)),
+            Err(err) => panic_any(UnreadablePage::not_loaded(r.id(), err)),
         }
     }
 
@@ -1114,9 +1115,7 @@ impl Tree {
             None => match self.ld.as_ref().and_then(|ld| ld.peek(r)) {
                 None => self.fetch(r),
                 Some(Ok(p)) => PageRef(p),
-                Some(Err(err)) => {
-                    panic_any(format!("pagetree: cannot read page {}: {}", r.id(), err))
-                }
+                Some(Err(err)) => panic_any(UnreadablePage::not_read(r.id(), err)),
             },
         };
 

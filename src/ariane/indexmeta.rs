@@ -244,7 +244,12 @@ impl Engine {
                 .map(|idx| idx.spec.clone())
                 .collect();
             for spec in specs {
-                self.ensure_index(&ent.name, &spec);
+                if self.closed.load(Ordering::SeqCst) {
+                    return;
+                }
+                self.guarded("index wake", || {
+                    self.ensure_index(&ent.name, &spec);
+                });
             }
         }
     }

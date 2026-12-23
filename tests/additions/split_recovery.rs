@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,6 +9,7 @@ use elysiandb::ariane::{self, Engine, Options};
 use elysiandb::durable::Fs;
 use elysiandb::gocompat::json::{Map, Value};
 use elysiandb::journal;
+use elysiandb::log;
 
 use crate::memfs::{MemFs, new_mem_fs};
 use crate::tempdir::TempDir;
@@ -19,6 +21,7 @@ const DELETED: &str = "\x00deleted";
 struct Ledger {
     docs: HashMap<String, String>,
     pending: HashMap<String, String>,
+    compacted: usize,
 }
 
 fn options(dir: &Path, fs: &MemFs) -> Options {
@@ -80,7 +83,32 @@ fn workload(e: &Engine, l: &mut Ledger) {
         }
 
         if i % 97 == 96 {
-            let _ = e.compact(2);
+            let ids: Vec<String> = (i - 96..i - 16)
+                .filter(|j| j % 3 != 0)
+                .map(|j| format!("s{j:04}"))
+                .filter(|id| l.docs.get(id).is_some_and(|v| v != DELETED))
+                .collect();
+            let value = format!("r{i}");
+            for id in &ids {
+                l.pending.insert(id.clone(), value.clone());
+            }
+            let d = doc(&value, i);
+            if e.update(|tx| {
+                for id in &ids {
+                    tx.put(b"a", id.as_bytes(), &d)?;
+                }
+                Ok(())
+            })
+            .is_err()
+            {
+                return;
+            }
+            for id in ids {
+                l.pending.remove(&id);
+                l.docs.insert(id, value.clone());
+            }
+            let _ = e.checkpoint();
+            l.compacted += e.compact(2).unwrap_or(0);
         }
     }
 }
@@ -132,11 +160,36 @@ fn check(label: &str, e: &Engine, l: &Ledger) {
     assert_eq!(seen, snap.len(), "{label}: listing length");
 }
 
+struct ServerStopped;
+
+fn stop_by_panic(_: i32) -> ! {
+    std::panic::panic_any(ServerStopped)
+}
+
+struct ExitHook;
+
+impl ExitHook {
+    fn install() -> ExitHook {
+        log::set_exit_hook(Some(stop_by_panic));
+        ExitHook
+    }
+}
+
+impl Drop for ExitHook {
+    fn drop(&mut self) {
+        log::set_exit_hook(None);
+    }
+}
+
 fn run_until_down(fs: &MemFs, e: &Engine, work: impl FnOnce() + Send) {
     let finished = AtomicBool::new(false);
     std::thread::scope(|sc| {
         let h = sc.spawn(|| {
-            work();
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(work))
+                && !(payload.is::<ServerStopped>() && fs.down().wait_timeout(Duration::ZERO))
+            {
+                resume_unwind(payload);
+            }
             finished.store(true, Ordering::SeqCst);
         });
         loop {
@@ -151,7 +204,7 @@ fn run_until_down(fs: &MemFs, e: &Engine, work: impl FnOnce() + Send) {
             e.abandon();
         }
         if let Err(payload) = h.join() {
-            std::panic::resume_unwind(payload);
+            resume_unwind(payload);
         }
     });
 }
@@ -202,6 +255,7 @@ fn reopen_and_check(label: &str, dir: &Path, image: &MemFs, acked: &Ledger) {
 #[test]
 fn crash_points_after_page_splits_keep_acknowledged_writes() {
     let _serial = crate::serial();
+    let _hook = ExitHook::install();
     let tmp = TempDir::new();
     let dir = tmp.path();
 
@@ -211,6 +265,7 @@ fn crash_points_after_page_splits_keep_acknowledged_writes() {
         live > 2 * 64,
         "the workload should split pages, {live} documents"
     );
+    assert!(acked.compacted > 0, "the workload should compact the log");
     reopen_and_check("clean run", dir, &clean.after_process_crash(), &acked);
     let total = clean.ops();
 

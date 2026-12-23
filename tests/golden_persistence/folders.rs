@@ -6,7 +6,7 @@ use elysiandb::ariane::{
     self, Engine, INDEX_BITMAP, INDEX_COMPOSITE, INDEX_FILTER, INDEX_REFS, INDEX_SEARCH,
     INDEX_SORT, IndexSpec, ORIGIN_ADVISOR, ORIGIN_HOOK, ORIGIN_QUERY, Options,
 };
-use elysiandb::durable::filepath;
+use elysiandb::durable::{MANIFEST_FILE, PREVIOUS_MANIFEST, filepath};
 use elysiandb::gocompat::base64::STD_ENCODING;
 use elysiandb::gocompat::json::{self, Map, Value};
 use elysiandb::gocompat::time::Duration as GoDuration;
@@ -192,34 +192,123 @@ fn open(dir: &Path) -> Arc<Engine> {
     ariane::open(folder_options(dir)).unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
 }
 
+fn field<'a>(value: &'a Value, key: &str) -> &'a Value {
+    let Value::Object(map) = value else {
+        panic!("not an object");
+    };
+    map.get(key).unwrap_or_else(|| panic!("no {key}"))
+}
+
+fn items<'a>(value: &'a Value, key: &str) -> &'a [Value] {
+    let Value::Array(items) = field(value, key) else {
+        panic!("{key} is not an array");
+    };
+    items
+}
+
+fn same_index_names(e: &Engine, want: &Value) {
+    for entity in items(want, "entities") {
+        let Value::String(entity_hex) = field(entity, "name_hex") else {
+            panic!("an entity has no name");
+        };
+        let listed: Vec<String> = e
+            .index_names(&common::unhex(entity_hex))
+            .unwrap_or_default()
+            .iter()
+            .map(|name| String::from_utf8_lossy(name).into_owned())
+            .collect();
+        let expected: Vec<String> = items(entity, "indexes")
+            .iter()
+            .map(|index| match field(index, "name") {
+                Value::String(name) => name.clone(),
+                _ => panic!("an index has no name"),
+            })
+            .collect();
+        assert_eq!(listed, expected, "{entity_hex}");
+    }
+}
+
+fn build_again(e: &Engine, want: &Value) {
+    assert!(e.index_states().iter().all(|s| s.state == "released"));
+    for entity in items(want, "entities") {
+        let Value::String(entity_hex) = field(entity, "name_hex") else {
+            panic!("an entity has no name");
+        };
+        for index in items(entity, "indexes") {
+            if !matches!(field(index, "dormant"), Value::Bool(false)) {
+                continue;
+            }
+            let Value::String(name) = field(index, "name") else {
+                panic!("an index has no name");
+            };
+            let spec =
+                ariane::parse_index_name(name.as_bytes()).unwrap_or_else(|| panic!("{name}"));
+            assert!(
+                e.ensure_index(&common::unhex(entity_hex), &spec),
+                "{name} is not built"
+            );
+        }
+    }
+}
+
+fn add_version(dir: &Path) {
+    for name in [MANIFEST_FILE, PREVIOUS_MANIFEST] {
+        let path = dir.join(name);
+        let data = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let mut manifest =
+            ariane::parse_manifest(&data).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        assert!(manifest.version.is_empty(), "{}", path.display());
+        manifest.version = elysiandb::globals::version().into_bytes();
+        let data = manifest
+            .encode()
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        std::fs::write(&path, data).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    }
+}
+
+fn dump_and_close(case: &str, e: Arc<Engine>) -> Value {
+    let mut got = folder_dump(&e);
+    if let Some(m) = e.migration()
+        && let Value::Object(o) = &mut got
+    {
+        o.insert(
+            "migration".into(),
+            obj(vec![
+                ("entities", Value::Int(m.entities as i64)),
+                ("documents", Value::Int(m.documents as i64)),
+                ("kv_keys", Value::Int(m.kv_keys as i64)),
+                ("replayed", Value::Int(m.replayed as i64)),
+            ]),
+        );
+    }
+    e.close().unwrap_or_else(|err| panic!("{case}: {err}"));
+    got
+}
+
 #[test]
 fn data_folders_written_by_go_open_identically() {
     let tmp = TempDir::new();
     let mut checked = 0;
     for case in ["clean", "crash", "damaged", "format1-upgraded", "migrated"] {
-        let work = filepath::join(tmp.path(), case);
-        copy_tree(
-            &common::golden_path(&format!("persistence/folders/{case}/before")),
-            &work,
-        );
-        let e = open(&work);
-        let mut got = folder_dump(&e);
-        if let Some(m) = e.migration()
-            && let Value::Object(o) = &mut got
-        {
-            o.insert(
-                "migration".into(),
-                obj(vec![
-                    ("entities", Value::Int(m.entities as i64)),
-                    ("documents", Value::Int(m.documents as i64)),
-                    ("kv_keys", Value::Int(m.kv_keys as i64)),
-                    ("replayed", Value::Int(m.replayed as i64)),
-                ]),
-            );
-        }
-        e.close().unwrap_or_else(|err| panic!("{case}: {err}"));
+        let before = common::golden_path(&format!("persistence/folders/{case}/before"));
         let want = common::read_json(&format!("persistence/folders/{case}/expected.json"));
-        same(case, &got, &want);
+
+        let work = filepath::join(tmp.path(), case);
+        copy_tree(&before, &work);
+        let e = open(&work);
+        same_index_names(&e, &want);
+        build_again(&e, &want);
+        same(case, &dump_and_close(case, e), &want);
+
+        let versioned = filepath::join(tmp.path(), format!("{case}-versioned"));
+        copy_tree(&before, &versioned);
+        add_version(&versioned);
+        let e = open(&versioned);
+        same(
+            &format!("{case} with a version"),
+            &dump_and_close(case, e),
+            &want,
+        );
         checked += 1;
     }
     assert_eq!(checked, 5);

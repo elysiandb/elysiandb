@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use elysiandb::archive::gzip;
-use elysiandb::ariane::{Engine, KvFault, KvUnreadable, KvValue, UnreadableKeys};
+use elysiandb::ariane::{self, Engine, KvFault, KvUnreadable, KvValue, Options, UnreadableKeys};
 use elysiandb::backup;
 use elysiandb::boot;
 use elysiandb::gocompat::time::Time;
@@ -277,6 +277,41 @@ fn test_skipping_an_unreadable_key_writes_an_incomplete_archive() {
         "{text}"
     );
     assert_eq!(text.matches("left out of the archive").count(), 1, "{text}");
+}
+
+#[test]
+fn test_segments_that_keep_unreadable_keys_do_not_hold_back_the_others() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let engine = ariane::open(Options {
+        folder: dir.path().to_path_buf(),
+        shards: 4,
+        segment_size: 4 << 10,
+        ..Options::default()
+    })
+    .unwrap_or_else(|err| panic!("{err}"));
+    let put = |key: &str, value: &[u8]| {
+        engine
+            .kv_put(key.as_bytes(), value, 0)
+            .unwrap_or_else(|err| panic!("put {key}: {err}"));
+    };
+    for i in 0..4 {
+        put(&format!("k{i}"), b"v");
+        put("filler", &[b'x'; 200]);
+        put("filler", &[b'x'; 5000]);
+    }
+    put("filler", b"small");
+    for i in 0..3 {
+        assert!(engine.mark_kv_unreadable(format!("k{i}").as_bytes(), KvFault::Missing));
+    }
+    engine.checkpoint().unwrap_or_else(|err| panic!("{err}"));
+    let before = engine.kv_lsn(b"k3");
+
+    let done = engine.compact(1).unwrap_or_else(|err| panic!("{err}"));
+
+    assert_eq!(done, 1);
+    assert_ne!(engine.kv_lsn(b"k3"), before);
+    engine.close().unwrap_or_else(|err| panic!("{err}"));
 }
 
 #[test]

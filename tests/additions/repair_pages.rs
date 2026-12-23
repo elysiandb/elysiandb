@@ -32,6 +32,7 @@ const STARTS: &str = "The server starts, but requests that read these pages are 
 const REBUILD: &str = "Every document page can be read. Keep a copy of the data folder first. Make a backup with `elysiandb backup`: it fails and names the documents if one of them cannot be read. Restoring it rebuilds the damaged pages.";
 const OLD_BACKUP: &str =
     "Keep a copy of the data folder first. Restore a backup made before the damage.";
+const COUNT_FAILED: &str = "cannot count the data held by the log";
 const WARNING: &str = "Skipping the batch does not repair these pages. The server starts, but requests that read them are answered `500`.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -681,9 +682,15 @@ fn index_the_accounts_by_name(folder: &Path) {
 
 fn assert_the_accounts_answer(config: &(PathBuf, u16), folder: &Path) {
     let s = start(config, folder);
-    let (status, body) = fetch(&s, "GET", "/api/security/user", "");
+    assert_every_account_is_listed(&s);
+    s.terminate();
+}
+
+fn assert_every_account_is_listed(s: &Server) {
+    let (status, body) = fetch(s, "GET", "/api/security/user", "");
     let text = String::from_utf8_lossy(&body);
     assert_eq!(status, 200, "{text}");
+    assert!(!text.contains("password"), "{text}");
     let names: Vec<&str> = text
         .split(r#""username":""#)
         .skip(1)
@@ -693,7 +700,6 @@ fn assert_the_accounts_answer(config: &(PathBuf, u16), folder: &Path) {
         .chain((0..READERS).map(|i| format!("reader{i:02}")))
         .collect();
     assert_eq!(names, expected);
-    s.terminate();
 }
 
 fn server_stops(config: &Path) -> bool {
@@ -831,6 +837,98 @@ fn test_the_command_and_the_server_agree_on_damaged_pages() {
         if earlier {
             assert_the_accounts_answer(&written, &folder);
         }
+    }
+}
+
+fn rows(e: &Engine, entity: &str) -> (u64, BTreeMap<Vec<u8>, Vec<u8>>) {
+    let snapshot = e.snapshot(entity.as_bytes());
+    let mut out = BTreeMap::new();
+    snapshot.ascend(0, |doc| {
+        let bytes = doc.bytes().unwrap_or_else(|err| panic!("{entity}: {err}"));
+        out.insert(doc.id().into_owned(), bytes.to_vec());
+        true
+    });
+    (snapshot.version(), out)
+}
+
+fn login_status(s: &Server, username: &str) -> u16 {
+    let password = if username == "admin" {
+        PASSWORD
+    } else {
+        "reader-test-password"
+    };
+    let body = format!(r#"{{"username":"{username}","password":"{password}"}}"#);
+    fetch(s, "POST", "/api/security/login", &body).0
+}
+
+#[test]
+fn test_a_start_keeps_the_accounts_and_their_rights() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let folder = dir.path().join("data");
+    fill_through_the_server(dir.path(), &folder, READERS);
+
+    let s = start(&write_config(dir.path(), "rights", &folder, 256), &folder);
+    for name in ["reader00", "reader69"] {
+        wrote(
+            &s,
+            "PUT",
+            &format!("/api/security/user/{name}/role"),
+            r#"{"role":"admin"}"#,
+        );
+    }
+    for (name, permissions) in [
+        ("reader01", r#"{"create":true,"read":true}"#),
+        ("reader69", r#"{"read":true}"#),
+    ] {
+        wrote(
+            &s,
+            "PUT",
+            &format!("/api/acl/{name}/{ITEMS}"),
+            &format!(r#"{{"permissions":{permissions}}}"#),
+        );
+    }
+    s.terminate();
+
+    let e = open(&folder);
+    let (accounts_version, accounts) = rows(&e, USERS);
+    let (_, rights) = rows(&e, ACLS);
+    let missing = ["reader02", "reader68"].map(|name| format!("{name}::{ITEMS}"));
+    e.update(|tx| {
+        for id in &missing {
+            tx.delete(ACLS.as_bytes(), id.as_bytes());
+        }
+        Ok(())
+    })
+    .unwrap_or_else(|err| panic!("the write failed: {err}"));
+    let (_, left) = rows(&e, ACLS);
+    assert_eq!(left.len() + missing.len(), rights.len());
+    e.checkpoint()
+        .unwrap_or_else(|err| panic!("the checkpoint failed: {err}"));
+    e.close()
+        .unwrap_or_else(|err| panic!("cannot close the engine: {err}"));
+
+    damage(&folder, &pages_of(&folder, USERS, "ids", Level::Leaf)[0]);
+
+    for limit_mb in [256, 0] {
+        let name = format!("damaged{limit_mb}");
+        let damaged = dir.path().join(&name);
+        copy_folder(&folder, &damaged);
+
+        let s = start(
+            &write_config(dir.path(), &name, &damaged, limit_mb),
+            &damaged,
+        );
+        assert_every_account_is_listed(&s);
+        assert_eq!(login_status(&s, "reader00"), 200, "{}", s.log.string());
+        assert_eq!(login_status(&s, "reader69"), 500, "{}", s.log.string());
+        assert_eq!(login_status(&s, "admin"), 200, "{}", s.log.string());
+        s.terminate();
+
+        let e = open(&damaged);
+        assert_eq!(rows(&e, USERS), (accounts_version, accounts.clone()));
+        assert_eq!(rows(&e, ACLS).1, rights, "{name}");
+        e.abandon();
     }
 }
 
@@ -990,6 +1088,82 @@ fn test_a_backup_rebuilds_damaged_ids_and_indexes() {
         ));
         assert!(got == expected, "{kind}: the restored content differs");
     }
+}
+
+#[test]
+fn test_an_earlier_backup_restores_a_folder_whose_count_fails() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let data = dir.path().join("data");
+    fill_through_the_server(dir.path(), &data, 1);
+    let mut older = manifest(&data);
+    older.version.clear();
+    let encoded = older
+        .encode()
+        .unwrap_or_else(|err| panic!("the manifest cannot be written: {err}"));
+    std::fs::write(data.join(MANIFEST_FILE), encoded)
+        .unwrap_or_else(|err| panic!("the manifest cannot be written: {err}"));
+    let healthy = dir.path().join("healthy");
+    copy_folder(&data, &healthy);
+    let earlier = backup_of(dir.path(), "healthy", &healthy);
+    let expected = content_of(&earlier);
+    let documents = expected
+        .get("entities/items.jsonl")
+        .map(|d| d.iter().filter(|&&b| b == b'\n').count());
+    assert_eq!(documents, Some(400));
+    damage(&data, &pages_of(&data, ITEMS, "documents", Level::Leaf)[0]);
+
+    let config = write_config(dir.path(), "counting", &data, 256);
+    let s = start(&config, &data);
+    let limit = Instant::now() + PROCESS_LIMIT;
+    while !s.log.string().contains(COUNT_FAILED) {
+        assert!(
+            Instant::now() < limit,
+            "no failed count: {}",
+            s.log.string()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    wrote(&s, "POST", "/save", "");
+    s.terminate();
+    assert!(manifest(&data).version.is_empty());
+
+    let (code, text, output) = back_up(dir.path(), "damaged", &data);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("Backup failed: "), "{text}");
+    assert!(text.contains("page checksum mismatch"), "{text}");
+    let left = archives_in(&output);
+    assert!(left.is_empty(), "{left:?}");
+
+    let (code, text) = run(&config.0, &["repair-log", "--check"]);
+    assert_eq!(code, Some(cmd::EXIT_ERROR), "{text}");
+    assert!(
+        text.contains("Page of entity items (documents) cannot be read: "),
+        "{text}"
+    );
+    assert!(text.contains(OLD_BACKUP), "{text}");
+
+    let restored = dir.path().join("restored");
+    let config = write_config(dir.path(), "restored", &restored, 256);
+    let (code, text) = run(
+        &config.0,
+        &["restore", &earlier.to_string_lossy(), "--force"],
+    );
+    assert_eq!(code, Some(0), "{text}");
+    let (code, text) = run(&config.0, &["repair-log", "--check"]);
+    assert_eq!(code, Some(cmd::EXIT_DONE), "{text}");
+
+    let s = start(&config, &restored);
+    let (status, body) = fetch(&s, "GET", "/api/items/count", "");
+    assert_eq!(status, 200);
+    assert_eq!(String::from_utf8_lossy(&body), r#"{"count":400}"#);
+    wrote(&s, "POST", "/save", "");
+    s.terminate();
+    let log = s.log.string();
+    assert!(!log.contains(COUNT_FAILED), "{log}");
+    assert!(!manifest(&restored).version.is_empty());
+    let got = content_of(&backup_of(dir.path(), "again", &restored));
+    assert!(got == expected, "the restored content differs");
 }
 
 #[test]
