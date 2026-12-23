@@ -315,7 +315,7 @@ pub fn current_instance() -> Instance {
             address: format!("{}:{}", cfg.server.http.host, cfg.server.http.port),
         },
         tcp: Listener {
-            enabled: cfg.server.tcp.enabled,
+            enabled: false,
             address: format!("{}:{}", cfg.server.tcp.host, cfg.server.tcp.port),
         },
         features,

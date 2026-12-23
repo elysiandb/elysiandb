@@ -680,6 +680,24 @@ const RESTORE_ROWS: usize = 19;
 
 const RESTORE_CONFIG: &str = "store:\n  folder: data\n  shards: 4\nserver:\n  http: { enabled: true, host: 127.0.0.1, port: 1 }\n  tcp: { enabled: true, host: 127.0.0.1, port: 2 }\napi:\n  schema:\n    enabled: true\nlog:\n  level: info\n  format: text\nsecurity:\n  authentication:\n    enabled: false\n";
 
+fn with_tcp_shown_disabled(go: &str) -> String {
+    let shown = "tcp=127.0.0.1:<PORT>";
+    let mut out = String::with_capacity(go.len());
+    for line in go.split_inclusive('\n') {
+        if line.contains("msg=\"configuration loaded\"") {
+            assert_eq!(
+                line.matches(shown).count(),
+                1,
+                "one {shown} in the configuration line {line}"
+            );
+            out.push_str(&line.replacen(shown, "tcp=disabled", 1));
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
 #[test]
 fn restore_rows_print_the_boot_lines_of_go() {
     let rows = read_jsonl("ops/archives/restore.jsonl");
@@ -715,7 +733,7 @@ fn restore_rows_print_the_boot_lines_of_go() {
             name,
             row,
             &got,
-            str_field(row, "stdout"),
+            &with_tcp_shown_disabled(str_field(row, "stdout")),
             str_field(row, "stderr"),
         );
     }

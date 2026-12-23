@@ -3,6 +3,8 @@ use std::net::IpAddr;
 use elysiandb::httpd::RequestCtx;
 use elysiandb::security::{RequestedHost, read_host, requested_host};
 
+use crate::allowed_hosts::{DOMAIN, EVERY_ADDRESS, LOCAL, REFUSAL, listed, start};
+
 fn address(text: &str) -> RequestedHost {
     RequestedHost::Address(text.parse::<IpAddr>().expect("address"))
 }
@@ -88,4 +90,13 @@ fn requested_host_comes_from_the_host_header_whatever_the_target() {
     for (header, target, want) in cases {
         assert_eq!(requested(header, target), want, "{header:?} {target}");
     }
+
+    let s = start(EVERY_ADDRESS, listed(&[]));
+    let refused = s.get("http://localhost/kv/a", DOMAIN);
+    assert_eq!((refused.status, refused.body.as_str()), (403, REFUSAL));
+
+    let local = s.get("/kv/a", LOCAL);
+    let accepted = s.get("http://db.example.com/kv/a", LOCAL);
+    assert_ne!(accepted.status, 403, "{}", accepted.body);
+    assert_eq!((accepted.status, accepted.body), (local.status, local.body));
 }

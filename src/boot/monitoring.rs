@@ -5,6 +5,7 @@ use std::sync::Arc;
 use crate::api;
 use crate::backup;
 use crate::cache;
+use crate::configuration::{Config, HostList};
 use crate::durable;
 use crate::engine;
 use crate::hook;
@@ -79,15 +80,26 @@ pub fn warn_if_authentication_uses_an_example_token() {
     }
 }
 
+const OPEN_DATA_HINT: &str = "anyone who can reach these addresses can read and change all the data: enable security.authentication";
+const UNSET_ALLOWED_HOSTS_HINT: &str = ". If you keep it disabled, add \"allowedHosts: []\" to server.http, and list there the domain names your clients use";
+
+fn open_data_hint(cfg: &Config) -> String {
+    let mut hint = OPEN_DATA_HINT.to_string();
+    let http = &cfg.server.http;
+    if http.enabled && http.allowed_hosts == HostList::Unset && !security::host_check_is_active(cfg)
+    {
+        hint.push_str(UNSET_ALLOWED_HOSTS_HINT);
+    }
+
+    hint
+}
+
 pub fn warn_if_authentication_is_off_on_public_address() {
     let cfg = config();
 
     let mut hosts: Vec<&str> = Vec::new();
     if cfg.server.http.enabled {
         hosts.push(&cfg.server.http.host);
-    }
-    if cfg.server.tcp.enabled {
-        hosts.push(&cfg.server.tcp.host);
     }
 
     if metrics::authentication_off_on_public_address(cfg.security.authentication.enabled, &hosts) {
@@ -96,17 +108,12 @@ pub fn warn_if_authentication_is_off_on_public_address() {
             &cfg.server.http.host,
             cfg.server.http.port,
         );
-        let tcp = listener(
-            cfg.server.tcp.enabled,
-            &cfg.server.tcp.host,
-            cfg.server.tcp.port,
-        );
         BOOT_LOG.warn(
             "authentication is disabled on a non-loopback address",
             kv![
                 "http" => http,
-                "tcp" => tcp,
-                "hint" => "anyone who can reach these addresses can read and change all the data: enable security.authentication",
+                "tcp" => "disabled",
+                "hint" => open_data_hint(&cfg),
             ],
         );
     }

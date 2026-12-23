@@ -45,6 +45,7 @@ key	security.authentication.mode
 key	security.authentication.token
 key	server
 key	server.http
+key	server.http.allowedHosts
 key	server.http.cors
 key	server.http.cors.allowedOrigins
 key	server.http.enabled

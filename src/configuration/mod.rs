@@ -1,6 +1,6 @@
 mod loader;
 
-pub use crate::yaml::StringList;
+pub use crate::yaml::{HostList, StringList};
 pub(crate) use loader::normalized;
 pub use loader::{
     AdminUiConfig, ApiCacheConfig, ApiConfig, ApiImportConfig, ApiIndexConfig, ApiQueryConfig,

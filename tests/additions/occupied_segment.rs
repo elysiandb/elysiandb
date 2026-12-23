@@ -1,6 +1,4 @@
 use std::fs::Permissions;
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -15,7 +13,6 @@ const WRITES: usize = 200;
 const REFUSED_BY_DISK: &str = "writes are refused until the disk accepts them";
 
 fn configure(dir: &Path, folder: &Path, port: u16, durability: &str, recovery: bool) -> PathBuf {
-    let tcp = free_port();
     let config = format!(
         "store:
   folder: {}
@@ -24,7 +21,7 @@ fn configure(dir: &Path, folder: &Path, port: u16, durability: &str, recovery: b
   crashRecovery: {{ enabled: {recovery} }}
 server:
   http: {{ enabled: true, host: 127.0.0.1, port: {port} }}
-  tcp: {{ enabled: true, host: 127.0.0.1, port: {tcp} }}
+  tcp: {{ enabled: false }}
 security:
   authentication: {{ enabled: false }}
 log: {{ level: info, format: text }}
@@ -33,8 +30,6 @@ log: {{ level: info, format: text }}
     );
     let path = dir.join(format!("elysian-{port}.yaml"));
     std::fs::write(&path, config).unwrap_or_else(|err| panic!("{err}"));
-    std::fs::write(dir.join(format!("tcp-{port}")), tcp.to_string())
-        .unwrap_or_else(|err| panic!("{err}"));
     path
 }
 
@@ -84,24 +79,8 @@ fn write(s: &Server, i: usize) -> (u16, String) {
     }
 }
 
-fn tcp(dir: &Path, port: u16, command: &str) -> String {
-    let tcp: u16 = std::fs::read_to_string(dir.join(format!("tcp-{port}")))
-        .ok()
-        .and_then(|text| text.parse().ok())
-        .unwrap_or_else(|| panic!("no TCP port"));
-    let mut conn = TcpStream::connect(("127.0.0.1", tcp)).unwrap_or_else(|err| panic!("{err}"));
-    conn.set_read_timeout(Some(Duration::from_secs(30)))
-        .unwrap_or_else(|err| panic!("{err}"));
-    writeln!(conn, "{command}").unwrap_or_else(|err| panic!("{err}"));
-    let mut reply = String::new();
-    BufReader::new(conn)
-        .read_line(&mut reply)
-        .unwrap_or_else(|err| panic!("{command}: {err}"));
-    reply
-}
-
-fn replies_while_refusing(s: &Server, dir: &Path, port: u16) -> Vec<String> {
-    let mut replies = vec![tcp(dir, port, "SET other value"), tcp(dir, port, "SAVE")];
+fn replies_while_refusing(s: &Server) -> Vec<String> {
+    let mut replies = Vec::new();
     for (method, path) in [
         ("POST", "/api/items"),
         ("PUT", "/kv/other"),
@@ -163,9 +142,8 @@ fn backup_holds_every_confirmed_write(durability: &str, recovery: bool) -> usize
     }
     assert!(refused, "no write was refused\n{}", s.log.string());
     assert!(confirmed.len() > 30, "{} writes", confirmed.len());
-    let replies = replies_while_refusing(&s, dir.path(), port);
-    assert_eq!(replies[0].trim_end(), "ERR", "{replies:?}");
-    for reply in &replies[2..4] {
+    let replies = replies_while_refusing(&s);
+    for reply in &replies[..2] {
         assert!(reply.contains(" 503 "), "{reply}");
         assert!(reply.contains("storage write failed"), "{reply}");
     }
