@@ -1994,7 +1994,7 @@ Other addresses are not affected. Behind a reverse proxy, declare it in `server.
 
 ### Session cookie
 
-In `user` mode, `POST /api/security/login` sets an `edb_session` cookie (`HttpOnly`, `SameSite=Strict`, valid 24 hours). The cookie is marked `Secure` only when the request reached ElysianDB over HTTPS, or through a proxy that sends `X-Forwarded-Proto: https`. Over plain HTTP, for example on a LAN address or a Docker service name, browsers would otherwise drop the cookie.
+In `user` mode, `POST /api/security/login` sets an `edb_session` cookie (`HttpOnly`, `SameSite=Strict`, valid 24 hours), unless the request contains `"token": true`. A session token is valid 8 hours (see Calling ElysianDB from a site on another domain). The cookie is marked `Secure` only when the request reached ElysianDB over HTTPS, or through a proxy that sends `X-Forwarded-Proto: https`. Over plain HTTP, for example on a LAN address or a Docker service name, browsers would otherwise drop the cookie.
 
 Sessions are stored in `sessions.json` in the store folder, which only holds a hash of each session ID. A session ends:
 
@@ -2005,6 +2005,80 @@ Sessions are stored in `sessions.json` in the store folder, which only holds a h
 When the disk is completely full, `POST /api/security/login` answers `500`: free some space on the server first.
 
 If logging out answers `507` or `503`, the session is closed, but it could be accepted again after a restart, until it expires (24 hours at most). Once the disk is repaired, log in again before restarting the server, or change the password.
+
+### Calling ElysianDB from a site on another domain
+The session cookie only works on the same site. From another domain, for example a site hosted on Vercel, log in with `"token": true` and send the session token in the `Authorization: Bearer` header. The answer is `{"username":"ana","role":"admin","token":"edbs_…","expires_at":1766570400}` (`expires_at` in Unix seconds). The session token is valid for 8 hours. It only exists in `user` mode, and it is not the instance token of `token` mode.
+
+**Only use this for administrators who type their own password. Never use it to serve visitors.** In this version, only administrator accounts can log in, and an administrator can read, change and delete the whole database. A password or a token placed in the code of a site is visible to every visitor.
+
+1. Before you put a proxy in front of ElysianDB, change the default `admin` password (see Default admin password).
+2. Configure ElysianDB with the exact origin of the site, not `"*"`.
+```yaml
+store:
+  folder: /data
+server:
+  http:
+    enabled: true
+    host: 127.0.0.1
+    port: 8089
+    trustedProxies: ["127.0.0.1"]
+    cors:
+      allowedOrigins: ["https://my-app.vercel.app"]
+security:
+  authentication:
+    enabled: true
+    mode: "user"
+```
+3. Put an HTTPS reverse proxy in front of ElysianDB, for example with Caddy:
+```
+db.example.com {
+    reverse_proxy 127.0.0.1:8089
+}
+```
+Caddy sends `X-Forwarded-For` by default. With nginx, add the `proxy_set_header` lines shown in Reverse proxy below.
+4. Call the API from the page:
+```js
+const api = "https://db.example.com";
+let token = null;
+
+async function call(method, path, body) {
+  const headers = {};
+  if (body) headers["Content-Type"] = "application/json";
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const res = await fetch(api + path, { method, headers, body: body && JSON.stringify(body) });
+  const text = await res.text();
+  if (res.status === 401) token = null;
+  if (!res.ok) throw new Error(`ElysianDB answered ${res.status} ${text}`);
+  return text ? JSON.parse(text) : null;
+}
+
+async function login(username, password) {
+  const session = await call("POST", "/api/security/login", { username, password, token: true });
+  if (!session.token) throw new Error("this server has no session token");
+  token = session.token;
+}
+
+async function example(username, password) {
+  await login(username, password);
+  await call("POST", "/api/books", { title: "Dune" });
+  const books = await call("GET", "/api/books");
+  await call("POST", "/api/security/logout");
+  token = null;
+  return books;
+}
+```
+
+* Check that the answer holds `token`: a server that does not support it answers `200` without it.
+* Read `role` in the login response. Do not assume that a successful login means an administrator.
+* Keep the token in memory, not in `localStorage` or in a URL. Any script that runs in the page can use it: only load scripts you trust.
+* If a token is stolen, log in again and change the password of the account from that new session: its other sessions end. Then remove the administrators and hooks you do not recognize, and change the password of every other account: a backup holds all the data and the password hashes.
+
+| What the page sees | What to check |
+| --- | --- |
+| `401` | Wrong password, account that is not an administrator, or session ended: log in again. |
+| `403` | The account does not have the right to do this |
+| `429` | Too many failed logins: wait before trying again. The page cannot read `Retry-After` |
+| Request blocked by the browser | The origin is missing from `allowedOrigins`, the database is called over `http`, or ElysianDB answered without CORS headers (see CORS below) |
 
 ### Reverse proxy
 
@@ -2048,6 +2122,8 @@ server:
 
 For an allowed origin, responses include `Access-Control-Allow-Origin` (the request origin), `Access-Control-Allow-Credentials: true`, and the allowed headers and methods. Other origins get no CORS header, so the browser blocks the response.
 
+A write that the server refuses because it cannot write to disk (`503` or `507`) is sent without CORS headers: the browser reports a blocked request, and your page cannot read the status or `Retry-After`. The write may still have been applied: read the document again before you retry. If reads work but writes fail this way, check the server logs. Other errors can also arrive without CORS headers: an unknown address (`404`), a request that is malformed or too large (`400`, `413`, `431`), a busy server (`503`), or a write that ElysianDB cannot store (`400`, `500`).
+
 Browser requests that change data (any method other than `GET`, `HEAD` and `OPTIONS`) from a page of another origin are refused with `403 {"error":"cross-origin request rejected"}`, unless that origin is allowed. ElysianDB recognizes them from the `Sec-Fetch-Site` and `Origin` headers that browsers add; a page on another port or another subdomain of the same site counts as another origin.
 
 The list is empty by default: only same-origin pages, such as the Admin UI served at `/admin`, can call the API from a browser. `"*"` allows every origin, with credentials, which lets any website send requests with the session cookie of a logged-in user: only use it for local development. Clients that are not browsers (servers, scripts, mobile apps) send neither header and are not affected by CORS or by this check.
@@ -2089,7 +2165,7 @@ security:
     mode: "user"
 ```
 
-Requests must include a valid session cookie obtained via the Admin UI login flow.
+Requests must include a valid session cookie, or a session token.
 
 ---
 
@@ -2749,7 +2825,7 @@ This guarantees hook correctness at the cost of caching for affected entities on
 
 All hook management endpoints require **admin privileges**:
 
-* In `user` mode, requests must include the session cookie of an admin user (obtained via `POST /api/security/login`)
+* In `user` mode, requests must include the session cookie or the session token of an admin user (obtained via `POST /api/security/login`)
 * In `token` mode, requests must include the instance token (`Authorization: Bearer <token>`)
 * In `basic` mode, requests must include valid Basic credentials
 * With authentication disabled, the endpoints are open like every other route

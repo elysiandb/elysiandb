@@ -3,7 +3,7 @@ use std::sync::Arc;
 use crate::httpd::{Handler, RequestCtx, STATUS_UNAUTHORIZED};
 use crate::sync::RwLock;
 
-use super::session::get_session;
+use super::session::current_session;
 
 pub const SESSION_COOKIE_NAME: &str = "edb_session";
 pub const USERNAME_KEY: &str = "username";
@@ -27,13 +27,7 @@ pub fn set_user_auth(f: Option<Middleware>) -> Option<Middleware> {
 
 fn default_user_auth(next: Handler) -> Handler {
     Arc::new(move |ctx: &mut RequestCtx| {
-        let id = ctx.request.header.cookie(SESSION_COOKIE_NAME).to_vec();
-        if id.is_empty() {
-            ctx.set_status_code(STATUS_UNAUTHORIZED);
-            return;
-        }
-
-        let session = match get_session(&id) {
+        let session = match current_session(ctx) {
             Ok(Some(session)) => session,
             _ => {
                 ctx.set_status_code(STATUS_UNAUTHORIZED);

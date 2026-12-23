@@ -5,7 +5,7 @@ use crate::httpd::{
     STATUS_NO_CONTENT, STATUS_SERVICE_UNAVAILABLE, STATUS_TOO_MANY_REQUESTS, STATUS_UNAUTHORIZED,
 };
 use crate::json_struct;
-use crate::security::{self, ByteString, Role, SESSION_COOKIE_NAME, SecurityError};
+use crate::security::{self, ByteString, Role, SecurityError};
 use crate::transport::http::observe;
 
 json_struct! {
@@ -13,6 +13,7 @@ json_struct! {
     pub struct LoginRequest {
         pub username: String => "username",
         pub password: String => "password",
+        pub token: bool => "token" [omitempty],
     }
 }
 
@@ -21,6 +22,16 @@ json_struct! {
     pub struct UserResponse {
         pub username: ByteString => "username",
         pub role: Role => "role",
+    }
+}
+
+json_struct! {
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    struct TokenResponse {
+        username: ByteString => "username",
+        role: Role => "role",
+        token: String => "token",
+        expires_at: i64 => "expires_at",
     }
 }
 
@@ -59,7 +70,13 @@ pub fn login_controller(ctx: &mut RequestCtx) {
         }
     };
 
-    let session = match security::create_verified_session(&user, security::SESSION_TTL) {
+    let opened = if req.token {
+        security::create_session_token(&user)
+    } else {
+        security::create_verified_session(&user, security::SESSION_TTL)
+    };
+
+    let session = match opened {
         Ok(Some(session)) => session,
         Ok(None) => {
             security::record_refused_login(req.username.as_bytes(), source);
@@ -73,15 +90,25 @@ pub fn login_controller(ctx: &mut RequestCtx) {
         }
     };
 
-    security::set_session_cookie(ctx, &session);
+    if !req.token {
+        security::set_session_cookie(ctx, &session);
+    }
     security::log_login(&user.username, source);
 
-    let resp = UserResponse {
-        username: ByteString(user.username),
-        role: user.role,
-    };
+    let username = ByteString(user.username);
+    let role = user.role;
+    let body = if req.token {
+        json::marshal(&TokenResponse {
+            username,
+            role,
+            token: session.id,
+            expires_at: session.expires_at,
+        })
+    } else {
+        json::marshal(&UserResponse { username, role })
+    }
+    .unwrap_or_default();
 
-    let body = json::marshal(&resp).unwrap_or_default();
     ctx.set_content_type("application/json");
     ctx.set_body(body);
 }
@@ -97,15 +124,17 @@ pub fn logout_failure_status(err: &SecurityError) -> u16 {
 }
 
 pub fn logout_controller(ctx: &mut RequestCtx) {
-    let id = ctx.request.header.cookie(SESSION_COOKIE_NAME).to_vec();
-    let removed = if id.is_empty() {
+    let presented = security::presented_session(ctx);
+    let removed = if presented.id.is_empty() {
         Ok(())
     } else {
-        security::delete_session(&id)
+        security::delete_session(&presented.id)
     };
 
     security::log_logout(&security::get_current_username(ctx));
-    security::clear_session_cookie(ctx);
+    if !presented.is_token {
+        security::clear_session_cookie(ctx);
+    }
 
     let Err(err) = removed else {
         ctx.set_status_code(STATUS_NO_CONTENT);
@@ -119,13 +148,7 @@ pub fn logout_controller(ctx: &mut RequestCtx) {
 }
 
 pub fn me_controller(ctx: &mut RequestCtx) {
-    let id = ctx.request.header.cookie(SESSION_COOKIE_NAME).to_vec();
-    if id.is_empty() {
-        ctx.set_status_code(STATUS_UNAUTHORIZED);
-        return;
-    }
-
-    let session = match security::get_session(&id) {
+    let session = match security::current_session(ctx) {
         Ok(Some(session)) => session,
         _ => {
             ctx.set_status_code(STATUS_UNAUTHORIZED);
