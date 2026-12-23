@@ -111,7 +111,7 @@ pub fn update_list_controller(ctx: &mut RequestCtx) {
     }
 
     if strict_schema() && schema::is_manual_schema(&entity, None) {
-        for obj in &list {
+        for obj in list.iter().filter(|obj| has_id(obj)) {
             let id = match obj.get("id") {
                 Some(Value::String(id)) => id.as_str(),
                 _ => "",
@@ -127,6 +127,22 @@ pub fn update_list_controller(ctx: &mut RequestCtx) {
 
     handle_batch_update(ctx, &entity, &list);
     purge_cache(&entity, &nested_types);
+}
+
+fn has_id(obj: &Map) -> bool {
+    matches!(obj.get("id"), Some(Value::String(id)) if !id.is_empty())
+}
+
+fn send_missing_id(ctx: &mut RequestCtx, index: usize) {
+    let body = BTreeMap::from([
+        ("error".to_string(), Value::String("missing id".to_string())),
+        ("index".to_string(), Value::Number(index as f64)),
+    ]);
+
+    let response = json::marshal(&body).unwrap_or_default();
+    ctx.response.header.set("Content-Type", "application/json");
+    ctx.set_status_code(STATUS_BAD_REQUEST);
+    ctx.set_body(response);
 }
 
 type EntitiesToUpdate = (BTreeMap<String, Map>, Vec<String>);
@@ -217,6 +233,11 @@ fn handle_batch_update(ctx: &mut RequestCtx, entity: &[u8], list: &[Map]) {
         Ok(allowed && acl::can_write_nested_entities_of_list(&username, list)?)
     });
     if !write_allowed(ctx, allowed, refuse_update) {
+        return;
+    }
+
+    if let Some(index) = list.iter().position(|obj| !has_id(obj)) {
+        send_missing_id(ctx, index);
         return;
     }
 

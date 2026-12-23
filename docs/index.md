@@ -442,6 +442,7 @@ An update never creates a document. The target is checked before schema validati
 
 * `PUT /api/<entity>/<id>` on a missing document returns `404 {"error":"entity not found"}`.
 * `PUT /api/<entity>` returns `404` with the ids that do not exist, and applies none of the updates: `{"error":"entity not found","ids":["nope"]}`.
+* `PUT /api/<entity>` needs a non-empty text `id` in every element (`""`, `null` and an `id` that is not a text count as a missing `id`). Otherwise it returns `400` with the position of the first element without one, counted from 0, and applies none of the updates: `{"error":"missing id","index":1}`. The `404` above, the schema of the other items and the access rights are checked first: without the right to update every document of the entity, a list with such an item gets `403`.
 
 ### Creating a List of Documents
 

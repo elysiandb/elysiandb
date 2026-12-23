@@ -21,6 +21,7 @@ mod admission;
 mod allocation;
 mod answers;
 mod batch;
+mod batch_updates;
 mod binary_keys;
 mod boot;
 mod boot_durability;
