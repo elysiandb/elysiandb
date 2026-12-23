@@ -60,6 +60,7 @@ mod type_creation;
 mod unknown_records;
 mod version_header;
 mod workers;
+mod write_requests;
 mod writes;
 
 use elysiandb::sync::{Mutex, MutexGuard};
