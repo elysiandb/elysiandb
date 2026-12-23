@@ -106,11 +106,18 @@ pub fn run_repair_log<S: AsRef<[u8]>>(args: &[S]) -> i32 {
         return EXIT_ERROR;
     };
 
-    if backup::restore_was_interrupted() {
-        printf(
-            "A restore was interrupted, run `elysiandb restore` again before repairing the data folder.\n",
-        );
-        return EXIT_ERROR;
+    match backup::restore_mark() {
+        Ok(false) => {}
+        Ok(true) => {
+            printf(
+                "A restore was interrupted, run `elysiandb restore` again before repairing the data folder.\n",
+            );
+            return EXIT_ERROR;
+        }
+        Err(err) => {
+            printf(format!("{err}\n"));
+            return EXIT_ERROR;
+        }
     }
 
     match request {

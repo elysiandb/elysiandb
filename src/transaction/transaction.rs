@@ -142,6 +142,8 @@ pub fn set_storage_impl(s: Arc<dyn Storage>) {
 
 static COMMIT_MU: Mutex<()> = Mutex::new(());
 
+static COMMIT_GATE: RwLock<()> = RwLock::new(());
+
 static TX_MANAGER: LazyLock<Mutex<BTreeMap<String, Transaction>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
@@ -232,7 +234,13 @@ pub fn add_operation(tx_id: &str, owner: &[u8], op: TxOperation) -> Result<(), B
     Ok(())
 }
 
+pub fn discard_open_transactions() {
+    let _gate = COMMIT_GATE.write();
+    TX_MANAGER.lock().clear();
+}
+
 pub fn commit_transaction(tx_id: &str, owner: &[u8]) -> Result<(), BoxError> {
+    let _gate = COMMIT_GATE.read();
     let tx = take_owned(tx_id, owner).ok_or_else(not_found)?;
 
     let storage = storage_impl();

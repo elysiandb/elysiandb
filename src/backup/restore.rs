@@ -4,6 +4,7 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::acl::{self, Acl};
 use crate::api;
@@ -13,7 +14,7 @@ use crate::ariane::{self, decode_map, limited_document_refs};
 use crate::cache;
 use crate::configuration::Config;
 use crate::crypto::sha256::{self, Digest};
-use crate::durable::{self, Fs, filepath};
+use crate::durable::{self, Fs, FsError, filepath};
 use crate::engine::{self, ByteFields};
 use crate::globals;
 use crate::gocompat::base64::STD_ENCODING;
@@ -29,12 +30,15 @@ use crate::log;
 use crate::schema::SCHEMA_ENTITY;
 use crate::security::{self, Role};
 use crate::storage;
+use crate::sync::{RwLock, RwLockReadGuard};
+use crate::transaction;
 
 use super::archive::{
-    AdminMissingError, ArchiveError, EntityManifest, FORMAT, FORMAT_VERSION,
+    AdminMissingError, ArchiveError, BackupRefusedError, EntityManifest, FORMAT, FORMAT_VERSION,
     INCOMPLETE_FORMAT_VERSION, IncompleteRestoreError, KEY_PATH, KV_ENCODING_BASE64, KV_PATH,
-    KvEntry, MANIFEST_PATH, Manifest, SUPPORTED_FORMAT_VERSION, UnfinishedRestoreError,
-    entity_path, hex, invalid_archive, json_text, quote, schema_path, text, value_text,
+    KvEntry, MANIFEST_PATH, Manifest, RestoreRunningError, SUPPORTED_FORMAT_VERSION,
+    UnfinishedRestoreError, UnreadableMarkError, entity_path, hex, invalid_archive, json_text,
+    quote, schema_path, text, value_text,
 };
 use super::create::{contains, create_temp, simple_document_id};
 
@@ -59,7 +63,47 @@ struct ArchiveReader<R: Read> {
     tr: TarStream<R>,
 }
 
+static RUNNING: AtomicBool = AtomicBool::new(false);
+static GATE: RwLock<()> = RwLock::new(());
+
+pub(super) fn backup_pass() -> Result<RwLockReadGuard<'static, ()>, BoxError> {
+    let pass = GATE.read();
+    let running = restore_is_running();
+    if !restore_mark()? {
+        return Ok(pass);
+    }
+
+    Err(Box::new(if running {
+        BackupRefusedError::RestoreRunning
+    } else {
+        BackupRefusedError::RestoreUnfinished
+    }))
+}
+
+struct Running;
+
+impl Running {
+    fn claim() -> Result<Running, BoxError> {
+        if RUNNING.swap(true, Ordering::SeqCst) {
+            return Err(Box::new(RestoreRunningError));
+        }
+
+        Ok(Running)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNNING.store(false, Ordering::SeqCst);
+    }
+}
+
+pub fn restore_is_running() -> bool {
+    RUNNING.load(Ordering::SeqCst)
+}
+
 pub fn restore<R: Read + Seek + Send>(mut src: R) -> Result<Report, BoxError> {
+    let _running = Running::claim()?;
     let manifest = verify_restore(&mut src)?;
     if manifest.is_incomplete() {
         return Err(invalid_archive(format!(
@@ -70,7 +114,7 @@ pub fn restore<R: Read + Seek + Send>(mut src: R) -> Result<Report, BoxError> {
 
     src.seek(SeekFrom::Start(0))?;
 
-    apply(src, &manifest)
+    replace(src, &manifest)
 }
 
 pub fn verify<R: Read>(src: R) -> Result<Manifest, BoxError> {
@@ -392,7 +436,13 @@ fn archive_holds_admin<R: Read>(src: R, manifest: &Manifest) -> Result<bool, Box
     Ok(false)
 }
 
-pub fn apply<R: Read + Seek + Send>(mut src: R, manifest: &Manifest) -> Result<Report, BoxError> {
+pub fn apply<R: Read + Seek + Send>(src: R, manifest: &Manifest) -> Result<Report, BoxError> {
+    let _running = Running::claim()?;
+
+    replace(src, manifest)
+}
+
+fn replace<R: Read + Seek + Send>(mut src: R, manifest: &Manifest) -> Result<Report, BoxError> {
     admin_account_to_create(&mut src, manifest)?;
 
     let mut archive = open_archive(src)?;
@@ -403,17 +453,27 @@ pub fn apply<R: Read + Seek + Send>(mut src: R, manifest: &Manifest) -> Result<R
 
     let key = read_key(&mut archive.tr)?;
 
-    mark_restoring()?;
+    {
+        let _gate = GATE.write();
+        mark_restoring()?;
+    }
     let _fatal = crate::sync::FatalOnPanic;
 
     if let Err(err) = security::write_key(&key) {
         return Err(Box::new(UnfinishedRestoreError { err: Box::new(err) }));
     }
 
+    transaction::discard_open_transactions();
+    if let Err(err) = engine::wipe_all() {
+        return Err(Box::new(UnfinishedRestoreError { err }));
+    }
+
     match replace_data(&mut archive, manifest) {
         Ok(mut report) => {
             report.skipped = manifest.skipped.clone();
-            clear_restoring();
+            if let Err(err) = clear_restoring() {
+                return Err(Box::new(UnfinishedRestoreError { err: Box::new(err) }));
+            }
             Ok(report)
         }
         Err(err) => Err(Box::new(IncompleteRestoreError { err })),
@@ -432,8 +492,6 @@ fn replace_data<R: Read + Send>(
     archive: &mut ArchiveReader<R>,
     manifest: &Manifest,
 ) -> Result<Report, BoxError> {
-    engine::wipe_all()?;
-
     storage::release_indexes();
     let _wake = WakeIndexes;
 
@@ -584,13 +642,31 @@ fn mark_restoring() -> Result<(), BoxError> {
     Ok(())
 }
 
-fn clear_restoring() {
-    let _ = fs::remove_file(restoring_path());
-    let _ = durable::OS.sync_dir(&store_folder());
+fn clear_restoring() -> Result<(), FsError> {
+    let files = durable::or(storage::hooks().fs);
+    if let Err(err) = files.remove(&restoring_path())
+        && !err.is_not_exist()
+    {
+        return Err(err);
+    }
+    let _ = files.sync_dir(&store_folder());
+
+    Ok(())
+}
+
+pub fn restore_mark() -> Result<bool, BoxError> {
+    let path = restoring_path();
+    match fs::metadata(&path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(Box::new(UnreadableMarkError {
+            err: Box::new(FsError::new("stat", path, e)),
+        })),
+    }
 }
 
 pub fn restore_was_interrupted() -> bool {
-    fs::metadata(restoring_path()).is_ok()
+    !matches!(restore_mark(), Ok(false))
 }
 
 pub fn new_upload() -> Result<(File, PathBuf), BoxError> {

@@ -37,7 +37,7 @@ use super::archive::{
     encode_line, entity_path, file_name, hex, incomplete_file_name, schema_path,
 };
 use super::findings::{Findings, Watcher};
-use super::restore::verify_written;
+use super::restore::{backup_pass, verify_written};
 use super::status::{BACKUP_LOG, begin, note_failure};
 
 const BEAT_EVERY: Duration = Duration::from_secs(1);
@@ -102,6 +102,7 @@ fn prepare_skipping(
     skip_unreadable: bool,
     watcher: Option<Watcher>,
 ) -> Result<Source, BoxError> {
+    let _pass = backup_pass()?;
     let manifest = Manifest {
         format: FORMAT.to_string(),
         format_version: FORMAT_VERSION,

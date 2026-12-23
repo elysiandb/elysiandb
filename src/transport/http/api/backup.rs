@@ -1,11 +1,13 @@
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
-use crate::backup::{self, Options};
+use crate::backup::{self, BackupRefusedError, Options};
 use crate::durable;
 use crate::gocompat::errors::BoxError;
 use crate::gocompat::time::Time;
-use crate::httpd::{RequestCtx, STATUS_INTERNAL_SERVER_ERROR, STATUS_OK, StreamWriter};
+use crate::httpd::{
+    RequestCtx, STATUS_INTERNAL_SERVER_ERROR, STATUS_OK, STATUS_SERVICE_UNAVAILABLE, StreamWriter,
+};
 use crate::kv;
 use crate::log;
 use crate::transport::http::observe;
@@ -21,8 +23,19 @@ pub fn backup_controller(ctx: &mut RequestCtx) {
         Err(err) => {
             observe::set_error(ctx, &err);
             ctx.response.header.set("Content-Type", "application/json");
-            ctx.set_status_code(STATUS_INTERNAL_SERVER_ERROR);
-            ctx.set_body_string(r#"{"error":"unable to create the backup"}"#);
+            match err.downcast_ref::<BackupRefusedError>() {
+                Some(refused) => {
+                    if *refused == BackupRefusedError::RestoreRunning {
+                        ctx.response.header.set("Retry-After", "30");
+                    }
+                    ctx.set_status_code(STATUS_SERVICE_UNAVAILABLE);
+                    ctx.set_body_string(format!(r#"{{"error":"{refused}"}}"#));
+                }
+                None => {
+                    ctx.set_status_code(STATUS_INTERNAL_SERVER_ERROR);
+                    ctx.set_body_string(r#"{"error":"unable to create the backup"}"#);
+                }
+            }
             return;
         }
     };

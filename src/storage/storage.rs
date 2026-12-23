@@ -638,17 +638,20 @@ pub fn reset_store() {
     }
 }
 
-pub fn clear_all() {
+pub fn clear_all() -> Result<(), BoxError> {
     let Some(e) = CURRENT.load_full() else {
-        return;
+        return Ok(());
     };
 
-    if let Err(err) = e.update(|tx| {
+    let cleared = e.update(|tx| {
         tx.clear_all();
         Ok(())
-    }) {
-        STORAGE_LOG.error("clear failed", kv!["err" => log::display(&err)]);
+    });
+    if let Err(err) = &cleared {
+        STORAGE_LOG.error("clear failed", kv!["err" => log::display(err)]);
     }
+
+    cleared
 }
 
 pub fn release_indexes() {

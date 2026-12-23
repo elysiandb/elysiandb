@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::backup::{self, AdminMissingError, ArchiveError, IncompleteRestoreError};
+use crate::backup::{
+    self, AdminMissingError, ArchiveError, IncompleteRestoreError, RestoreRunningError,
+};
 use crate::durable::FsError;
 use crate::globals;
 use crate::gocompat::errors::BoxError;
@@ -13,7 +15,8 @@ use crate::gocompat::json;
 use crate::gocompat::strconv;
 use crate::httpd::{
     BufReader, ChunkedReader, Handler, HijackConn, MultipartReader, RequestConfig, RequestCtx,
-    RequestHeader, STATUS_BAD_REQUEST, STATUS_INTERNAL_SERVER_ERROR, STATUS_OK, is_chunked_error,
+    RequestHeader, STATUS_BAD_REQUEST, STATUS_CONFLICT, STATUS_INTERNAL_SERVER_ERROR, STATUS_OK,
+    is_chunked_error,
 };
 use crate::kv;
 use crate::log;
@@ -96,6 +99,11 @@ pub fn restore_controller(ctx: &mut RequestCtx) {
 
     ctx.response.header.set("Content-Type", "application/json");
 
+    if backup::restore_is_running() {
+        refuse_overlapping(ctx);
+        return;
+    }
+
     let src = match restore_source(ctx) {
         Ok(src) => src,
         Err(reason) => {
@@ -106,6 +114,12 @@ pub fn restore_controller(ctx: &mut RequestCtx) {
     };
 
     run_restore(ctx, src);
+}
+
+fn refuse_overlapping(ctx: &mut RequestCtx) {
+    let reason = RestoreRunningError.to_string();
+    observe::audit(ctx, "restore rejected", kv!["reason" => reason]);
+    send_restore_error(ctx, STATUS_CONFLICT, reason.as_bytes());
 }
 
 const ADMIN_MISSING: &str = "the admin account is missing from this archive. Set ELYSIANDB_ADMIN_PASSWORD to a new password of at least 8 characters, restart the server, then restore it again. The data was not changed.";
@@ -128,6 +142,10 @@ fn run_restore<R: Read + Seek + Send>(ctx: &mut RequestCtx, src: R) {
         Ok(report) => report,
         Err(err) => {
             let message = err.to_string();
+            if chain_has::<RestoreRunningError>(err.as_ref()) {
+                refuse_overlapping(ctx);
+                return;
+            }
             if chain_has::<AdminMissingError>(err.as_ref()) {
                 observe::audit(ctx, "restore rejected", kv!["reason" => ADMIN_MISSING]);
                 send_restore_error(ctx, STATUS_BAD_REQUEST, ADMIN_MISSING.as_bytes());
@@ -214,49 +232,18 @@ fn restore_from_connection(ctx: &mut RequestCtx, length: i64) {
     let content_type = ctx.request.header.content_type().to_vec();
     let boundary = ctx.request.header.multipart_form_boundary().to_vec();
 
+    let overlapping = backup::restore_is_running();
     observe::defer(ctx);
     ctx.hijack_set_no_response(true);
     ctx.hijack(move |ctx: &mut RequestCtx, c: &mut HijackConn| {
         ctx.response.header.set("Content-Type", "application/json");
         ctx.response.header.set_connection_close();
 
-        let received = {
-            let idle = IdleReader { c: &mut *c };
-            if length < 0 {
-                let body = ChunkedReader::new(BufReader::with_capacity(64 << 10, idle));
-                receive_archive(body, &content_type, &boundary)
-            } else {
-                let body = ExactReader {
-                    r: idle,
-                    left: length,
-                };
-                receive_archive(body, &content_type, &boundary)
-            }
-        };
-
-        match received {
-            Ok(mut upload) => {
-                run_restore(ctx, &mut upload.file);
-                upload.discard();
-            }
-            Err(ReceiveError::Rejected(reason, upload)) => {
-                if let Some(upload) = upload {
-                    upload.discard();
-                }
-                observe::audit(ctx, "restore rejected", kv!["reason" => reason]);
-                send_restore_error(ctx, STATUS_BAD_REQUEST, reason.as_bytes());
-            }
-            Err(ReceiveError::Failed(err, upload)) => {
-                if let Some(upload) = upload {
-                    upload.discard();
-                }
-                observe::set_error(ctx, &err);
-                send_restore_error(
-                    ctx,
-                    STATUS_INTERNAL_SERVER_ERROR,
-                    err.to_string().as_bytes(),
-                );
-            }
+        if overlapping {
+            discard_body(c, length);
+            refuse_overlapping(ctx);
+        } else {
+            receive_and_restore(ctx, c, length, &content_type, &boundary);
         }
 
         c.set_write_deadline(Some(Instant::now() + RESTORE_READ_IDLE));
@@ -268,6 +255,67 @@ fn restore_from_connection(ctx: &mut RequestCtx, length: i64) {
 
         observe::finish_deferred(ctx);
     });
+}
+
+fn discard_body(c: &mut HijackConn, length: i64) {
+    let idle = IdleReader { c };
+    let _ = if length < 0 {
+        let mut body = ChunkedReader::new(BufReader::with_capacity(64 << 10, idle));
+        io::copy(&mut body, &mut io::sink())
+    } else {
+        let mut body = ExactReader {
+            r: idle,
+            left: length,
+        };
+        io::copy(&mut body, &mut io::sink())
+    };
+}
+
+fn receive_and_restore(
+    ctx: &mut RequestCtx,
+    c: &mut HijackConn,
+    length: i64,
+    content_type: &[u8],
+    boundary: &[u8],
+) {
+    let received = {
+        let idle = IdleReader { c };
+        if length < 0 {
+            let body = ChunkedReader::new(BufReader::with_capacity(64 << 10, idle));
+            receive_archive(body, content_type, boundary)
+        } else {
+            let body = ExactReader {
+                r: idle,
+                left: length,
+            };
+            receive_archive(body, content_type, boundary)
+        }
+    };
+
+    match received {
+        Ok(mut upload) => {
+            run_restore(ctx, &mut upload.file);
+            upload.discard();
+        }
+        Err(ReceiveError::Rejected(reason, upload)) => {
+            if let Some(upload) = upload {
+                upload.discard();
+            }
+            observe::audit(ctx, "restore rejected", kv!["reason" => reason]);
+            send_restore_error(ctx, STATUS_BAD_REQUEST, reason.as_bytes());
+        }
+        Err(ReceiveError::Failed(err, upload)) => {
+            if let Some(upload) = upload {
+                upload.discard();
+            }
+            observe::set_error(ctx, &err);
+            send_restore_error(
+                ctx,
+                STATUS_INTERNAL_SERVER_ERROR,
+                err.to_string().as_bytes(),
+            );
+        }
+    }
 }
 
 struct Upload {

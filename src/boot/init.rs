@@ -96,11 +96,13 @@ pub(crate) fn listener(enabled: bool, host: &str, port: i64) -> String {
 }
 
 pub fn refuse_after_interrupted_restore() {
-    if backup::restore_was_interrupted() {
-        log::fatal(
+    match backup::restore_mark() {
+        Ok(false) => {}
+        Ok(true) => log::fatal(
             "a restore was interrupted, run `elysiandb restore` again before starting",
             kv!["component" => "boot"],
-        );
+        ),
+        Err(err) => log::fatal(&err.to_string(), kv!["component" => "boot"]),
     }
 }
 
