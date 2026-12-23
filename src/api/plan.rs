@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -31,6 +32,7 @@ use super::query::match_filter_node;
 use super::search_raw::{lowered_search_pattern, search_bytes_lowered};
 use super::sort::{get_sort_nested_value, sort_step};
 use super::storage::{db, is_core_entity_type};
+use super::unreadable::{decode_bytes, decode_stored, stored_bytes};
 
 const MAX_INDEXES_PER_ENTITY: usize = 64;
 
@@ -83,13 +85,30 @@ pub struct ListResult<'a> {
 
 type Keep<'k> = &'k mut dyn FnMut(&[u8]) -> bool;
 
+struct ReadFailure {
+    stops: bool,
+    met: Cell<bool>,
+}
+
+impl ReadFailure {
+    fn note(&self) {
+        if self.stops {
+            self.met.set(true);
+        }
+    }
+
+    fn met(&self) -> bool {
+        self.met.get()
+    }
+}
+
 pub fn snapshot(entity: &[u8]) -> Option<crate::ariane::Snapshot> {
     db().map(|e| e.indexed_snapshot(entity))
 }
 
 const DECODED_OVERHEAD: i64 = 4;
 
-impl ListResult<'_> {
+impl<'a> ListResult<'a> {
     pub fn snapshot(&self) -> Option<&crate::ariane::Snapshot> {
         self.snap.as_ref()
     }
@@ -101,8 +120,11 @@ impl ListResult<'_> {
     pub fn decode(&self) -> Vec<Map> {
         let mut out = Vec::with_capacity(self.docs.len());
         for (i, d) in self.docs.iter().enumerate() {
-            let Ok(raw) = d.bytes() else {
-                continue;
+            let raw = match stored_bytes(d) {
+                Ok(Some(raw)) => raw,
+                Ok(None) => continue,
+                Err(_) if self.stops_at_unreadable() => return Vec::new(),
+                Err(_) => continue,
             };
 
             if guard::charge(self.guard, raw.len() as i64 * DECODED_OVERHEAD).is_err() {
@@ -113,25 +135,53 @@ impl ListResult<'_> {
                 return Vec::new();
             }
 
-            if let Ok(Some(doc)) = decode_map(&raw) {
-                out.push(doc);
+            match decode_bytes(d, &raw) {
+                Ok(Some(doc)) => out.push(doc),
+                Ok(None) => {}
+                Err(_) if self.stops_at_unreadable() => return Vec::new(),
+                Err(_) => {}
             }
         }
 
         out
     }
 
-    pub(crate) fn reader(&self) -> EntityReader<'static> {
-        include_reader()
+    fn stops_at_unreadable(&self) -> bool {
+        guard::unreadable(self.guard);
+
+        self.guard.is_some()
+    }
+
+    pub(crate) fn reader(&self) -> EntityReader<'a> {
+        let guard = self.guard;
+
+        noting_reader(move || {
+            guard::unreadable(guard);
+        })
     }
 }
 
+pub fn read_includes(data: &mut [Map], includes: &[u8]) -> Result<(), GuardError> {
+    let failed = Cell::new(false);
+    apply_includes_with(data, includes, &mut noting_reader(|| failed.set(true)));
+
+    if failed.get() {
+        return Err(GuardError::Unreadable);
+    }
+
+    Ok(())
+}
+
 pub(crate) fn include_reader() -> EntityReader<'static> {
+    noting_reader(|| {})
+}
+
+fn noting_reader<'a>(unreadable: impl FnMut() + 'a) -> EntityReader<'a> {
     if let Some(f) = read_entity_by_id_func() {
         return Box::new(move |entity, id| f(entity, id));
     }
 
-    new_doc_reader()
+    new_doc_reader(unreadable)
 }
 
 fn doc_key(entity: &[u8], id: &[u8]) -> Vec<u8> {
@@ -142,7 +192,7 @@ fn doc_key(entity: &[u8], id: &[u8]) -> Vec<u8> {
     key
 }
 
-fn new_doc_reader() -> EntityReader<'static> {
+fn new_doc_reader<'a>(mut unreadable: impl FnMut() + 'a) -> EntityReader<'a> {
     let mut snaps: HashMap<Vec<u8>, crate::ariane::Snapshot> = HashMap::new();
     let mut cache: HashMap<Vec<u8>, Option<Arc<[u8]>>> = HashMap::new();
 
@@ -162,13 +212,25 @@ fn new_doc_reader() -> EntityReader<'static> {
             return None;
         };
 
-        let Ok(b) = doc.bytes() else {
-            return None;
-        };
+        let read = stored_bytes(&doc).and_then(|bytes| match bytes {
+            Some(bytes) => Ok(decode_bytes(&doc, &bytes)?.map(|map| (bytes, map))),
+            None => Ok(None),
+        });
 
-        cache.insert(key, Some(b.clone()));
-
-        decode_map_or_nil(&b)
+        match read {
+            Ok(Some((bytes, map))) => {
+                cache.insert(key, Some(bytes));
+                Some(map)
+            }
+            Ok(None) => {
+                cache.insert(key, None);
+                None
+            }
+            Err(_) => {
+                unreadable();
+                None
+            }
+        }
     })
 }
 
@@ -891,7 +953,8 @@ struct Verifier<'q, 'g> {
     only_search: bool,
     lowered_search: Vec<u8>,
     eval_includes: &'q [u8],
-    reader: EntityReader<'static>,
+    reader: EntityReader<'q>,
+    failure: &'q ReadFailure,
     verified: usize,
     expired: bool,
     started: Instant,
@@ -916,6 +979,10 @@ impl Verifier<'_, '_> {
     }
 
     fn verify(&mut self, d: &Doc) -> bool {
+        if self.failure.met() {
+            return false;
+        }
+
         if !self.needs_match || self.expired {
             return !self.expired;
         }
@@ -952,25 +1019,46 @@ impl Verifier<'_, '_> {
         }
 
         let mut fields_only = false;
-        if self.search_on_bytes
-            && let Ok(raw) = d.bytes()
-        {
-            let (found, ok) = search_bytes_lowered(&raw, &self.lowered_search);
-            if ok {
-                if !found || self.only_search {
-                    return found;
+        let mut searched = None;
+        if self.search_on_bytes {
+            match stored_bytes(d) {
+                Ok(Some(raw)) => {
+                    let (found, ok) = search_bytes_lowered(&raw, &self.lowered_search);
+                    if ok {
+                        if !found || self.only_search {
+                            return found;
+                        }
+                        fields_only = true;
+                    }
+                    searched = Some(raw);
                 }
-                fields_only = true;
+                Ok(None) => return false,
+                Err(_) => {
+                    self.failure.note();
+                    return false;
+                }
             }
         }
 
-        let Ok(doc) = d.decode() else {
-            return false;
+        let read = match searched {
+            Some(raw) => decode_bytes(d, &raw),
+            None => decode_stored(d),
+        };
+        let doc = match read {
+            Ok(Some(doc)) => doc,
+            Ok(None) => return false,
+            Err(_) => {
+                self.failure.note();
+                return false;
+            }
         };
 
         let mut docs = [doc];
         if !self.eval_includes.is_empty() {
             apply_includes_with(&mut docs, self.eval_includes, &mut self.reader);
+            if self.failure.met() {
+                return false;
+            }
         }
 
         if fields_only {
@@ -1057,6 +1145,11 @@ pub fn plan<'g>(mut q: ListQuery<'_, 'g>) -> ListResult<'g> {
     let search_on_bytes = !q.search.is_empty() && eval_includes.is_empty();
     let only_search = search_on_bytes && !has_filter && !has_node;
 
+    let failure = ReadFailure {
+        stops: q.guard.is_some(),
+        met: Cell::new(false),
+    };
+
     let mut v = Verifier {
         needs_match,
         cand: &cand,
@@ -1069,7 +1162,8 @@ pub fn plan<'g>(mut q: ListQuery<'_, 'g>) -> ListResult<'g> {
         only_search,
         lowered_search: lowered_search_pattern(q.search),
         eval_includes,
-        reader: include_reader(),
+        reader: noting_reader(|| failure.note()),
+        failure: &failure,
         verified: 0,
         expired: false,
         started: Instant::now(),
@@ -1077,9 +1171,14 @@ pub fn plan<'g>(mut q: ListQuery<'_, 'g>) -> ListResult<'g> {
     };
 
     if let Some(each) = each.as_mut() {
-        p.order_for(&q, &cand, needs_match, &mut |d| v.verify(d), &mut |d| {
-            each(d)
-        });
+        p.order_for(
+            &q,
+            &cand,
+            needs_match,
+            &failure,
+            &mut |d| v.verify(d),
+            &mut |d| each(d),
+        );
     } else if q.count_only
         && q.sorts.is_empty()
         && q.sort_field.is_empty()
@@ -1094,7 +1193,10 @@ pub fn plan<'g>(mut q: ListQuery<'_, 'g>) -> ListResult<'g> {
         res.total = total;
     } else {
         let (docs, total) = paginate(
-            |emit| p.order_for(&q, &cand, needs_match, &mut |d| v.verify(d), emit),
+            |emit| {
+                let mut verify = |d: &Doc| v.verify(d);
+                p.order_for(&q, &cand, needs_match, &failure, &mut verify, emit)
+            },
             q.offset,
             q.limit,
             q.count_only,
@@ -1106,8 +1208,13 @@ pub fn plan<'g>(mut q: ListQuery<'_, 'g>) -> ListResult<'g> {
     let expired = v.expired;
     drop(v);
 
-    if expired || guard::err(q.guard).is_some() {
-        res.err = Some(guard::err(q.guard).unwrap_or(GuardError::Deadline));
+    let unreadable = failure.met().then(|| guard::unreadable(q.guard));
+    if unreadable.is_some() || expired || guard::err(q.guard).is_some() {
+        res.err = Some(
+            unreadable
+                .or_else(|| guard::err(q.guard))
+                .unwrap_or(GuardError::Deadline),
+        );
         res.docs = Vec::new();
         res.total = 0;
     }
@@ -1430,6 +1537,7 @@ impl Planner {
         q: &ListQuery<'_, '_>,
         cand: &Candidates,
         needs_match: bool,
+        failure: &ReadFailure,
         verify: &mut dyn FnMut(&Doc) -> bool,
         emit: &mut dyn FnMut(Doc) -> bool,
     ) {
@@ -1477,7 +1585,7 @@ impl Planner {
 
             if sorts.len() == 1 {
                 walk_sort_index(&view, primary.ascending, &mut |seq| match accept(seq) {
-                    None => true,
+                    None => !failure.met(),
                     Some(d) => emit(d),
                 });
                 return;
@@ -1485,7 +1593,11 @@ impl Planner {
 
             walk_sort_groups(&view, primary.ascending, &mut |seqs| {
                 let docs: Vec<Doc> = seqs.iter().filter_map(|&seq| accept(seq)).collect();
-                for d in sort_group(docs, &sorts[1..]) {
+                let sorted = sort_group(docs, &sorts[1..], failure);
+                if failure.met() {
+                    return false;
+                }
+                for d in sorted {
                     if !emit(d) {
                         return false;
                     }
@@ -1495,15 +1607,24 @@ impl Planner {
             return;
         }
 
-        let mut reader = include_reader();
+        let mut reader = noting_reader(|| failure.note());
         let mut rows: Vec<(Doc, Map)> = Vec::new();
         iterate_candidates(&snap, cand, &mut |d| {
+            if failure.met() {
+                return false;
+            }
+
             if needs_match && !verify(&d) {
                 return true;
             }
 
-            let Ok(doc) = d.decode() else {
-                return true;
+            let doc = match decode_stored(&d) {
+                Ok(Some(doc)) => doc,
+                Ok(None) => return true,
+                Err(_) => {
+                    failure.note();
+                    return true;
+                }
             };
 
             let mut docs = [doc];
@@ -1515,6 +1636,10 @@ impl Planner {
 
             true
         });
+
+        if failure.met() {
+            return;
+        }
 
         let order = sorted_order(&rows, &sorts);
         let mut rows: Vec<Option<Doc>> = rows.into_iter().map(|(d, _)| Some(d)).collect();
@@ -1553,17 +1678,18 @@ fn sorted_order(rows: &[(Doc, Map)], sorts: &[Sort]) -> Vec<usize> {
     order
 }
 
-fn sort_group(docs: Vec<Doc>, sorts: &[Sort]) -> Vec<Doc> {
+fn sort_group(docs: Vec<Doc>, sorts: &[Sort], failure: &ReadFailure) -> Vec<Doc> {
     if docs.len() < 2 || sorts.is_empty() {
         return docs;
     }
 
     let mut rows: Vec<(Doc, Map)> = Vec::with_capacity(docs.len());
     for d in docs {
-        let Ok(data) = d.decode() else {
-            continue;
-        };
-        rows.push((d, data));
+        match decode_stored(&d) {
+            Ok(Some(data)) => rows.push((d, data)),
+            Ok(None) => {}
+            Err(_) => failure.note(),
+        }
     }
 
     let order = sorted_order(&rows, sorts);

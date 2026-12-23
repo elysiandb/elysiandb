@@ -1620,7 +1620,9 @@ fn create_core_entity_is_forbidden() {
         panic!("expected 403, got {}", status(&ctx));
     }
 
-    if acl::get_acl_entity_for_username(b"notes", b"bob").is_some_and(|a| a.can(Permission::Update))
+    if acl::get_acl_entity_for_username(b"notes", b"bob")
+        .unwrap()
+        .is_some_and(|a| a.can(Permission::Update))
     {
         panic!("acl was modified");
     }

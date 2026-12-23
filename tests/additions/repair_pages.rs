@@ -670,6 +670,32 @@ fn run(config: &Path, args: &[&str]) -> (Option<i32>, String) {
     )
 }
 
+fn index_the_accounts_by_name(folder: &Path) {
+    let e = open(folder);
+    assert!(e.ensure_index(USERS.as_bytes(), &IndexSpec::new(INDEX_SORT, "username")));
+    e.checkpoint()
+        .unwrap_or_else(|err| panic!("the checkpoint failed: {err}"));
+    e.close()
+        .unwrap_or_else(|err| panic!("cannot close the engine: {err}"));
+}
+
+fn assert_the_accounts_answer(config: &(PathBuf, u16), folder: &Path) {
+    let s = start(config, folder);
+    let (status, body) = fetch(&s, "GET", "/api/security/user", "");
+    let text = String::from_utf8_lossy(&body);
+    assert_eq!(status, 200, "{text}");
+    let names: Vec<&str> = text
+        .split(r#""username":""#)
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+        .collect();
+    let expected: Vec<String> = std::iter::once("admin".to_string())
+        .chain((0..READERS).map(|i| format!("reader{i:02}")))
+        .collect();
+    assert_eq!(names, expected);
+    s.terminate();
+}
+
 fn server_stops(config: &Path) -> bool {
     let mut child = command(config, &[]);
     let log = Captured::default();
@@ -779,24 +805,32 @@ fn test_the_command_and_the_server_agree_on_damaged_pages() {
         (ACLS, "documents", 256, CAN_STOP, true),
         (ACLS, "ids", 256, CAN_STOP, true),
         (USERS, "documents", 256, CAN_STOP, true),
-        (USERS, "index", 256, CAN_STOP, true),
+        (USERS, "index", 256, CAN_STOP, false),
     ]
     .into_iter()
     .enumerate()
     {
         let folder = dir.path().join(format!("case{n}"));
         copy_folder(&seeded, &folder);
+        let earlier = entity == USERS && kind == "index";
+        if earlier {
+            index_the_accounts_by_name(&folder);
+        }
         damage(&folder, &pages_of(&folder, entity, kind, Level::Leaf)[0]);
-        let (config, _) = write_config(dir.path(), &format!("case{n}"), &folder, limit_mb);
+        let written = write_config(dir.path(), &format!("case{n}"), &folder, limit_mb);
+        let config = &written.0;
 
-        let (code, text) = run(&config, &["repair-log", "--check"]);
+        let (code, text) = run(config, &["repair-log", "--check"]);
         assert_eq!(
             code,
             Some(cmd::EXIT_ERROR),
             "{entity} {kind} {limit_mb}: {text}"
         );
         assert!(text.contains(start), "{entity} {kind} {limit_mb}: {text}");
-        assert_eq!(server_stops(&config), stops, "{entity} {kind} {limit_mb}");
+        assert_eq!(server_stops(config), stops, "{entity} {kind} {limit_mb}");
+        if earlier {
+            assert_the_accounts_answer(&written, &folder);
+        }
     }
 }
 

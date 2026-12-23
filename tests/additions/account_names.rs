@@ -87,7 +87,9 @@ fn with_books(names: &[&str]) -> (Store, String) {
 }
 
 fn may_read(name: &str) -> Option<bool> {
-    acl::get_acl_entity_for_username(b"book", name.as_bytes()).map(|a| a.can(Permission::Read))
+    acl::get_acl_entity_for_username(b"book", name.as_bytes())
+        .unwrap()
+        .map(|a| a.can(Permission::Read))
 }
 
 fn let_read(name: &str) {

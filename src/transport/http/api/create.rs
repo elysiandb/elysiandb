@@ -9,6 +9,7 @@ use crate::security;
 use crate::uuid;
 
 use super::core_entity::{references_core_entity, send_core_entity_forbidden};
+use super::guard::write_allowed;
 use super::response::cache_enabled;
 
 fn strict_schema() -> bool {
@@ -106,10 +107,9 @@ fn handle_single_entity(ctx: &mut RequestCtx, entity: &[u8], body: &[u8]) -> boo
     };
 
     let username = security::get_current_username(ctx);
-    if !acl::can_write_entity(&username, entity, &data)
-        || !acl::can_write_nested_entities(&username, &data)
-    {
-        send_forbidden(ctx);
+    let allowed = acl::can_write_entity(&username, entity, &data)
+        .and_then(|allowed| Ok(allowed && acl::can_write_nested_entities(&username, &data)?));
+    if !write_allowed(ctx, allowed, send_forbidden) {
         return true;
     }
 
@@ -157,10 +157,10 @@ fn handle_entity_list(ctx: &mut RequestCtx, entity: &[u8], body: &[u8]) -> bool 
     }
 
     let username = security::get_current_username(ctx);
-    if !acl::can_write_list_of_entities(&username, entity, &list)
-        || !acl::can_write_nested_entities_of_list(&username, &list)
-    {
-        send_forbidden(ctx);
+    let allowed = acl::can_write_list_of_entities(&username, entity, &list).and_then(|allowed| {
+        Ok(allowed && acl::can_write_nested_entities_of_list(&username, &list)?)
+    });
+    if !write_allowed(ctx, allowed, send_forbidden) {
         return true;
     }
 

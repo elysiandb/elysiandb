@@ -719,7 +719,7 @@ fn check_accounts_and_acls(written: &[Acl]) -> Result<(), BoxError> {
     }
 
     for a in written {
-        let stored = acl::get_acl_entity_for_username(&a.entity, &a.username);
+        let stored = acl::get_acl_entity_for_username(&a.entity, &a.username)?;
         if stored.is_none_or(|s| s.permissions != a.permissions) {
             return Err(errors::new("an ACL was not written"));
         }

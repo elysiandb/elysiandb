@@ -43,7 +43,8 @@ pub use migration::{
 };
 pub use plan::{
     LaneSlot, ListQuery, ListResult, SeqFilter, acquire_hook_lane, deadline_from_config, eq_key,
-    heavy_lane_size, heavy_waiting, lane_slots, plan, queue_timeout, snapshot, stored_candidates,
+    heavy_lane_size, heavy_waiting, lane_slots, plan, queue_timeout, read_includes, snapshot,
+    stored_candidates,
 };
 pub use query::{
     apply_query_filter, apply_stored_query_filter, execute_query, execute_query_guarded,
@@ -75,4 +76,7 @@ pub use storage::{
     write_entity_bytes_as, write_list_of_entities, write_list_of_entities_bytes,
     write_list_of_entities_bytes_as,
 };
-pub use unreadable::{Report, UnreadableReports, forget_unreadable_reports, report_unreadable};
+pub use unreadable::{
+    Report, UnreadableReports, forget_unreadable_reports, read_document, report_unreadable,
+};
+pub(crate) use unreadable::{decode_bytes, decode_stored, stored_bytes};

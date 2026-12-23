@@ -1,9 +1,11 @@
 use crate::acl;
-use crate::engine;
-use crate::httpd::{RequestCtx, STATUS_BAD_REQUEST, STATUS_FORBIDDEN, STATUS_OK};
+use crate::api;
+use crate::httpd::{RequestCtx, STATUS_BAD_REQUEST, STATUS_OK};
 use crate::security;
 use crate::transaction::{self, TxOperation};
 
+use super::super::create::send_forbidden;
+use super::super::guard::write_allowed;
 use super::{error_body, tx_id};
 
 pub fn delete_transaction_controller(ctx: &mut RequestCtx) {
@@ -13,11 +15,12 @@ pub fn delete_transaction_controller(ctx: &mut RequestCtx) {
     let entity = ctx.param("entity").to_vec();
     let id = ctx.param("id").to_vec();
 
-    let existing = engine::read_entity_by_id(&entity, &id).unwrap_or_default();
-    if !acl::can_delete_entity(&security::get_current_username(ctx), &entity, &existing) {
-        ctx.set_status_code(STATUS_FORBIDDEN);
-        ctx.set_body_string(r#"{"error":"forbidden"}"#);
-
+    let username = security::get_current_username(ctx);
+    let allowed = match api::read_document(&entity, &id) {
+        Ok(existing) => acl::can_delete_entity(&username, &entity, &existing.unwrap_or_default()),
+        Err(document) => acl::can_delete_unreadable(&username, &entity, document),
+    };
+    if !write_allowed(ctx, allowed, send_forbidden) {
         return;
     }
 

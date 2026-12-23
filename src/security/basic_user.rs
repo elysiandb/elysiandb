@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use crate::acl::delete_user_acls_in;
+use crate::api;
 use crate::api::storage::{
     EntityExists, InvalidDocument, create_entity_checked, delete_entity_checked, edit_entity,
     entity_ids, log_write_error,
@@ -25,6 +26,7 @@ use crate::gocompat::{unicode, utf8};
 use crate::httpd::{HEADER_AUTHORIZATION, RequestCtx};
 use crate::kv;
 use crate::log::{self, Logger};
+use crate::query::Sort;
 use crate::schema::ValidationError;
 use crate::storage;
 use crate::sync::RwLock;
@@ -523,22 +525,29 @@ pub fn get_basic_user_by_username(username: &[u8]) -> Result<Map, SecurityError>
 pub fn list_basic_users() -> Result<Vec<Map>, SecurityError> {
     init_basic_users_storage()?;
 
-    let users = engine::list_entities(
-        USER_ENTITY.as_bytes(),
-        0,
-        0,
-        b"username",
-        true,
-        None,
-        b"",
-        b"",
-    );
-
-    let mut result = Vec::with_capacity(users.len());
-    for mut u in users {
-        u.remove("password");
-        result.push(u);
+    let entity = USER_ENTITY.as_bytes();
+    let mut result = Vec::new();
+    if let Some(engine) = storage::engine() {
+        let accounts = engine.snapshot(entity);
+        for id in engine::entity_ids(entity) {
+            let Some(doc) = accounts.get(&id) else {
+                continue;
+            };
+            api::stored_bytes(&doc)
+                .map_err(|_| SecurityError::Storage("Error processing request".to_string()))?;
+            if let Ok(Some(mut user)) = api::decode_stored(&doc) {
+                user.remove("password");
+                result.push(user);
+            }
+        }
     }
+    api::sort_entities(
+        &mut result,
+        &[Sort {
+            field: b"username".to_vec(),
+            ascending: true,
+        }],
+    );
 
     Ok(result)
 }
@@ -790,7 +799,7 @@ pub fn delete_selected_user(
             return Err(Box::new(SecurityError::LastAdmin));
         }
 
-        remove_rights(tx, username)
+        remove_rights(tx, username).map_err(|_| SecurityError::AccountNotRead.into())
     });
     finish_account_write("delete", written)?;
 

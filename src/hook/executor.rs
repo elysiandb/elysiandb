@@ -305,6 +305,12 @@ fn inline_guard(run: &Arc<Guard>) -> Guard {
     g
 }
 
+fn shared_guard() -> Guard {
+    let mut g = Guard::until(None, None);
+    g.unmetered = true;
+    g
+}
+
 pub(crate) fn query_key(target: &str, owner: &str, filters: &Filters) -> Vec<u8> {
     let mut key = Vec::with_capacity(target.len() + owner.len() + 32);
     key.extend_from_slice(target.as_bytes());
@@ -358,12 +364,15 @@ impl Request {
             Box::new(move |prev| match &inline {
                 Some((bound, run)) => build_result(&t, &f, &owner, bypass_acl, Some(bound), prev)
                     .map_err(|e| run.err().unwrap_or(e)),
-                None => build_result(&t, &f, &owner, bypass_acl, None, prev),
+                None => build_result(&t, &f, &owner, bypass_acl, Some(&shared_guard()), prev),
             }),
         );
         let (res, hit) = match got {
             Ok(v) => v,
             Err(GuardError::Busy) => return (None, key, Some(api::guard::reject(self.guard()))),
+            Err(GuardError::Unreadable) => {
+                return (None, key, Some(api::guard::unreadable(self.guard())));
+            }
             Err(e) => return (None, key, Some(e)),
         };
 
@@ -684,6 +693,9 @@ impl RunCtx {
         self.outside
             .set(self.outside.get() + began.elapsed().as_nanos() as i64);
         if let Some(e) = err {
+            if let Some(d) = &self.det {
+                d.broken.store(true, Ordering::SeqCst);
+            }
             return Err(self.throw(rt, e));
         }
 
@@ -855,7 +867,12 @@ fn helper_fold(c: &RunCtx, rt: &mut Runtime, call: FunctionCall<'_>) -> JsResult
     c.resume(paused);
     let out = match out? {
         Ok(o) => o,
-        Err(e) => return Err(c.throw(rt, e)),
+        Err(e) => {
+            if let Some(d) = &c.det {
+                d.broken.store(true, Ordering::SeqCst);
+            }
+            return Err(c.throw(rt, e));
+        }
     };
 
     let Some((vals, names)) = out else {

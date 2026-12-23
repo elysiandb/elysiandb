@@ -496,6 +496,10 @@ pub fn lazy_pre_read_page(
     offset: i64,
     limit: i64,
 ) -> Vec<MapRef> {
+    if mode == ReadMode::ReadNone {
+        return Vec::new();
+    }
+
     let mut selected: Vec<MapRef> = Vec::new();
     let mut visit = |d: Doc| -> bool {
         if let Some(candidates) = candidates
@@ -508,13 +512,21 @@ pub fn lazy_pre_read_page(
             return false;
         }
 
-        let Ok(mut item) = d.decode() else {
-            return true;
+        let mut item = match api::decode_stored(&d) {
+            Ok(Some(item)) => item,
+            Ok(None) => return true,
+            Err(_) => {
+                api::guard::unreadable(hooks.guard());
+                return false;
+            }
         };
 
         if !includes.is_empty() {
             let mut list = vec![item];
-            api::apply_includes(&mut list, includes);
+            if api::read_includes(&mut list, includes).is_err() {
+                api::guard::unreadable(hooks.guard());
+                return false;
+            }
             item = list.pop().unwrap_or_default();
         }
 
@@ -522,9 +534,7 @@ pub fn lazy_pre_read_page(
             return true;
         }
 
-        if mode == ReadMode::ReadNone
-            || (mode == ReadMode::ReadOwned && !acl::owned_by(&item, username))
-        {
+        if mode == ReadMode::ReadOwned && !acl::owned_by(&item, username) {
             return true;
         }
 

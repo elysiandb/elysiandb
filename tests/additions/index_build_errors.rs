@@ -138,6 +138,17 @@ fn check_queries(present: &[usize]) {
     );
 }
 
+fn check_queries_are_refused() {
+    for uri in [
+        "/api/items?sort[rank]=asc",
+        "/api/items?filter[rank][eq]=3",
+        "/api/items?countOnly=true&filter[rank][eq]=3",
+    ] {
+        let (status, body) = send("GET", uri, "");
+        assert_eq!(status, 500, "{uri}: {body}");
+    }
+}
+
 fn states() -> Vec<&'static str> {
     let e = storage::engine().expect("the storage engine is not open");
     e.index_states()
@@ -166,10 +177,9 @@ fn test_queries_stay_right_while_a_document_blocks_the_indexes_until_it_is_fixed
     }
     drop(e);
     open(dir.path());
-    let readable: Vec<usize> = (0..DOCUMENTS).filter(|n| ![7, 11].contains(n)).collect();
 
-    check_queries(&readable);
-    check_queries(&readable);
+    check_queries_are_refused();
+    check_queries_are_refused();
 
     assert!(!states().is_empty(), "no index was asked for");
     assert!(states().iter().all(|s| *s == "released"), "{:?}", states());

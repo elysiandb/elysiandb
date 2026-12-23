@@ -1,3 +1,4 @@
+mod access;
 mod bench;
 mod chain;
 mod corpus;

@@ -31,7 +31,9 @@ fn answered(method: &str, uri: &str, body: &str, id: &str) -> (u16, String) {
 }
 
 fn has_rights(name: &str) -> bool {
-    acl::get_acl_entity_for_username(b"book", name.as_bytes()).is_some()
+    acl::get_acl_entity_for_username(b"book", name.as_bytes())
+        .unwrap()
+        .is_some()
 }
 
 fn with_leftovers_of(name: &str) -> (Store, String) {

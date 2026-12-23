@@ -194,6 +194,19 @@ fn a_write_reads_the_schema_of_its_entity() {
 }
 
 #[test]
+fn an_update_reads_the_schema_of_its_entity() {
+    let _s = setup();
+    write("thing", r#"{"id":"t1","n":1}"#);
+    let before = bytes("thing", "t1");
+    damage("_elysiandb_core_schema", "thing");
+
+    assert_failed(send("PUT", "/api/thing/t1", r#"{"n":2}"#));
+    assert_failed(send("PUT", "/api/thing", r#"[{"id":"t1","n":2}]"#));
+
+    assert_eq!(bytes("thing", "t1"), before);
+}
+
+#[test]
 fn a_reset_does_not_need_readable_schemas() {
     let _s = setup();
     write("thing", r#"{"id":"t1","n":1}"#);

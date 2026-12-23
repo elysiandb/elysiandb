@@ -651,6 +651,12 @@ Stop the clients that write to ElysianDB during a restore: their writes would be
 
 ### Documents that cannot be read
 
+When a list, a query, a count or a read by id needs a stored document that cannot be read, it answers `500`, and an `ERROR` names its entity and its id, at most once a minute. A list, or a filter or a sort that uses an index, can return a document as it is stored, without checking its content: if the disk damaged that content, the response can be a `200` with invalid JSON. A count that does not need to read the document still counts it; a count that has to read it answers `500`.
+
+An ACL that cannot be read refuses the request with `500`. Write the rights again with `PUT /api/acl/<user_name>/<entity>`: it replaces the whole set, and a right left out of the body is denied. `PUT /api/acl/<user_name>/<entity>/default` restores the rights of the role, which may be more than the ACL granted.
+
+A document stored as `null` is treated as absent. Only a count that does not read the documents, such as the number of documents of an entity, still includes it, until you replace it with a complete `POST /api/<entity>` with the same id.
+
 A backup fails when a stored document cannot be read or is no longer a JSON object, and writes no archive. It names every such document in the log with its entity and its id, never its content, after reading everything. `GET /api/backup` closes the connection before any data of the archive is sent: `curl` reports an error and can leave a partial file, delete it. It can also answer `500` `{"error":"unable to create the backup"}` before anything is sent.
 
 An inferred schema nested too deep to be read does not fail the backup: it is left out with a `WARN`, and a later write builds it again. A manual schema in that state fails the backup.
@@ -669,9 +675,9 @@ The log shows such a name with its bytes escaped, for example `"a\xffb"`. `DELET
 curl -b cookies -X DELETE --request-target "/api/$(printf 'a\377b')" "http://localhost:8089"
 ```
 
-Delete the document with `DELETE /api/<entity>/<id>`, or replace it with a complete `POST /api/<entity>` with the same id. The document then belongs to the user who sent the request. Delete all the documents that cannot be read of an entity one after the other, preferably in a single transaction: each deletion can make the indexes of the entity rebuild. For the internal entities: delete the user and create it again (for `admin`, see [Missing or damaged admin account](#missing-or-damaged-admin-account)): its permissions go back to the defaults of its role, so set them before you give out its password; reset the ACL with `PUT /api/acl/<user_name>/<entity>/default`; delete the hook; or send the schema again with `PUT /api/<entity>/schema`, which makes it manual. If a data page is damaged and the write is answered `500`, restore a backup.
+Delete the document with `DELETE /api/<entity>/<id>`, or replace it with a complete `POST /api/<entity>` with the same id. The document then belongs to the user who sent the request. Delete all the documents that cannot be read of an entity one after the other, preferably in a single transaction: each deletion can make the indexes of the entity rebuild. For the internal entities: delete the user and create it again (for `admin`, see [Missing or damaged admin account](#missing-or-damaged-admin-account)): its permissions go back to the defaults of its role, so set them before you give out its password; write the rights again with `PUT /api/acl/<user_name>/<entity>`; delete the hook; or send the schema again with `PUT /api/<entity>/schema`, which makes it manual. If a data page is damaged and the write is answered `500`, restore a backup.
 
-A single unreadable document prevents any new index on its entity. Queries still work, but they read every document, until you delete or replace the unreadable one.
+A single unreadable document prevents any new index on its entity. A request that needs to read it answers `500` until you delete or replace it. Other requests still work.
 
 `elysiandb backup --skip-unreadable`, on a stopped instance only, leaves these documents out. The archive is named `elysiandb-backup-<date>-incomplete.tar.gz`, has format version 2 and lists the number of documents missing per entity in `skipped`. The exit code is `3`. Older versions and `POST /api/restore` refuse it. `elysiandb restore` says what is missing, shows the first ids and asks to type `incomplete`; `--force` is refused. Restore an incomplete archive into a new data folder, and keep the old folder and the archive: what is left of the missing documents is only in the old folder. Incomplete archives are never removed automatically, and `store.backup.keep` does not count them.
 
@@ -2152,7 +2158,7 @@ Deletes a user.
 * `403 Forbidden` if access is not allowed, or for the default `admin` user (`{"error":"the default admin user cannot be deleted"}`)
 * `404 Not Found` if the user does not exist
 * `409 Conflict` for the last admin user (`{"error":"at least one admin user must remain"}`)
-* `503 Service Unavailable` if the account cannot be read from disk (`{"error":"the account could not be read: nothing was deleted, check the disk and try again, or restore a backup"}`). An account whose content is read but is damaged or incomplete can be deleted, with its sessions and access rights. Before you delete an unreadable account, check whether a backup still holds it.
+* `503 Service Unavailable` if the account or one of its access rights cannot be read from disk (`{"error":"the account could not be read: nothing was deleted, check the disk and try again, or restore a backup"}`). An account whose content is read but is damaged or incomplete can be deleted, with its sessions and access rights. Before you delete an unreadable account, check whether a backup still holds it.
 
 ---
 

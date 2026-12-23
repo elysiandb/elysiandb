@@ -1022,7 +1022,9 @@ fn incomplete_archive(dir: &Path) -> PathBuf {
 }
 
 fn permissions(user: &str) -> Option<acl::Permissions> {
-    acl::get_acl_entity_for_username(b"items", user.as_bytes()).map(|a| a.permissions)
+    acl::get_acl_entity_for_username(b"items", user.as_bytes())
+        .unwrap()
+        .map(|a| a.permissions)
 }
 
 #[test]

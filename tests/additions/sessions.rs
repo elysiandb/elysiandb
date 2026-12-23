@@ -680,7 +680,7 @@ fn test_deleting_a_user_removes_its_permissions() {
     if let Err(err) = acl::init_acl() {
         panic!("cannot create the permissions: {err:?}");
     }
-    let permissions = || acl::get_acl_entity_for_username(b"books", OTHER.as_bytes());
+    let permissions = || acl::get_acl_entity_for_username(b"books", OTHER.as_bytes()).unwrap();
     assert!(permissions().is_some());
     let admin = open_session(USERNAME);
     let closed = open_session(USERNAME);

@@ -400,7 +400,7 @@ fn restore_replaces_everything_and_persists() {
         panic!("expected app:ttl to expire at {expires_at}, got {got:?}");
     }
 
-    let a = acl::get_acl_entity_for_username(b"book", b"alice");
+    let a = acl::get_acl_entity_for_username(b"book", b"alice").unwrap();
     if !a.as_ref().is_some_and(|a| a.can(Permission::Read)) {
         panic!("expected the ACLs of the backup, got {a:?}");
     }

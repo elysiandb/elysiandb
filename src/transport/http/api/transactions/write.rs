@@ -3,12 +3,14 @@ use crate::api::ByteFields;
 use crate::globals;
 use crate::gocompat::json::{self, Map, Value};
 use crate::gocompat::utf8;
-use crate::httpd::{RequestCtx, STATUS_BAD_REQUEST, STATUS_FORBIDDEN, STATUS_OK};
+use crate::httpd::{RequestCtx, STATUS_BAD_REQUEST, STATUS_OK};
 use crate::schema;
 use crate::security;
 use crate::transaction::{self, TxOperation};
 
 use super::super::core_entity::reject_core_entity_references;
+use super::super::create::send_forbidden;
+use super::super::guard::write_allowed;
 use super::{error_body, tx_id};
 
 pub fn write_transaction_controller(ctx: &mut RequestCtx) {
@@ -31,12 +33,9 @@ pub fn write_transaction_controller(ctx: &mut RequestCtx) {
     }
 
     let username = security::get_current_username(ctx);
-    if !acl::can_write_entity(&username, &entity, &payload)
-        || !acl::can_write_nested_entities(&username, &payload)
-    {
-        ctx.set_status_code(STATUS_FORBIDDEN);
-        ctx.set_body_string(r#"{"error":"forbidden"}"#);
-
+    let allowed = acl::can_write_entity(&username, &entity, &payload)
+        .and_then(|allowed| Ok(allowed && acl::can_write_nested_entities(&username, &payload)?));
+    if !write_allowed(ctx, allowed, send_forbidden) {
         return;
     }
 
