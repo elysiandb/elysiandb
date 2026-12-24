@@ -19,7 +19,12 @@ jobs:
 
       - name: Compute version
         id: version
-        run: echo "version=$(git describe --tags --always)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "version=$(git describe --tags --always)" >> "$GITHUB_OUTPUT"
+          newest="$(git tag --list 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
+          latest=false
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" = "$newest" ]; then latest=true; fi
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -38,12 +43,13 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: taymour/elysiandb
+          flavor: |
+            latest=false
           tags: |
             type=ref,event=branch,branch=main
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            # latest only on the default branch
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=latest,enable=${{ steps.version.outputs.latest }}
 
       - name: Build & Push
         uses: docker/build-push-action@v6
