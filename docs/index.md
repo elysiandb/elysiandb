@@ -764,10 +764,11 @@ Take a backup with 0.4.0, before you install the new version, and keep it. Then 
 * **Permissions.** In `user` mode, check the accounts that send nested documents (see Nested Entity Creation).
 * **Transactions.** Use each transaction with the account that opened it, and do not rely on the format of its id.
 * **References.** A document holds a limited number of references (see Documents beyond the reference limits).
+* **Unreadable documents.** 0.4.0 could hide a document that cannot be read. Now, reads and updates that need it answer `500`, and backups fail until you delete it or replace it with a complete `POST` with the same `id`. Check that your first backup succeeds after the upgrade (see Documents that cannot be read).
 
 #### Documents beyond the reference limits
 
-A document holds at most 8,192 distinct references, each with a path of at most 128 bytes, its field names joined by dots. A stored document beyond a limit can be read and deleted. An update that leaves it beyond the limit is answered `400`. A backup that contains it is created without a warning, and its restore is refused before any data is changed. To find and correct such documents:
+A document holds at most 8,192 distinct references, each with a path of at most 128 bytes, its field names joined by dots. A stored document beyond a limit can be read and deleted. An update that leaves it beyond the limit is answered `400`. `GET /api/backup` creates a backup that contains it without a warning, and its restore is refused before any data is changed. `elysiandb backup` and the periodic backups fail and write no archive. To find and correct such documents:
 
 1. Export the data of the 0.4.0 instance with `GET /api/export`, and import it with `POST /api/import` into an empty instance of this version that you can throw away. Set `api.import.maxBodyMB` on it if the export is larger than 4 MB. If some documents are beyond a limit, the answer lists them with their entity and id, and nothing is imported.
 2. Shorten or delete the listed documents on the 0.4.0 instance. An update merges fields: to remove one, send it as `null`.
