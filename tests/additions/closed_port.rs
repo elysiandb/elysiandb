@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use elysiandb::boot;
-use elysiandb::configuration::Config;
+use elysiandb::configuration::{Config, load_config};
 use elysiandb::globals;
 use elysiandb::log;
 use elysiandb::metrics;
@@ -115,6 +115,63 @@ fn health(port: u16) -> Option<String> {
 
 fn refused(port: u16) -> bool {
     TcpStream::connect(("127.0.0.1", port)).is_err()
+}
+
+#[test]
+fn test_the_shipped_files_name_no_tcp_server_and_open_no_tcp_port() {
+    let _serial = crate::serial();
+    for (file, folder) in [
+        ("elysian.yaml", "/tmp/elysiandb"),
+        ("docker/elysian.yaml", "/data"),
+    ] {
+        let dir = TempDir::new();
+        let http = free_port();
+        let shipped = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(file))
+            .unwrap_or_else(|err| panic!("{file}: {err}"));
+        assert!(!shipped.contains("tcp:"), "{file}");
+        let throwaway = shipped
+            .replacen(
+                &format!("folder: {folder}\n"),
+                &format!("folder: {}\n", dir.path().join("data").display()),
+                1,
+            )
+            .replacen(
+                "host: 0.0.0.0, port: 8089",
+                &format!("host: 127.0.0.1, port: {http}"),
+                1,
+            );
+        assert!(
+            !throwaway.contains(&format!("folder: {folder}\n")),
+            "{file}"
+        );
+        assert!(!throwaway.contains("0.0.0.0"), "{file}");
+        let config = dir.path().join("elysian.yaml");
+        std::fs::write(&config, throwaway).unwrap_or_else(|err| panic!("{err}"));
+        let loaded = load_config(&config).unwrap_or_else(|err| panic!("{file}: {err}"));
+        assert!(!loaded.server.tcp.enabled, "{file}");
+        let mut server = Running::start(dir.path(), &config);
+
+        server.wait_for("msg=\"ready to serve\"");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let reply = loop {
+            if let Some(reply) = health(http) {
+                break reply;
+            }
+            assert!(Instant::now() < deadline, "{}", server.text());
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(reply.starts_with("HTTP/1.1 200"), "{file}: {reply}");
+
+        let text = server.text();
+        assert!(text.contains("tcp=disabled"), "{file}: {text}");
+        assert!(!text.contains("msg=\"tcp listening\""), "{file}: {text}");
+        assert!(
+            !text
+                .lines()
+                .any(|line| line.contains("level=WARN") && line.to_lowercase().contains("tcp")),
+            "{file}: {text}"
+        );
+    }
 }
 
 #[test]

@@ -1,4 +1,5 @@
 use super::decode::{Decoder, Outcome, Scalar, Target};
+use super::resolve::Resolved;
 use super::value::Value;
 use super::yaml::{Error, Expected};
 use crate::gocompat::json::{Encode, EncodeState, Error as JsonError};
@@ -152,5 +153,42 @@ impl Encode for HostList {
 
     fn is_empty_value(&self) -> bool {
         self.hosts().is_none_or(<[String]>::is_empty)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorkerCount(pub i64);
+
+impl WorkerCount {
+    pub fn fixed(self) -> usize {
+        usize::try_from(self.0).unwrap_or(0)
+    }
+}
+
+impl Target for WorkerCount {
+    const EXPECTED: Expected = Expected::IntegerOrAuto;
+
+    fn decode_scalar(&mut self, scalar: &Scalar<'_>) -> Outcome {
+        match scalar.resolved {
+            Resolved::Str(text) if text.trim_ascii().eq_ignore_ascii_case(b"auto") => {
+                self.0 = 0;
+                Outcome::Accepted
+            }
+            _ => self.0.decode_scalar(scalar),
+        }
+    }
+
+    fn set_zero(&mut self) {
+        self.0 = 0;
+    }
+
+    fn to_value(&self) -> Value {
+        Value::Int(self.0)
+    }
+}
+
+impl Encode for WorkerCount {
+    fn encode(&self, e: &mut EncodeState) -> Result<(), JsonError> {
+        self.0.encode(e)
     }
 }

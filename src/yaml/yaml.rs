@@ -42,6 +42,7 @@ impl SyntaxError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Expected {
     Integer,
+    IntegerOrAuto,
     Boolean,
     String,
     Strings,
@@ -54,6 +55,7 @@ impl Expected {
     pub fn text(self) -> &'static str {
         match self {
             Expected::Integer => "an integer",
+            Expected::IntegerOrAuto => "an integer or auto",
             Expected::Boolean => "a boolean",
             Expected::String => "a string",
             Expected::Strings => "an array of strings",

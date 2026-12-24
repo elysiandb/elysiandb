@@ -58,6 +58,7 @@ mod fresh_segment;
 mod hook;
 mod hook_pages;
 mod http_hook;
+mod http_workers;
 mod identifiers;
 mod ids;
 mod import_failures;

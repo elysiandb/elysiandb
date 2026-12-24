@@ -56,6 +56,7 @@ key	server.http.port
 key	server.http.queueTimeoutMs
 key	server.http.readTimeoutSeconds
 key	server.http.trustedProxies
+key	server.http.workers
 key	server.http.writeTimeoutSeconds
 key	server.tcp
 key	server.tcp.cors
