@@ -114,7 +114,7 @@ Every key added after 0.2.4 is optional. Their defaults keep the 0.2.4 answers, 
 | **store.backup.folder**              | Folder of the periodic backups. Empty by default: no periodic backup |
 | **store.backup.everyMinutes**        | Period of the backups written to `store.backup.folder`. `0` (default) turns them off |
 | **store.backup.keep**                | Periodic backups kept in the folder, the oldest ones are removed. `0` (default) means 7 |
-| **store.memory.limitMB**             | Memory budget. When set, the whole process is kept within it whatever the volume (see Memory budget below). `0` (default) means no budget |
+| **store.memory.limitMB**             | Memory budget. The server limits its caches and the work of requests to stay within it, but the process can still hold more (see Memory budget below). `0` (default) means no budget |
 | **server.http**                      | Enables and configures the HTTP REST/KV interface                                     |
 | **server.http.cors.allowedOrigins**  | Origins allowed to call the HTTP API from a browser (see CORS below). Empty by default |
 | **server.http.allowedHosts**         | Host names accepted when authentication is disabled, besides IP addresses, names without a dot and local names. `[]` accepts only those; `"*"` accepts every host. When the key is not set, the check only runs if `server.http.host` is a loopback address. Ignored when authentication is enabled (see Allowed hosts below) |
@@ -204,7 +204,7 @@ ElysianDB stops the work of a request as soon as its client has closed the conne
 
 Hooks whose runs take more than a few milliseconds on average (a `ctx.query` over a large entity, for example) run in a lane of their own, three eighths of the threads wide, whose queue holds 32 requests per slot unless `api.query.maxQueued` is set, a request counting once however many of its documents are waiting: they never take the slots of heavy queries, and only a page whose hooks cannot get a slot within `api.query.queueTimeoutMs` is answered `503` `server busy`. Aggregation loops computed on views (see Hooks at Scale) are not expensive and do not wait in this lane, except for a first computation over more than 16,384 documents.
 
-With an explicit memory budget, a request also reserves the memory it works with (see Memory budget below). A request that would need more than half of the share of requests, or that cannot get its memory within `api.query.queueTimeoutMs`, is answered `503` `server busy` as well, before the process grows.
+With an explicit memory budget, a request also reserves the memory it works with (see Memory budget below). A request that would need more than half of the share of requests, or that cannot get its memory within `api.query.queueTimeoutMs`, is answered `503` `server busy` as well.
 
 Entity lists (`GET /api/{entity}`), `POST /api/query` and reads by id on an entity with a `post_read` hook are admitted before they run: at most H of them run at a time, H being the slots of the heavy lane plus the slots of the lane of expensive hooks plus one, and at most three quarters of the HTTP workers, counting no more than 32 of them. The others wait for their admission in a queue of their own, in arrival order, without holding an HTTP worker, within `server.http.queueTimeoutMs`, the wait for a worker included; past it, the request is answered `503` `{"error":"server busy"}` with `Retry-After: 1`. The same answer comes at once when the queue already holds 64 requests per admission place or 64 MB of request buffers, and, when every place is taken, for a request sent with `Expect: 100-continue` or with a chunked body. These answers keep the connection open, and count in `http_5xx_rps` and `heavy_rejected_rps`. Admission never changes the answer of a request that would not have run: one answered from the cache, unauthorized or malformed. Other requests, `/health` and `/ready` included, never wait for admission.
 
@@ -317,7 +317,7 @@ The memory budget adds `memory_budget_bytes`, `memory_live_bytes` (memory alloca
 Use them as follows:
 
 * the Docker `HEALTHCHECK` and the Kubernetes `startupProbe` and `livenessProbe`: `/health`;
-* load balancers and the Kubernetes `readinessProbe`: `/ready`. A load balancer never uses `/health`;
+* load balancers and the Kubernetes `readinessProbe`: `/ready` (with a small memory budget, see Memory budget). A load balancer never uses `/health`;
 * supervision and alerts: `/monitoring/overview`, `/metrics` and the critical problems.
 
 While the log is replayed at startup, the HTTP server is not listening yet: neither route answers, and a probe gets a refused connection rather than a `503`. The replay lasts as long as the log written since the last checkpoint (see Crash recovery limits). The `HEALTHCHECK` of the image gives a container 6 minutes (`--start-period=6m`) before failed probes count; give a Kubernetes `startupProbe` the same room.
@@ -881,7 +881,7 @@ It offers:
 * An append-only log that holds the data, with group commit and checkpoints, behind a tested durability layer
 * Copy-on-write entity state, so that reads never wait for writes
 * Automatic indexes for sorts, filters, search and references, in the form that suits each field
-* A memory budget that holds the whole process
+* A memory budget that limits the caches and the working memory of requests
 * Full compatibility with all ElysianDB features (REST API, Query API, ACLs, hooks, transactions, Admin UI)
 
 See Storage engine internals below.
@@ -941,6 +941,8 @@ What each case gives:
 
 When the log is synced before the answer, concurrent writers share one sync, which covers all of them: its cost does not grow with the number of requests, even on a mechanical disk, but each write waits for one sync. Files are synced before the directory entry that names them, and the directory is synced after each rename.
 
+On mechanical disks, a write that waits for the disk can take tens of milliseconds, and sometimes hundreds. Creating or deleting an entity can wait for the disk several times. Measure it on your own disks. `store.durability: write` answers without waiting for the disk, but a power failure can then lose the last confirmed writes.
+
 **Many writes at the same time.** By default, a write keeps an HTTP worker until the disk has synced it. ElysianDB has 16 to 32 workers by default, depending on the number of CPUs. When that many writes are in progress at the same time, the other requests, reads included, wait for a worker: the more writes there are, the longer they wait. `/health` and `/ready` do not wait. Raise `server.http.workers`, up to 64, to move this limit. `store.durability: write` avoids this wait, but a power cut can then lose the last confirmed writes.
 
 Every batch of the log has a checksum and its position, every page has a checksum, and `MANIFEST` is written whole under a new name with the previous one kept in `MANIFEST.prev`. So:
@@ -967,7 +969,7 @@ These guarantees are tested by cutting the process and the power at every write,
 
 **Mass inserts.** A large batch does not read the pages of the indexes under the write lock of its entity. The index changes of a batch of 64 documents or more are queued, sorted by key and applied in the background, outside the lock, so that each page is read and written once for many changes. Their document ids are read before the lock is taken. A request that uses an index first brings it up to date, and can never read an index that lags. When the queue reaches the share of changed pages, writers wait for it. Page and log segments are preallocated on Linux, which keeps their blocks together on a mechanical disk and spares the file system an allocation at every write. Checkpoints are written in slices with pauses as long as the syncs, as described above, unless the changed pages reach one and a half times their share.
 
-**Memory.** Documents and pages are kept as plain bytes. With `store.memory.limitMB` set, only the most read documents and pages stay in memory and the others are read from disk on demand, so the process stays within the budget at any volume (see Memory budget below). Without it, everything read stays in memory. After `DELETE /api/<entity>`, the memory of its documents is released and returned to the system. Large lists are streamed: their memory does not grow with their size.
+**Memory.** Documents and pages are kept as plain bytes. With `store.memory.limitMB` set, only the most read documents and pages stay in memory and the others are read from disk on demand, so the caches of documents and pages stay limited at any volume (see Memory budget below). Without it, everything read stays in memory. After `DELETE /api/<entity>`, the memory of its documents is released and returned to the system. Large lists are sent in parts, but their documents stay in memory until the response is sent.
 
 **Memory budget.** With an explicit `store.memory.limitMB`, the budget is shared out, and every share is counted at its real size:
 
@@ -977,10 +979,12 @@ These guarantees are tested by cutting the process and the power at every write,
 | Pages of the engine structures | 15 % | The least used pages leave memory and are read back from disk |
 | Pages changed since the last checkpoint | 8 % | A checkpoint starts; at twice the share, writers wait for it |
 | Results of hook queries, views and kept sums | 12 % | The least used results are dropped; a result that cannot fit is refused with `503`; a view larger than half of the share is not kept and its loops run in JavaScript |
-| Index builds | 6 % | The next build waits for the current one |
+| Index builds | 6 %, at least 64 MB | The next build waits for the current one |
 | Working memory of requests | 12 % | A request waits for memory, then is answered `503` `server busy` |
 
-The API cache keeps its own limit, `api.cache.maxMB` (128 MB by default), and responses of more than `api.response.spoolMB` are spooled to disk. The rest, more than a third, is left for the working memory of the process outside the shares, so that the allocated memory stays far below the budget. While the live memory stays under about half of the budget, what the shares do not use lends up to 30 % of the budget more to the documents and pages (three quarters to the pages) and lets more changed pages gather before a checkpoint, which keeps a mass insert away from the disk; this loan is taken back as soon as the live memory grows. ElysianDB also follows the memory the process holds: above 65 % of the budget allocated, or 95 % held in total, the shares of documents, pages, index builds and requests are halved, and above 80 % or 105 % they and the results of hook queries are quartered, until the memory comes back down. A request reserves memory for the documents it decodes, the response it builds and, when it runs heavy work, an envelope of 8 MB; it gives it back when it ends.
+The API cache keeps its own limit, `api.cache.maxMB` (128 MB by default), and responses of more than `api.response.spoolMB` are spooled to disk. The rest is left for the working memory of the process outside the shares. While the live memory stays under about half of the budget, what the shares do not use lends up to 30 % of the budget more to the documents and pages (three quarters to the pages) and lets more changed pages gather before a checkpoint, which keeps a mass insert away from the disk; this loan is taken back as soon as the live memory grows. ElysianDB also follows the memory the process holds: above 65 % of the budget allocated, or 95 % held in total, the shares of documents, pages, index builds and requests are halved, and above 80 % or 105 % they and the results of hook queries are quartered, until the memory comes back down. A request reserves memory for the documents it decodes, the response it builds and, when it runs heavy work, an envelope of 8 MB; it gives it back when it ends.
+
+With a small `store.memory.limitMB`, the process can hold more memory than the budget, after a peak or even at rest, sometimes until a restart. While `memory_pressure` is `2`, `/ready` answers `503` even though the server still answers most requests. Lists and queries with `includes`, `fields` or hooks can then be answered `503` `server busy`, even when they read only a few hundred kilobytes of documents. Use a budget of 256 MB or more: this makes these cases less likely, not impossible. With a smaller one, do not remove the server from a load balancer on `/ready` alone.
 
 **One process per folder.** The engine locks `elysiandb.lock` in the data folder. A second process on the same folder, `elysiandb backup` on the folder of a running server for example, stops with an error.
 
@@ -995,7 +999,7 @@ The API cache keeps its own limit, `api.cache.maxMB` (128 MB by default), and re
 | Free space under `store.minFreeDiskMB` | Writes that add data are refused with `507` `{"error":"disk full"}` and `Retry-After: 30`, TCP answers `ERR`, an `ERROR` is logged and `refused_writes_rps` counts them. Reads, queries and deletions are served, since deleting is how space comes back. Writes resume by themselves once the space is back |
 | Disk error on the log, including a disk that answers that it is full | Writes and deletions are refused with `503` `{"error":"storage write failed"}`, or with `507` `{"error":"disk full"}` when the disk answers that it is full, and `Retry-After: 30`. TCP answers `ERR`, an `ERROR` is logged and the problem `recovery_write_failing` is raised. Reads and queries are served. Since deletions are refused too, space has to be freed on the volume itself. The log write is retried until it succeeds, then writes resume by themselves. Keep the server running meanwhile (see below) |
 | Failed checkpoint | An `ERROR` is logged and the problem `flush_failing` is raised. Nothing is lost: the data stays in the log and the checkpoint is tried again. When the pages could not be synchronized to disk, an `ERROR` says so and the checkpoint is tried again 10 seconds later; the third such failure stops checkpoints until a restart (see Stopped checkpoints) |
-| Memory at the container limit | With an explicit `store.memory.limitMB`, a budget above 90 % of the limit of the container is lowered to it with a `WARN`, and the process stays within it (see Memory budget) |
+| Memory at the container limit | With an explicit `store.memory.limitMB`, a budget above 90 % of the limit of the container is lowered to it with a `WARN`. The process can still hold more than the budget (see Memory budget) |
 
 **During a disk error on the log, keep the server running.** Do not stop it, restart it, or let an orchestrator or a supervisor replace it while the problem `recovery_write_failing` is raised. This error does not change the answers of `/health` and `/ready`, since reads are served. Repair the storage instead (free space, quota, volume): the log write is retried by itself, and writes resume without a restart. With `store.durability: write`, the last confirmed writes that were not synced yet are held in memory until that retry succeeds, so stopping the server at that point has the effect of a power cut. With the default durability, or `fsync`, a stop loses no confirmed write.
 
