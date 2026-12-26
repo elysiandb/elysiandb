@@ -119,6 +119,7 @@ mod session_tokens;
 mod sessions;
 mod sleeping_composite;
 mod smooth_writes;
+mod sorted_pages;
 mod split_recovery;
 mod stalled_clients;
 mod stopped_checkpoints;
