@@ -7,7 +7,6 @@ use crate::journal::{Mode, Outbox, Ticket, Verdict};
 
 use super::engine::Engine;
 
-pub(crate) const PARK_IN_WRITE_MODE: bool = false;
 const UNWRITTEN_LIMIT: u64 = 16 << 20;
 const BRAKE_PARK_LIMIT: Duration = Duration::from_millis(10);
 
@@ -49,17 +48,10 @@ pub(crate) fn has_unsynced() -> bool {
     SCOPE.with_borrow(|scope| scope.as_ref().is_some_and(|s| s.unsynced.is_some()))
 }
 
-fn parks(mode: Mode) -> bool {
-    match mode {
-        Mode::Sync => true,
-        Mode::Write => PARK_IN_WRITE_MODE,
-        Mode::Background => false,
-    }
-}
-
 impl Engine {
     pub(super) fn put_off(&self, ticket: &Ticket, until: Option<Instant>) -> bool {
-        if !ticket.mode().is_some_and(parks) || self.closed.load(Ordering::SeqCst) {
+        let waits = ticket.mode().is_some_and(|mode| mode != Mode::Background);
+        if !waits || self.closed.load(Ordering::SeqCst) {
             return false;
         }
 

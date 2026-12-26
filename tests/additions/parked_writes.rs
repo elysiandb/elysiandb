@@ -26,6 +26,8 @@ struct DiskState {
     held: bool,
     failing: bool,
     failing_once: bool,
+    writes_held: bool,
+    writes_failing: bool,
     failures: usize,
     blocked: usize,
     lost: Vec<Range>,
@@ -95,6 +97,29 @@ impl Disk {
                 .all(|lost| state.rewritten.iter().any(|again| again.covers(lost)))
     }
 
+    fn pass_write(&self, path: &Path) -> Result<(), FsError> {
+        let mut state = self.state.lock();
+        while state.writes_held {
+            state = self.changed.wait(state);
+        }
+        if !state.writes_failing {
+            return Ok(());
+        }
+        Err(FsError::new(
+            "write",
+            path,
+            std::io::Error::from_raw_os_error(libc::EIO),
+        ))
+    }
+
+    fn set_writes(&self, held: bool, failing: bool) {
+        let mut state = self.state.lock();
+        state.writes_held = held;
+        state.writes_failing = failing;
+        drop(state);
+        self.changed.notify_all();
+    }
+
     fn set(&self, held: bool, failing: bool) {
         let mut state = self.state.lock();
         state.held = held;
@@ -120,6 +145,21 @@ impl Hold {
 impl Drop for Hold {
     fn drop(&mut self) {
         self.0.set(false, false);
+    }
+}
+
+struct WriteHold(Arc<Disk>);
+
+impl WriteHold {
+    fn new(disk: &Arc<Disk>) -> WriteHold {
+        disk.set_writes(true, false);
+        WriteHold(disk.clone())
+    }
+}
+
+impl Drop for WriteHold {
+    fn drop(&mut self) {
+        self.0.set_writes(false, false);
     }
 }
 
@@ -197,6 +237,9 @@ impl File for HeldFile {
         let (read, _) = self.file.read_at(&mut before, off);
         before.truncate(read);
         self.unsynced.lock().push((off, before, size));
+        if let Err(err) = self.disk.pass_write(&self.path) {
+            return (0, Some(err));
+        }
         let mut state = self.disk.state.lock();
         if state.failures > 0 {
             state.rewritten.push(self.range(off, buf.len()));
@@ -792,17 +835,50 @@ fn test_writes_parked_across_log_segments_are_all_answered() {
 }
 
 #[test]
-fn test_writes_without_a_disk_wait_are_not_parked() {
-    for durability in ["write", "background"] {
-        let s = served(durability, None);
-        let mut write = send(&s, "PUT", "/kv/k", "v");
-        assert_eq!(
-            status(&mut write),
-            "HTTP/1.1 204 No Content",
-            "{durability}"
-        );
-        assert_eq!(s.running.server.parked_answers(), (0, 0), "{durability}");
+fn test_writes_answered_at_once_in_the_background_are_not_parked() {
+    let s = served("background", None);
+    let hold = Hold::new(&s.disk);
+    let mut write = send(&s, "PUT", "/kv/k", "v");
+    assert_eq!(status(&mut write), "HTTP/1.1 204 No Content");
+    assert_eq!(s.running.server.parked_answers(), (0, 0));
+    drop(hold);
+}
+
+#[test]
+fn test_in_write_mode_an_answer_waits_for_the_log_to_be_written_and_reads_pass() {
+    let s = served("write", None);
+    let hold = WriteHold::new(&s.disk);
+    let mut writes = parked_keys(&s);
+
+    let got = answer(&mut s.running.get("/api/items/seed"));
+    assert!(got.starts_with("HTTP/1.1 200 OK"), "{got}");
+    assert!(
+        writes.iter().all(unanswered),
+        "a write was answered before the log had it"
+    );
+
+    drop(hold);
+    for write in &mut writes {
+        assert_eq!(status(write), "HTTP/1.1 204 No Content");
     }
+    settled(&s);
+}
+
+#[test]
+fn test_in_write_mode_a_write_the_log_refuses_is_answered_with_the_refusal() {
+    let s = served("write", None);
+    let hold = WriteHold::new(&s.disk);
+    let mut write = send(&s, "PUT", "/kv/k", "v");
+    parked(&s, 1);
+
+    s.disk.set_writes(false, true);
+    let got = answer(&mut write);
+    assert!(got.starts_with("HTTP/1.1 503"), "{got}");
+    assert!(got.contains("\r\nRetry-After: 30\r\n"), "{got}");
+    assert!(got.contains("\r\nX-Request-Id: "), "{got}");
+
+    drop(hold);
+    settled(&s);
 }
 
 #[test]
