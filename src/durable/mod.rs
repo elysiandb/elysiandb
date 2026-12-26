@@ -34,6 +34,6 @@ pub use kvfile::{
 pub use manifest::{MANIFEST_FILE, Manifests, PREVIOUS_MANIFEST, StoredManifest, open_manifests};
 pub(crate) use pages::open_page_store_with;
 pub use pages::{
-    PAGE_HEADER_SIZE, PAGES_FOLDER, PageStats, PageStore, open_page_store, page_segment_name,
-    split_page_id,
+    PAGE_HEADER_SIZE, PAGES_FOLDER, PageStats, PageStore, Reading, open_page_store,
+    page_segment_name, split_page_id,
 };

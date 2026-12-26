@@ -149,7 +149,8 @@ impl Engine {
     pub fn index_states(&self) -> Vec<IndexState> {
         let mut out = Vec::new();
         for ent in self.all_entities() {
-            for (name, idx) in ent.root.load().indexes.iter() {
+            let r = ent.root.load_full();
+            for (name, idx) in r.indexes.iter() {
                 let m = ent.meta(name);
                 let mut st = IndexState {
                     entity: ent.name.clone(),
@@ -175,7 +176,7 @@ impl Engine {
                     st.entries = 0;
                 } else if idx.ready {
                     st.state = "ready";
-                    st.entries = IndexView::of(idx.clone()).len();
+                    st.entries = IndexView::of(idx.clone(), r.clone()).len();
                 } else {
                     st.state = "building";
                 }

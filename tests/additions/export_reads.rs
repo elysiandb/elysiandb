@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use elysiandb::api;
-use elysiandb::ariane::{self, Engine, Options};
+use elysiandb::ariane::{self, Engine, INDEX_SORT, IndexSpec, Options, Snapshot};
 use elysiandb::boot;
 use elysiandb::configuration::Config;
 use elysiandb::durable::{DirEntry, File, Fs, FsError, OpenFlags, OsFs};
@@ -1292,6 +1292,252 @@ fn test_held_log_and_page_files_are_closed_once_every_hold_is_dropped() {
 
     drop(second);
     tracked.wait_released(|| put(&e, 1, "released"));
+    e.close()
+        .unwrap_or_else(|err| panic!("cannot close: {err}"));
+}
+
+fn retiring_engine(dir: &Path, tracked: &Tracked) -> Arc<Engine> {
+    ariane::open(Options {
+        folder: dir.to_path_buf(),
+        shards: 4,
+        durability: journal::Mode::Write,
+        page_segment_size: 32 << 10,
+        page_cache_bytes: 1,
+        cache_bytes: 1,
+        retired_file_grace: Duration::from_millis(1),
+        background: true,
+        fs: Some(Arc::new(TrackedFs {
+            tracked: tracked.clone(),
+        })),
+        ..Options::default()
+    })
+    .unwrap_or_else(|err| panic!("cannot open the engine: {err}"))
+}
+
+fn wait_for_the_index(e: &Engine, spec: &IndexSpec) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while e.snapshot(b"items").index(spec).is_none() {
+        assert!(Instant::now() < deadline, "the index is not ready");
+        e.ensure_index(b"items", spec);
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn rewrite_and_clean(e: &Engine, v: &str) {
+    put(e, RETIRED_DOCUMENTS, v);
+    e.checkpoint().expect("checkpoint");
+    e.compact_pages().expect("compact the pages");
+}
+
+const RETIRED_DOCUMENTS: usize = 2000;
+
+fn assert_reads(snap: &Snapshot, v: &str, count: usize) {
+    for i in 0..count {
+        let doc = snap
+            .get(id(i).as_bytes())
+            .unwrap_or_else(|| panic!("document {i} is missing"))
+            .decode()
+            .unwrap_or_else(|err| panic!("document {i} cannot be read: {err}"));
+        assert_eq!(
+            doc.get("v").and_then(Value::as_str),
+            Some(v),
+            "document {i}"
+        );
+    }
+}
+
+fn wait_for_the_closer() {
+    thread::sleep(Duration::from_millis(100));
+}
+
+#[test]
+fn a_slow_list_and_its_index_view_read_retired_pages_until_dropped() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let tracked = Tracked::default();
+    let e = retiring_engine(dir.path(), &tracked);
+    let sort = IndexSpec::new(INDEX_SORT, "v");
+    put(&e, RETIRED_DOCUMENTS, "old");
+    wait_for_the_index(&e, &sort);
+    e.checkpoint().expect("checkpoint");
+
+    let list = e.snapshot(b"items");
+    let view = e
+        .snapshot(b"items")
+        .index(&sort)
+        .expect("the index is ready");
+    let before = tracked.removed("pgs");
+    for round in 0..3 {
+        rewrite_and_clean(&e, &format!("round {round}"));
+    }
+    wait_for_the_closer();
+
+    let gone = tracked.removed("pgs") - before;
+    assert!(gone > 0, "no page segment was removed");
+    assert!(tracked.held("pgs") >= gone, "a removed file was closed");
+    let loads = e.page_stats().loads;
+    assert_reads(&list, "old", RETIRED_DOCUMENTS);
+    assert!(e.page_stats().loads > loads, "no page was read from disk");
+    drop(list);
+
+    wait_for_the_closer();
+    assert!(
+        tracked.held("pgs") >= gone,
+        "the index view was not protected"
+    );
+    let mut entries = 0;
+    view.scan_prefix(b"", |_, _| {
+        entries += 1;
+        true
+    });
+    assert_eq!(entries, RETIRED_DOCUMENTS);
+    drop(view);
+
+    tracked.wait_released(|| {});
+    e.close()
+        .unwrap_or_else(|err| panic!("cannot close: {err}"));
+}
+
+#[test]
+fn a_reader_older_than_two_removals_keeps_both_open() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let tracked = Tracked::default();
+    let e = retiring_engine(dir.path(), &tracked);
+    put(&e, RETIRED_DOCUMENTS, "old");
+    e.checkpoint().expect("checkpoint");
+
+    let first = e.snapshot(b"items");
+    let before = tracked.removed("pgs");
+    rewrite_and_clean(&e, "second");
+    let after_first = tracked.removed("pgs") - before;
+    let second = e.snapshot(b"items");
+    rewrite_and_clean(&e, "third");
+    let after_second = tracked.removed("pgs") - before;
+    assert!(
+        after_first > 0 && after_second > after_first,
+        "two removals were expected: {after_first} then {after_second}"
+    );
+
+    drop(second);
+    wait_for_the_closer();
+    assert!(
+        tracked.held("pgs") >= after_second,
+        "a file was closed while an older reader was alive"
+    );
+    assert_reads(&first, "old", RETIRED_DOCUMENTS);
+
+    drop(first);
+    tracked.wait_released(|| {});
+    e.close()
+        .unwrap_or_else(|err| panic!("cannot close: {err}"));
+}
+
+#[test]
+fn a_backup_reads_retired_pages_until_released() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let tracked = Tracked::default();
+    let e = retiring_engine(dir.path(), &tracked);
+    put(&e, RETIRED_DOCUMENTS, "old");
+    e.checkpoint().expect("checkpoint");
+
+    let point = e.point_in_time();
+    let before = tracked.removed("pgs");
+    for round in 0..3 {
+        rewrite_and_clean(&e, &format!("round {round}"));
+    }
+    wait_for_the_closer();
+
+    let gone = tracked.removed("pgs") - before;
+    assert!(gone > 0, "no page segment was removed");
+    assert!(tracked.held("pgs") >= gone, "a removed file was closed");
+    assert_reads(
+        &point.snapshots[b"items".as_slice()],
+        "old",
+        RETIRED_DOCUMENTS,
+    );
+
+    point.release();
+    drop(point);
+    tracked.wait_released(|| {});
+    e.close()
+        .unwrap_or_else(|err| panic!("cannot close: {err}"));
+}
+
+#[test]
+fn removed_page_files_are_given_back_while_short_reads_go_on() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let tracked = Tracked::default();
+    let e = retiring_engine(dir.path(), &tracked);
+    put(&e, RETIRED_DOCUMENTS, "round 0");
+    e.checkpoint().expect("checkpoint");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let reader = {
+        let (e, stop, reads) = (e.clone(), stop.clone(), reads.clone());
+        thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                let snap = e.snapshot(b"items");
+                let v = snap
+                    .get(id(0).as_bytes())
+                    .and_then(|d| d.decode().ok())
+                    .and_then(|m| m.get("v").and_then(Value::as_str).map(str::to_string))
+                    .expect("the first document");
+                assert_reads(&snap, &v, 200);
+                reads.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+    };
+
+    let before = tracked.removed("pgs");
+    for round in 1..=8 {
+        rewrite_and_clean(&e, &format!("round {round}"));
+        tracked.wait_released(|| {});
+    }
+    stop.store(true, Ordering::SeqCst);
+    reader.join().expect("a read failed");
+
+    assert!(
+        tracked.removed("pgs") > before,
+        "no page segment was removed"
+    );
+    assert!(reads.load(Ordering::SeqCst) > 0, "the reader never ran");
+    e.close()
+        .unwrap_or_else(|err| panic!("cannot close: {err}"));
+}
+
+#[test]
+fn an_entity_left_idle_does_not_keep_removed_files() {
+    let _serial = crate::serial();
+    let dir = TempDir::new();
+    let tracked = Tracked::default();
+    let e = retiring_engine(dir.path(), &tracked);
+    e.update(|tx| {
+        tx.ensure_type(b"quiet");
+        tx.put(
+            b"quiet",
+            b"one",
+            &Map::from([("id".to_string(), Value::String("one".to_string()))]),
+        )
+    })
+    .unwrap_or_else(|err| panic!("cannot write: {err}"));
+    put(&e, RETIRED_DOCUMENTS, "old");
+    e.checkpoint().expect("checkpoint");
+
+    let before = tracked.removed("pgs");
+    for round in 0..3 {
+        rewrite_and_clean(&e, &format!("round {round}"));
+    }
+
+    assert!(
+        tracked.removed("pgs") > before,
+        "no page segment was removed"
+    );
+    tracked.wait_released(|| {});
+    assert!(e.snapshot(b"quiet").get(b"one").is_some());
     e.close()
         .unwrap_or_else(|err| panic!("cannot close: {err}"));
 }

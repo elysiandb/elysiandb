@@ -1855,6 +1855,7 @@ impl Snapshot {
 
         Some(IndexView {
             idx: idx.clone(),
+            root: self.r.clone(),
             prefix: Vec::new(),
             base: 0,
             end: 0,
@@ -1929,6 +1930,7 @@ impl Doc {
 #[derive(Clone)]
 pub struct IndexView {
     pub(crate) idx: Arc<Index>,
+    pub(crate) root: Arc<Root>,
     pub(crate) prefix: Vec<u8>,
     pub(crate) base: i64,
     pub(crate) end: i64,
@@ -1936,9 +1938,10 @@ pub struct IndexView {
 }
 
 impl IndexView {
-    pub(crate) fn of(idx: Arc<Index>) -> IndexView {
+    pub(crate) fn of(idx: Arc<Index>, root: Arc<Root>) -> IndexView {
         IndexView {
             idx,
+            root,
             prefix: Vec::new(),
             base: 0,
             end: 0,
