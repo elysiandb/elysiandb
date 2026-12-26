@@ -11,7 +11,7 @@ use crate::gocompat::json::append_string;
 use crate::httpd::{
     Admission, DEFAULT_MAX_REQUEST_BODY_SIZE, HEADER_EXPECT, Handler, Lane, RequestCtx,
     RequestHeader, STATUS_BAD_REQUEST, STATUS_INSUFFICIENT_STORAGE, STATUS_INTERNAL_SERVER_ERROR,
-    STATUS_SERVICE_UNAVAILABLE, Server, ServerConfig, bind_tcp4,
+    STATUS_SERVICE_UNAVAILABLE, Server, ServerConfig, bind_tcp4, has_http_prefix,
 };
 use crate::httprouter::{Router, trim_slashes};
 use crate::kv;
@@ -241,15 +241,29 @@ fn reserved_route(h: &RequestHeader) -> bool {
     path == b"/health" || path == b"/ready"
 }
 
+fn route_path(target: &[u8]) -> &[u8] {
+    let mut uri = target;
+    if has_http_prefix(uri)
+        && let Some(n) = uri.windows(2).position(|w| w == b"//")
+    {
+        let rest = &uri[n + 2..];
+        uri = match rest.iter().position(|&c| matches!(c, b'/' | b'?' | b'#')) {
+            Some(i) if rest[i] == b'/' => &rest[i..],
+            _ => b"/",
+        };
+    }
+    let end = uri
+        .iter()
+        .position(|&c| c == b'?' || c == b'#')
+        .unwrap_or(uri.len());
+    &uri[..end]
+}
+
 fn write_lane(h: &RequestHeader) -> Lane {
     if h.is_get() || h.is_head() || h.is_options() {
         return Lane::Plain;
     }
-    let uri = h.request_uri();
-    let path = match uri.iter().position(|&c| c == b'?') {
-        Some(i) => &uri[..i],
-        None => uri,
-    };
+    let path = route_path(h.request_uri());
     let reads = matches!(
         path,
         b"/api/query" | b"/api/security/login" | b"/api/security/logout" | b"/api/restore"
@@ -441,6 +455,16 @@ mod tests {
             ("POST", "/api/acl/./x/y", Lane::LongWrite),
             ("POST", "/api/hook//x/y", Lane::LongWrite),
             ("PUT", "/api/acl/%2e%2e/import", Lane::LongWrite),
+            ("PUT", "http://h/api/items/1", Lane::Write),
+            ("DELETE", "https://h:1/kv/k", Lane::Write),
+            ("POST", "http://h/api/items/migrate?x=1", Lane::LongWrite),
+            ("PUT", "http://h/api/acl/bob/items", Lane::Write),
+            ("POST", "http://h/api/query?x=1", Lane::Plain),
+            ("HEAD", "/kv/k", Lane::Plain),
+            ("OPTIONS", "/api/items", Lane::Plain),
+            ("POST", "/api/security/login", Lane::Plain),
+            ("POST", "/api/security/logout", Lane::Plain),
+            ("POST", "http://h", Lane::Plain),
             ("GET", "/api/items", Lane::Plain),
             ("POST", "/api/query", Lane::Plain),
             ("POST", "/api/restore", Lane::Plain),
