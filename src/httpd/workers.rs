@@ -481,6 +481,8 @@ impl Pool {
     ) -> Result<(), (T, Option<Overload>)> {
         let mut st = self.shared.state.lock();
         let most = self.ordinary.max(1).saturating_mul(HTTP_QUEUE_PER_WORKER);
+        let room = st.long_writing + st.long_writes.len() < self.ordinary;
+        let expires = expires.filter(|_| lane != Lane::LongWrite || !room);
         let shedding = st.parts(lane).1;
         let timed = expires.is_some() && lane != Lane::LongWrite;
         let fresh = shedding.assess(at, timed);
@@ -856,6 +858,38 @@ mod shedding_tests {
         assert!(offer(Lane::Write, 300));
         assert!(!offer(Lane::Write, 1400), "a short write was not refused");
         holding.send(()).expect("release the long write");
+    }
+
+    #[test]
+    fn test_long_writes_have_no_time_limit_until_one_waits_or_runs_for_each_worker() {
+        let pool = Pool::new("test-worker", 1 << 20, 4, 1);
+        let first = hold(&pool, Lane::LongWrite);
+        let second = hold(&pool, Lane::LongWrite);
+        let (done, ran) = mpsc::channel::<(usize, bool)>();
+        let at = Instant::now();
+        for number in 3..=5 {
+            let done = done.clone();
+            let wrap = move |_: ()| -> Job {
+                Box::new(move |turn| {
+                    let _ = done.send((number, turn.expired));
+                })
+            };
+            let expires = Some(at + 20 * MS);
+            assert!(
+                pool.submit_http_write((), at, expires, wrap, Lane::LongWrite)
+                    .is_ok()
+            );
+        }
+        let patience = Duration::from_secs(20);
+        assert_eq!(ran.recv_timeout(patience), Ok((5, true)));
+        assert!(
+            ran.recv_timeout(50 * MS).is_err(),
+            "a waiting write ran out"
+        );
+        first.send(()).expect("release the first write");
+        assert_eq!(ran.recv_timeout(patience), Ok((3, false)));
+        assert_eq!(ran.recv_timeout(patience), Ok((4, false)));
+        second.send(()).expect("release the second write");
     }
 
     #[test]

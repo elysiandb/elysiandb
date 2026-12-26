@@ -1018,6 +1018,51 @@ fn test_a_long_write_sent_behind_a_short_one_waits_for_its_own_place() {
 }
 
 #[test]
+fn test_as_many_long_writes_as_workers_wait_their_turn_without_a_time_limit() {
+    let s = served_as("fsync", None, false, 500, false);
+    let workers = worker_limit();
+    let running = workers / 2;
+    for id in 0..=workers {
+        let mut document = Map::from([("id".to_string(), Value::String("d".to_string()))]);
+        assert!(api::write_entity(format!("gone{id}").as_bytes(), &mut document).is_empty());
+    }
+    let hold = Hold::new(&s.disk);
+    let change = r#"[{"set":{"moved":1}}]"#;
+    let migrate = |id: usize| send(&s, "POST", &format!("/api/gone{id}/migrate"), change);
+    let mut kept: Vec<TcpStream> = (0..workers).map(migrate).collect();
+    wait_for("the migrations did not take their places", || {
+        let view = s.running.server.path_view();
+        view.serving == running as i64 && view.queued == (workers - running) as i64
+    });
+    let mut small = send(&s, "PUT", "/kv/small", "v");
+    parked(&s, 1);
+
+    thread::sleep(Duration::from_millis(1500));
+    assert!(
+        kept.iter().all(unanswered),
+        "a waiting migration was refused"
+    );
+    let mut over = migrate(workers);
+    assert_eq!(status(&mut over), "HTTP/1.1 503 Service Unavailable");
+
+    let server = s.running.server.clone();
+    let stopping = thread::spawn(move || server.shutdown_with_timeout(PATIENCE));
+    thread::sleep(Duration::from_millis(200));
+    assert!(!stopping.is_finished(), "the shutdown did not wait");
+
+    drop(hold);
+    for write in &mut kept {
+        assert_eq!(status(write), "HTTP/1.1 200 OK");
+    }
+    assert_eq!(status(&mut small), "HTTP/1.1 204 No Content");
+    stopping
+        .join()
+        .expect("the shutdown")
+        .expect("within its time");
+    settled(&s);
+}
+
+#[test]
 fn test_writes_past_the_unwritten_limit_wait_on_their_workers() {
     let s = served("fsync", None);
     let hold = Hold::new(&s.disk);
