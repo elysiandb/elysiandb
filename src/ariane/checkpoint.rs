@@ -173,9 +173,9 @@ pub(crate) struct CkptState {
     pub(crate) manifests: Manifests,
     pub(crate) current: Option<Arc<Manifest>>,
     pub(crate) previous: Option<Arc<Manifest>>,
-    pub(crate) page_removal: Vec<u32>,
     pub(crate) last_page_walk: Option<Instant>,
     moving: VecDeque<Moving>,
+    walk_again: bool,
     unbudgeted: bool,
 }
 
@@ -185,9 +185,9 @@ impl CkptState {
             manifests,
             current: None,
             previous: None,
-            page_removal: Vec::new(),
             last_page_walk: None,
             moving: VecDeque::new(),
+            walk_again: false,
             unbudgeted: false,
         }
     }
@@ -1527,17 +1527,18 @@ impl Engine {
         } else {
             (written / 3).max(RELOCATE_BATCH)
         };
-        let listed = !ck.moving.is_empty();
-        if (listed || ck.page_removal.is_empty())
+        let emptied = ck.moving.is_empty() && ck.walk_again;
+        if !emptied
             && ck
                 .last_page_walk
                 .is_some_and(|t| t.elapsed() < PAGE_WALK_EVERY)
         {
-            self.relocate_pages(&mut ck.moving, budget, &mut cleaning);
+            ck.walk_again |= self.relocate_pages(&mut ck.moving, budget, &mut cleaning);
             return cleaning;
         }
         let start = Instant::now();
         ck.last_page_walk = Some(Instant::now());
+        ck.walk_again = false;
         ck.moving.clear();
 
         let mut before: BTreeMap<u32, i64> = BTreeMap::new();
@@ -1592,15 +1593,14 @@ impl Engine {
         }
 
         candidates.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-        let mut limit = PAGE_VICTIMS_PER_CYCLE;
-        if self.dirty.load(Ordering::SeqCst) >= self.dirty_flush_bytes() / 2 {
-            limit = 1;
-        }
-        let victims: Vec<u32> = candidates.iter().take(limit).map(|c| c.0).collect();
+        let victims: Vec<u32> = candidates
+            .iter()
+            .take(PAGE_VICTIMS_PER_CYCLE)
+            .map(|c| c.0)
+            .collect();
 
         let dead_count = dead.len();
         self.pages.remove(&mut dead);
-        ck.page_removal = victims.clone();
         self.stats.live_pages.store(held, Ordering::SeqCst);
 
         let garbage = total - held;
@@ -1623,7 +1623,7 @@ impl Engine {
             &mut ck.moving,
             &mut cleaning,
         );
-        self.relocate_pages(&mut ck.moving, budget, &mut cleaning);
+        ck.walk_again = self.relocate_pages(&mut ck.moving, budget, &mut cleaning);
         cleaning
     }
 
@@ -1659,7 +1659,7 @@ impl Engine {
         moving: &mut VecDeque<Moving>,
         budget: usize,
         cleaning: &mut Cleaning,
-    ) {
+    ) -> bool {
         let mut left = budget;
         while left > 0 && !self.closed.load(Ordering::SeqCst) {
             let Some(next) = moving.front_mut() else {
@@ -1708,6 +1708,8 @@ impl Engine {
         for rest in moving.iter_mut() {
             rest.noted.carry();
         }
+
+        left < budget
     }
 
     fn pin_nodes(&self, ent: &Arc<Entity>, noted: &EntityNotes, pins: &mut Pins) {

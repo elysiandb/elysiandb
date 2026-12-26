@@ -652,14 +652,20 @@ fn reads_of_unpinned_ancestors_are_counted() {
 #[test]
 fn a_list_kept_across_a_flush_still_moves_its_pages() {
     let store = Store::new();
-    let t = reopen(&store, &build(&store, 0..6_000, 300));
+    let t = reopen(&store, &build(&store, (0..12_000).step_by(2), 300));
     let victims = every(&stored(&t), 3);
     let mut noted = t.preload(|id| victims.contains(&id));
 
     let tok = Token::new();
     let mut w = t.with_token(Some(&tok));
-    for i in (0..6_000).step_by(500) {
+    for i in (0..12_000).step_by(1_000) {
         w = w.put(&key(i), &val(i, 301)).0;
+    }
+    for i in (2_000..3_000).step_by(2) {
+        w = w.delete(&key(i)).0;
+    }
+    for i in (7_001..8_000).step_by(2) {
+        w = w.put(&key(i), &val(i, 300)).0;
     }
     let w = w.with_token(None);
     store.flush(&w);
@@ -671,12 +677,13 @@ fn a_list_kept_across_a_flush_still_moves_its_pages() {
 
     noted.carry();
     let mut pins = Pins::default();
-    w.pin_victims(&mut noted, 1 << 30, &mut pins);
+    assert_eq!(w.pin_victims(&mut noted, 1 << 30, &mut pins), victims.len());
     store.evict_all();
     let before = store.loads();
     let tok = Token::new();
     let (out, moved) = w.with_token(Some(&tok)).relocate_noted(&noted, &pins);
     assert_eq!(store.loads(), before, "pages were read during the walk");
+    assert_eq!(pins.cold_reads(), 0, "a read from the store was counted");
     assert_eq!(moved, live);
     let out = out.with_token(None);
     assert!(contents(&out) == contents(&w), "the data changed");

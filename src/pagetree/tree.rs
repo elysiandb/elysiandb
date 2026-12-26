@@ -1187,48 +1187,55 @@ impl Tree {
         noted.batch.clear();
         let mut n = 0;
         while n < limit {
-            let Some(v) = noted.victims.pop_front() else {
+            let Some(mut v) = noted.victims.pop_front() else {
                 break;
             };
+            n += 1;
             let id = v.r.id();
-            if id != 0 && !pins.batch.contains_key(&id) {
-                let p = match pins.nodes.get(&id) {
-                    Some(p) => p.clone(),
+            if id != 0 {
+                let p = match pins.get(&v.r) {
+                    Some(p) => p,
                     None => self.fetch(&v.r).into_arc(),
                 };
+                if noted.carried {
+                    let Some(path) = self.path_to(id, &p, pins) else {
+                        continue;
+                    };
+                    v.path = path;
+                }
                 pins.batch.insert(id, p);
             }
-            if noted.carried {
-                self.pin_route(&v.r, pins);
-            }
             noted.batch.push(v);
-            n += 1;
         }
 
         n
     }
 
-    fn pin_route(&self, victim: &Arc<Ref>, pins: &mut Pins) {
-        let Some(mut r) = self.root.clone() else {
-            return;
+    fn path_to(&self, victim: u64, page: &Page, pins: &mut Pins) -> Option<Vec<u64>> {
+        let key = if page.is_empty() {
+            &[][..]
+        } else {
+            page.min_key()
         };
-        let Some(page) = pins.get(victim).filter(|p| !p.is_empty()) else {
-            return;
-        };
-        let key = page.min_key();
-
-        while r.id() != victim.id() || r.id() == 0 {
+        let mut r = self.root.clone()?;
+        let mut path = Vec::new();
+        loop {
+            let id = r.id();
+            if id == victim {
+                return Some(path);
+            }
             let p = match pins.get(&r) {
                 Some(p) => p,
                 None => self.fetch(&r).into_arc(),
             };
-            let next = (!p.leaf).then(|| p.kids[p.child_index(key)].clone());
-            if r.id() != 0 {
-                pins.batch.insert(r.id(), p);
+            if p.leaf {
+                return None;
             }
-            let Some(next) = next else {
-                return;
-            };
+            let next = p.kids[p.child_index(key)].clone();
+            if id != 0 {
+                path.push(id);
+                pins.batch.insert(id, p);
+            }
             r = next;
         }
     }
@@ -1336,13 +1343,12 @@ impl Tree {
                 id: v.r.id(),
                 key,
                 path: &v.path,
-                carried: noted.carried,
             });
         }
         targets.sort_by(|a, b| compare_keys(&a.key, &b.key));
         let targets: Vec<(usize, &Target<'_>)> = targets
             .iter()
-            .filter(|t| t.carried || leads(root, t))
+            .filter(|t| leads(root, t))
             .map(|t| (0, t))
             .collect();
         if targets.is_empty() {
@@ -1423,7 +1429,6 @@ struct Target<'a> {
     id: u64,
     key: Vec<u8>,
     path: &'a [u64],
-    carried: bool,
 }
 
 fn leads(kid: &Arc<Ref>, t: &Target<'_>) -> bool {
@@ -1437,13 +1442,10 @@ fn route(p: &Page, t: &Target<'_>) -> Option<usize> {
         return Some(i);
     }
 
-    p.kids
-        .iter()
-        .position(|k| {
-            let id = k.id();
-            id != 0 && (id == t.id || t.path.contains(&id))
-        })
-        .or_else(|| t.carried.then_some(i))
+    p.kids.iter().position(|k| {
+        let id = k.id();
+        id != 0 && (id == t.id || t.path.contains(&id))
+    })
 }
 
 fn for_each_dirty(r: &Arc<Ref>, f: &mut DirtyVisit<'_>) -> Result<(), BoxError> {
