@@ -102,7 +102,7 @@ impl Engine {
         self.release_under_pressure();
     }
 
-    fn advise_filter(&self, ent: &Arc<Entity>, r: &Root, field: &[u8]) {
+    fn advise_filter(&self, ent: &Arc<Entity>, r: &Arc<Root>, field: &[u8]) {
         let ordered = IndexSpec::new(INDEX_FILTER, field);
         let bitmap = IndexSpec::new(INDEX_BITMAP, field);
         let o = r.indexes.get(&ordered.name());
@@ -112,20 +112,26 @@ impl Engine {
 
         if ordered_ready && bitmap_ready {
             let Some(b) = b else { return };
-            if IndexView::of(b.clone()).distinct(ORDERED_MIN_DISTINCT) > ORDERED_MIN_DISTINCT {
+            if IndexView::of(b.clone(), r.clone()).distinct(ORDERED_MIN_DISTINCT)
+                > ORDERED_MIN_DISTINCT
+            {
                 self.drop_index(ent, &bitmap.name());
             } else {
                 self.drop_index(ent, &ordered.name());
             }
         } else if ordered_ready && b.is_none() {
             let Some(o) = o else { return };
-            if IndexView::of(o.clone()).distinct(BITMAP_MAX_DISTINCT) <= BITMAP_MAX_DISTINCT {
+            if IndexView::of(o.clone(), r.clone()).distinct(BITMAP_MAX_DISTINCT)
+                <= BITMAP_MAX_DISTINCT
+            {
                 let origin = ent.meta(&ordered.name()).origin();
                 self.ensure_index_with(&ent.name, &bitmap, &origin);
             }
         } else if bitmap_ready && o.is_none() {
             let Some(b) = b else { return };
-            if IndexView::of(b.clone()).distinct(ORDERED_MIN_DISTINCT) > ORDERED_MIN_DISTINCT {
+            if IndexView::of(b.clone(), r.clone()).distinct(ORDERED_MIN_DISTINCT)
+                > ORDERED_MIN_DISTINCT
+            {
                 let origin = ent.meta(&bitmap.name()).origin();
                 self.ensure_index_with(&ent.name, &ordered, &origin);
             }

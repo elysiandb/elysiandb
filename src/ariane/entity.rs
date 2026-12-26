@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 
+use crate::durable::Reading;
 use crate::gocompat::binary;
 use crate::gocompat::errors::BoxError;
 use crate::gocompat::json::{self, Map, SyntaxReason, Value};
@@ -128,6 +129,7 @@ pub(crate) type Indexes = BTreeMap<Vec<u8>, Arc<Index>>;
 
 #[derive(Clone)]
 pub(crate) struct Root {
+    pub(crate) reading: Arc<Reading>,
     pub(crate) number: u64,
     pub(crate) gen_: u64,
     pub(crate) next_seq: u32,
@@ -259,6 +261,7 @@ impl Engine {
 
     pub(crate) fn empty_root(&self, gen_: u64, version: u64) -> Root {
         Root {
+            reading: self.pages.reading(),
             number: next_root_number(),
             gen_,
             next_seq: 0,

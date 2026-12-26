@@ -40,7 +40,9 @@ impl Engine {
         if self.opts.background {
             let e = self.arc();
             let ent = ent.clone();
+            let reading = self.pages.reading();
             drop(spawn("release-values", move || {
+                let _reading = reading;
                 let (freed, live) = released_bytes(&e, &trees);
                 let mut g = ent.apply.lock();
                 for (seg, n) in live {

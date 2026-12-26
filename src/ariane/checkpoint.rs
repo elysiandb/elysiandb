@@ -862,6 +862,7 @@ impl Engine {
             }
 
             let r = Root {
+                reading: self.pages.reading(),
                 number: super::entity::next_root_number(),
                 gen_: ce.gen_,
                 next_seq: ce.next_seq,
@@ -1023,6 +1024,7 @@ impl Engine {
             }
 
             let r = Root {
+                reading: self.pages.reading(),
                 number: super::entity::next_root_number(),
                 gen_: me.gen_,
                 next_seq: me.next_seq,
@@ -1579,6 +1581,9 @@ impl Engine {
         let dead_count = dead.len();
         self.pages.remove(&mut dead);
         ck.page_removal = victims.clone();
+        if dead_count > 0 {
+            self.renew_readings();
+        }
         self.stats.live_pages.store(held, Ordering::SeqCst);
 
         let garbage = total - held;
@@ -1598,6 +1603,19 @@ impl Engine {
         let set: BTreeSet<u32> = victims.into_iter().collect();
         self.relocate_pages(&|id| set.contains(&split_page_id(id).0), &mut cleaning);
         cleaning
+    }
+
+    fn renew_readings(&self) {
+        let reading = self.pages.reading();
+        for ent in self.all_entities() {
+            let _g = ent.apply.lock();
+            let cur = ent.root.load_full();
+            if !Arc::ptr_eq(&cur.reading, &reading) {
+                let mut nr = (*cur).clone();
+                nr.reading = reading.clone();
+                ent.root.store(Arc::new(nr));
+            }
+        }
     }
 
     fn relocate_pages(&self, victim: &dyn Fn(u64) -> bool, cleaning: &mut Cleaning) {
