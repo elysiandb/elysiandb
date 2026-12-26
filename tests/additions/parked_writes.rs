@@ -876,15 +876,24 @@ fn created_by_an_admin(s: &Served) -> TcpStream {
 }
 
 fn create_as_an_admin(s: &Served, body: &str) -> TcpStream {
+    let session = admin_session(s);
+    send_as(s, &session, "POST", "/api/films/create", body)
+}
+
+fn admin_session(s: &Served) -> String {
     let account = r#"{"username":"admin","password":"password-one"}"#;
     let login = answer(&mut send(s, "POST", "/api/security/login", account));
-    let session = login
+    login
         .lines()
         .find_map(|line| line.strip_prefix("Set-Cookie: "))
         .and_then(|value| value.split(';').next())
-        .expect("a session");
+        .expect("a session")
+        .to_string()
+}
+
+fn send_as(s: &Served, session: &str, method: &str, path: &str, body: &str) -> TcpStream {
     let request = format!(
-        "POST /api/films/create HTTP/1.1\r\nHost: h\r\nConnection: close\r\nCookie: {session}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: h\r\nConnection: close\r\nCookie: {session}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
     s.running.send(request.as_bytes())
@@ -1088,6 +1097,43 @@ fn test_as_many_long_writes_as_workers_wait_their_turn_without_a_time_limit() {
         .join()
         .expect("the shutdown")
         .expect("within its time");
+    settled(&s);
+}
+
+#[test]
+fn test_a_password_change_does_not_wait_for_the_long_writes() {
+    let s = served_as("fsync", None, true, -1, false);
+    let running = worker_limit() / 2;
+    for id in 0..running {
+        let mut document = Map::from([("id".to_string(), Value::String("d".to_string()))]);
+        assert!(api::write_entity(format!("gone{id}").as_bytes(), &mut document).is_empty());
+    }
+    let session = admin_session(&s);
+    let hold = Hold::new(&s.disk);
+    let change = r#"[{"set":{"moved":1}}]"#;
+    let mut kept: Vec<TcpStream> = (0..running)
+        .map(|id| {
+            let path = format!("/api/gone{id}/migrate");
+            send_as(&s, &session, "POST", &path, change)
+        })
+        .collect();
+    wait_for("the migrations did not take their places", || {
+        s.running.server.path_view().serving == running as i64
+    });
+
+    let path = "/api/security/user/admin/password";
+    let new = r#"{"password":"password-two"}"#;
+    let mut password = send_as(&s, &session, "PUT", path, new);
+    wait_for("the password change waited for the migrations", || {
+        let view = s.running.server.path_view();
+        view.serving == running as i64 + 1 && view.queued == 0
+    });
+
+    drop(hold);
+    assert_eq!(status(&mut password), "HTTP/1.1 200 OK");
+    for write in &mut kept {
+        assert_eq!(status(write), "HTTP/1.1 200 OK");
+    }
     settled(&s);
 }
 

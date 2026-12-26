@@ -258,10 +258,19 @@ fn write_lane(h: &RequestHeader) -> Lane {
         return Lane::Plain;
     }
     let schema = globals::config().is_some_and(|cfg| cfg.api.schema.enabled);
-    match later_route(h.method(), path, schema) {
-        Some(_) => Lane::Write,
-        None => Lane::LongWrite,
+    if later_route(h.method(), path, schema).is_some() || administers(path) {
+        Lane::Write
+    } else {
+        Lane::LongWrite
     }
+}
+
+fn administers(path: &[u8]) -> bool {
+    [&b"/api/security/"[..], b"/api/acl/", b"/api/hook/"]
+        .iter()
+        .any(|root| path.starts_with(root))
+        && !path.contains(&b'%')
+        && !path.windows(2).any(|w| w == b"//" || w == b"/.")
 }
 
 pub fn new_http_server() -> Server {
@@ -423,7 +432,15 @@ mod tests {
             ("POST", "/api/tx/1/commit", Lane::Write),
             ("POST", "/api/import", Lane::LongWrite),
             ("POST", "/api/items/migrate", Lane::LongWrite),
-            ("PUT", "/api/security/user/bob/password", Lane::LongWrite),
+            ("PUT", "/api/security/user/bob/password", Lane::Write),
+            ("DELETE", "/api/security/user/bob", Lane::Write),
+            ("PUT", "/api/acl/bob/items", Lane::Write),
+            ("PUT", "/api/acl/bob/items/default", Lane::Write),
+            ("DELETE", "/api/hook/items/1", Lane::Write),
+            ("POST", "/api/security/../import", Lane::LongWrite),
+            ("POST", "/api/acl/./x/y", Lane::LongWrite),
+            ("POST", "/api/hook//x/y", Lane::LongWrite),
+            ("PUT", "/api/acl/%2e%2e/import", Lane::LongWrite),
             ("GET", "/api/items", Lane::Plain),
             ("POST", "/api/query", Lane::Plain),
             ("POST", "/api/restore", Lane::Plain),
