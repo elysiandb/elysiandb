@@ -302,6 +302,7 @@ fn served_as(
         cfg.security.authentication.enabled = users;
         cfg.security.authentication.mode = "user".to_string();
         cfg.store.durability = durability.to_string();
+        cfg.store.crash_recovery.enabled = Some(durability == "write");
         cfg.server.http.queue_timeout_ms = queue_timeout_ms;
         cfg.server.http.max_request_body_mb = 32;
     });
