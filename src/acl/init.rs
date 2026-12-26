@@ -3,7 +3,8 @@ use std::os::unix::ffi::OsStrExt;
 
 use crate::api;
 use crate::api::storage::{
-    InvalidDocument, StoredDocument, edit_entity, entity_ids, log_write_error, read_stored_document,
+    InvalidDocument, StoredDocument, edit_entity, entity_ids, log_write_error,
+    read_stored_document, try_delete_all_entities_with, write_missing_entities,
 };
 use crate::ariane::{Tx, Unreadable};
 use crate::engine::{self, ByteFields};
@@ -239,37 +240,45 @@ pub fn init_acl() -> Result<(), AclError> {
 
     let (acls, every_account_read) = default_acls();
 
-    if let Err(err) = save_acl_list(&acls) {
-        log::error(
-            "cannot create the default ACLs",
-            kv!["component" => "acl", "err" => err.message()],
-        );
-        return Err(err);
-    }
+    let stored = match save_acl_list(&acls) {
+        Ok(stored) => stored,
+        Err(err) => {
+            log::error(
+                "cannot create the default ACLs",
+                kv!["component" => "acl", "err" => err.message()],
+            );
+            return Err(err);
+        }
+    };
 
-    if every_account_read {
+    if every_account_read && stored {
         *LAST_SIGNATURE.lock() = Some(sig);
     }
 
     Ok(())
 }
 
-fn save_acl_list(acls: &[Acl]) -> Result<(), AclError> {
-    let mut errs = Vec::new();
-    for acl in acls {
-        let id = get_acl_entity_id(&acl.username, &acl.entity);
-        if engine::entity_exists(ACL_ENTITY.as_bytes(), &id) {
-            continue;
-        }
-
-        if let Err(err) = write_acl(acl) {
-            errs.push(err.0);
-        }
+fn save_acl_list(acls: &[Acl]) -> Result<bool, AclError> {
+    let (acls, ids): (Vec<&Acl>, Vec<Vec<u8>>) = acls
+        .iter()
+        .map(|a| (a, get_acl_entity_id(&a.username, &a.entity)))
+        .filter(|(_, id)| !engine::entity_exists(ACL_ENTITY.as_bytes(), id))
+        .unzip();
+    if ids.is_empty() {
+        return Ok(true);
     }
 
-    if errs.is_empty() {
-        return Ok(());
+    let (refused, stored) = write_missing_entities(ACL_ENTITY.as_bytes(), &ids, |at| {
+        (acls[at].to_data_map(), acl_fields(acls[at]))
+    });
+    if refused.is_empty() {
+        return Ok(stored);
     }
+
+    let errs: Vec<Vec<u8>> = refused
+        .iter()
+        .map(|(at, errors)| invalid_acl(acls[*at], errors).0)
+        .collect();
 
     Err(AclError(errs.join(&b'\n')))
 }
@@ -535,15 +544,15 @@ pub(crate) fn delete_user_acls_in(tx: &mut Tx<'_>, username: &[u8]) -> bool {
     true
 }
 
-pub fn delete_acl_for_entity_type(entity: &[u8]) -> Result<(), AclError> {
-    for username in engine::entity_ids(security::USER_ENTITY.as_bytes()) {
-        let id = get_acl_entity_id(&username, entity);
-        if engine::entity_exists(ACL_ENTITY.as_bytes(), &id) {
-            engine::delete_entity_by_id(ACL_ENTITY.as_bytes(), &id);
+pub fn delete_entities_with_acls(entity: &[u8]) -> bool {
+    try_delete_all_entities_with(entity, |tx| {
+        for username in entity_ids(security::USER_ENTITY.as_bytes()) {
+            let id = get_acl_entity_id(&username, entity);
+            if tx.exists(ACL_ENTITY.as_bytes(), &id) {
+                tx.delete(ACL_ENTITY.as_bytes(), &id);
+            }
         }
-    }
-
-    Ok(())
+    })
 }
 
 pub fn reset_acl_entity_to_default(entity: &[u8], username: &[u8]) -> Result<(), AclError> {

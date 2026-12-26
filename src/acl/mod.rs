@@ -10,7 +10,7 @@ pub use acl::{
 };
 pub use init::{
     ACL_ENTITY, Acl, AclError, Permission, Permissions, USERNAME_FIELD, acl_entity_schema,
-    default_permissions_for_role, delete_acl_for_entity_type, generate_acl_fo_allr_entities,
+    default_permissions_for_role, delete_entities_with_acls, generate_acl_fo_allr_entities,
     get_acl_entity_for_username, get_acl_entity_id, init_acl, init_acl_storage, new_permissions,
     reset_acl_entity_to_default, reset_selected_acl, string_to_permission,
     update_acl_entity_for_username, update_selected_acl,

@@ -130,6 +130,7 @@ mod together;
 mod transactions;
 mod type_creation;
 mod type_removal;
+mod type_rights;
 mod unknown_records;
 mod unlisted_entities;
 mod unreadable_accounts;

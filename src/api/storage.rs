@@ -841,6 +841,37 @@ pub fn write_entity_bytes_as(
     Vec::new()
 }
 
+pub(crate) fn write_missing_entities(
+    entity: &[u8],
+    ids: &[Vec<u8>],
+    document: impl Fn(usize) -> (Map, ByteFields),
+) -> (Vec<(usize, Vec<ValidationError>)>, bool) {
+    let mut refused = Vec::new();
+    let result = update(|tx| {
+        refused.clear();
+        let mut schemas = Schemas::new();
+        for (at, id) in ids.iter().enumerate() {
+            if tx.exists(entity, id) {
+                continue;
+            }
+            let (mut data, fields) = document(at);
+            fields.apply(&mut data);
+            let errors =
+                write_entity_tx_as(tx, &mut schemas, entity, &mut data, true, &fields, None);
+            if !errors.is_empty() {
+                refused.push((at, errors));
+            }
+        }
+        save_schemas(tx, &mut schemas);
+
+        Ok(())
+    });
+    let stored = result.is_ok();
+    log_write_error("write", entity, result);
+
+    (refused, stored)
+}
+
 fn validate_write(
     tx: &mut Tx<'_>,
     schemas: &mut Schemas,
@@ -1346,9 +1377,17 @@ pub fn delete_all_entities(entity: &[u8]) {
 }
 
 pub fn try_delete_all_entities(entity: &[u8]) -> bool {
+    try_delete_all_entities_with(entity, |_| {})
+}
+
+pub(crate) fn try_delete_all_entities_with(
+    entity: &[u8],
+    mut also: impl FnMut(&mut Tx<'_>),
+) -> bool {
     let mut damaged = None;
     let result = update(|tx| {
         damaged = delete_all_entities_tx(tx, entity)?;
+        also(tx);
         Ok(())
     });
     let deleted = result.is_ok();
