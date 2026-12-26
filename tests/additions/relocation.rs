@@ -901,3 +901,123 @@ fn an_index_that_ends_its_pass_during_the_relocation_is_not_read_under_the_lock(
     check_all("after a restart", &e, &want);
     e.close().unwrap_or_else(|err| panic!("{err}"));
 }
+
+fn cold_full_segment(
+    tmp: &TempDir,
+    fs: &LoadFs,
+    docs: usize,
+) -> (Options, BTreeMap<usize, Option<String>>) {
+    let opts = options(tmp.path(), Arc::new(fs.clone()), 1 << 20);
+    let e = open(&building(&opts), fs);
+    e.ensure_index(b"a", &IndexSpec::new(INDEX_SORT, "v"));
+    let mut want = BTreeMap::new();
+    for round in 0..4 {
+        let v = format!("r{round}");
+        put_all(&e, docs, &v);
+        e.checkpoint().unwrap_or_else(|err| panic!("{err}"));
+        for i in 0..docs {
+            want.insert(i, Some(format!("{v}-{i}")));
+        }
+    }
+    e.close().unwrap_or_else(|err| panic!("{err}"));
+    (opts, want)
+}
+
+fn overwrite(e: &Engine, want: &mut BTreeMap<usize, Option<String>>, i: usize, v: &str) {
+    let key = id(i);
+    let value = format!("{v}-{i}");
+    e.update(|tx| tx.put(b"a", key.as_bytes(), &doc(&key, &value)))
+        .unwrap_or_else(|err| panic!("{err}"));
+    want.insert(i, Some(value));
+}
+
+fn page_bytes(dir: &Path) -> u64 {
+    std::fs::read_dir(dir.join(PAGES_FOLDER))
+        .unwrap_or_else(|err| panic!("{err}"))
+        .filter_map(|e| e.ok()?.metadata().ok())
+        .map(|m| m.len())
+        .sum()
+}
+
+#[test]
+fn listed_pages_are_moved_in_slices_while_writes_go_on() {
+    let _g = crate::serial();
+    let tmp = TempDir::new();
+    let crash = TempDir::new();
+    let fs = LoadFs::default();
+    let (opts, mut want) = cold_full_segment(&tmp, &fs, 24_000);
+
+    let e = open(&opts, &fs);
+    let before = page_segments(tmp.path());
+    let mut written = Vec::new();
+    let mut at_crash = BTreeMap::new();
+    for round in 0..4 {
+        let writes = e.page_stats().writes;
+        for i in [round, 8_000 + round, 16_000 + round] {
+            overwrite(&e, &mut want, i, &format!("w{round}"));
+        }
+        e.checkpoint().unwrap_or_else(|err| panic!("{err}"));
+        written.push(e.page_stats().writes - writes);
+        if round == 2 {
+            crate::repair_pages::copy_folder(tmp.path(), crash.path());
+            at_crash = want.clone();
+        }
+    }
+    assert!(
+        written[2] >= 150 && written[3] >= 150,
+        "the listed pages were not moved after a checkpoint: {written:?}"
+    );
+    check_all("between two slices", &e, &want);
+    e.compact_pages().unwrap_or_else(|err| panic!("{err}"));
+    assert!(
+        before
+            .difference(&page_segments(tmp.path()))
+            .next()
+            .is_some(),
+        "no page segment was cleaned"
+    );
+    check_all("after cleaning", &e, &want);
+    e.close().unwrap_or_else(|err| panic!("{err}"));
+
+    let e = open(&opts, &fs);
+    check_all("after a restart", &e, &want);
+    e.close().unwrap_or_else(|err| panic!("{err}"));
+
+    let e = open(
+        &Options {
+            folder: crash.path().to_path_buf(),
+            ..opts.clone()
+        },
+        &fs,
+    );
+    check_all("after a stop between two slices", &e, &at_crash);
+    e.compact_pages().unwrap_or_else(|err| panic!("{err}"));
+    check_all("after cleaning the stopped folder", &e, &at_crash);
+    e.close().unwrap_or_else(|err| panic!("{err}"));
+}
+
+#[test]
+fn page_segments_stay_bounded_under_continuous_overwrites() {
+    let _g = crate::serial();
+    let tmp = TempDir::new();
+    let fs = LoadFs::default();
+    let (opts, mut want) = cold_full_segment(&tmp, &fs, 6_000);
+
+    let e = open(&opts, &fs);
+    for round in 0..200 {
+        for k in 0..100 {
+            overwrite(&e, &mut want, (round * 100 + k) * 4_999 % 6_000, "w");
+        }
+        e.checkpoint().unwrap_or_else(|err| panic!("{err}"));
+    }
+    let under_load = page_bytes(tmp.path());
+    check_all("under load", &e, &want);
+    e.compact_pages().unwrap_or_else(|err| panic!("{err}"));
+    let compacted = page_bytes(tmp.path());
+    assert!(
+        under_load <= 3 * compacted + (8 << 20),
+        "pages took {under_load} bytes under load for {compacted} once cleaned"
+    );
+    check_all("after cleaning", &e, &want);
+    e.close().unwrap_or_else(|err| panic!("{err}"));
+}

@@ -1,10 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error as StdError;
 use std::fmt;
 use std::io::Read;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use crate::durable::{self, Fs, FsError, KvRecord, Manifests, filepath, split_page_id};
@@ -175,6 +175,8 @@ pub(crate) struct CkptState {
     pub(crate) previous: Option<Arc<Manifest>>,
     pub(crate) page_removal: Vec<u32>,
     pub(crate) last_page_walk: Option<Instant>,
+    moving: VecDeque<Moving>,
+    unbudgeted: bool,
 }
 
 impl CkptState {
@@ -185,6 +187,8 @@ impl CkptState {
             previous: None,
             page_removal: Vec::new(),
             last_page_walk: None,
+            moving: VecDeque::new(),
+            unbudgeted: false,
         }
     }
 }
@@ -1214,6 +1218,7 @@ impl Engine {
             types,
             ..Manifest::default()
         };
+        let writes_before = self.pages.stats().writes;
         for snap in &snaps {
             let mut trees: Vec<Tree> = vec![snap.r.slots.clone(), snap.r.ids.clone()];
             let mut me = ManifestEntity {
@@ -1304,6 +1309,8 @@ impl Engine {
         if let Some(err) = sync_err {
             return Err(errors::wrap("cannot sync the pages: ", Box::new(err)));
         }
+
+        let written = (self.pages.stats().writes - writes_before).max(0) as usize;
 
         let mut live: BTreeMap<u32, i64> = doc_live.clone();
         let mut weight: BTreeMap<u32, i64> = doc_live.clone();
@@ -1396,7 +1403,7 @@ impl Engine {
         }
         let mut cleaning = Cleaning::default();
         self.guarded("page cleaning", || {
-            cleaning = self.clean_pages(&snaps, current, &mut ck);
+            cleaning = self.clean_pages(&snaps, current, written, &mut ck);
         });
         let relocated = cleaning.relocated;
         let clean_ms = log::since(step);
@@ -1472,7 +1479,7 @@ impl Engine {
 
     pub(crate) fn reclaim_round(&self) -> Result<(), BoxError> {
         *self.last_reclaim.lock() = Some(Instant::now());
-        self.ckpt.lock().last_page_walk = None;
+        self.walk_pages_without_budget();
 
         let left = self.reclaim.fetch_sub(1, Ordering::SeqCst) - 1;
         self.pages.rotate()?;
@@ -1489,12 +1496,18 @@ impl Engine {
     pub fn compact_pages(&self) -> Result<usize, BoxError> {
         let before = self.pages.segment_sizes().len();
         for _ in 0..COMPACT_PAGES_ROUNDS {
-            self.ckpt.lock().last_page_walk = None;
+            self.walk_pages_without_budget();
 
             self.checkpoint_with(true)?;
         }
 
         Ok(before.saturating_sub(self.pages.segment_sizes().len()))
+    }
+
+    fn walk_pages_without_budget(&self) {
+        let mut ck = self.ckpt.lock();
+        ck.last_page_walk = None;
+        ck.unbudgeted = true;
     }
 
     pub fn page_stats(&self) -> durable::PageStats {
@@ -1505,18 +1518,27 @@ impl Engine {
         &self,
         snaps: &[EntitySnapshot],
         current: u32,
+        written: usize,
         ck: &mut MutexGuard<'_, CkptState>,
     ) -> Cleaning {
         let mut cleaning = Cleaning::default();
-        if ck.page_removal.is_empty()
+        let budget = if std::mem::take(&mut ck.unbudgeted) {
+            usize::MAX
+        } else {
+            (written / 3).max(RELOCATE_BATCH)
+        };
+        let listed = !ck.moving.is_empty();
+        if (listed || ck.page_removal.is_empty())
             && ck
                 .last_page_walk
                 .is_some_and(|t| t.elapsed() < PAGE_WALK_EVERY)
         {
+            self.relocate_pages(&mut ck.moving, budget, &mut cleaning);
             return cleaning;
         }
         let start = Instant::now();
         ck.last_page_walk = Some(Instant::now());
+        ck.moving.clear();
 
         let mut before: BTreeMap<u32, i64> = BTreeMap::new();
         if let Some(prev) = &ck.previous
@@ -1596,13 +1618,23 @@ impl Engine {
         }
 
         let set: BTreeSet<u32> = victims.into_iter().collect();
-        self.relocate_pages(&|id| set.contains(&split_page_id(id).0), &mut cleaning);
+        self.list_victims(
+            &|id| set.contains(&split_page_id(id).0),
+            &mut ck.moving,
+            &mut cleaning,
+        );
+        self.relocate_pages(&mut ck.moving, budget, &mut cleaning);
         cleaning
     }
 
-    fn relocate_pages(&self, victim: &dyn Fn(u64) -> bool, cleaning: &mut Cleaning) {
+    fn list_victims(
+        &self,
+        victim: &dyn Fn(u64) -> bool,
+        moving: &mut VecDeque<Moving>,
+        cleaning: &mut Cleaning,
+    ) {
+        let start = Instant::now();
         for ent in self.all_entities() {
-            let start = Instant::now();
             let cur = ent.root.load_full();
             let mut noted = EntityNotes {
                 slots: cur.slots.preload(victim),
@@ -1614,33 +1646,67 @@ impl Engine {
                     noted.indexes.insert(name.clone(), idx.tree.preload(victim));
                 }
             }
-            cleaning.preload_ms += log::since(start);
+            moving.push_back(Moving {
+                ent: Arc::downgrade(&ent),
+                noted,
+            });
+        }
+        cleaning.preload_ms += log::since(start);
+    }
+
+    fn relocate_pages(
+        &self,
+        moving: &mut VecDeque<Moving>,
+        budget: usize,
+        cleaning: &mut Cleaning,
+    ) {
+        let mut left = budget;
+        while left > 0 && !self.closed.load(Ordering::SeqCst) {
+            let Some(next) = moving.front_mut() else {
+                break;
+            };
+            let Some(ent) = next.ent.upgrade() else {
+                moving.pop_front();
+                continue;
+            };
 
             let start = Instant::now();
             let mut pins = Pins::default();
             let mut nodes = memory::current() == Level::Normal;
             if nodes {
-                self.pin_nodes(&ent, &noted, &mut pins);
+                self.pin_nodes(&ent, &next.noted, &mut pins);
             }
-            loop {
+            let exhausted = loop {
                 if nodes && memory::current() != Level::Normal {
                     pins.drop_nodes();
                     nodes = false;
                 }
-                let picked = self.pin_victims(&ent, &mut noted, &mut pins);
-                let (moved, locked) = self.relocate_batch(&ent, &noted, &pins);
+                let limit = left.min(RELOCATE_BATCH);
+                let picked = self.pin_victims(&ent, &mut next.noted, limit, &mut pins);
+                let (moved, locked) = self.relocate_batch(&ent, &next.noted, &pins);
                 cleaning.locked_ms += locked;
                 cleaning.locked_max_ms = cleaning.locked_max_ms.max(locked);
                 pins.clear_batch();
                 self.stats.relocation_batches.fetch_add(1, Ordering::SeqCst);
                 cleaning.relocated += moved;
-                if picked < RELOCATE_BATCH || self.closed.load(Ordering::SeqCst) {
-                    break;
+                left -= picked;
+                if picked < limit {
+                    break true;
                 }
-            }
+                if left == 0 || self.closed.load(Ordering::SeqCst) {
+                    break false;
+                }
+            };
             cleaning.locked_reads += pins.cold_reads();
             drop(pins);
             cleaning.copy_ms += log::since(start);
+            if exhausted {
+                moving.pop_front();
+            }
+        }
+
+        for rest in moving.iter_mut() {
+            rest.noted.carry();
         }
     }
 
@@ -1658,9 +1724,15 @@ impl Engine {
             .fetch_add(1, Ordering::SeqCst);
     }
 
-    fn pin_victims(&self, ent: &Arc<Entity>, noted: &mut EntityNotes, pins: &mut Pins) -> usize {
+    fn pin_victims(
+        &self,
+        ent: &Arc<Entity>,
+        noted: &mut EntityNotes,
+        limit: usize,
+        pins: &mut Pins,
+    ) -> usize {
         let cur = ent.root.load_full();
-        let mut left = RELOCATE_BATCH;
+        let mut left = limit;
         left -= cur.slots.pin_victims(&mut noted.slots, left, pins);
         left -= cur.ids.pin_victims(&mut noted.ids, left, pins);
         for (name, idx) in cur.indexes.iter() {
@@ -1672,7 +1744,7 @@ impl Engine {
             }
         }
 
-        RELOCATE_BATCH - left
+        limit - left
     }
 
     fn relocate_batch(&self, ent: &Arc<Entity>, noted: &EntityNotes, pins: &Pins) -> (usize, f64) {
@@ -1740,10 +1812,25 @@ impl Engine {
     }
 }
 
+struct Moving {
+    ent: Weak<Entity>,
+    noted: EntityNotes,
+}
+
 struct EntityNotes {
     slots: Noted,
     ids: Noted,
     indexes: BTreeMap<Vec<u8>, Noted>,
+}
+
+impl EntityNotes {
+    fn carry(&mut self) {
+        self.slots.carry();
+        self.ids.carry();
+        for n in self.indexes.values_mut() {
+            n.carry();
+        }
+    }
 }
 
 #[derive(Default)]

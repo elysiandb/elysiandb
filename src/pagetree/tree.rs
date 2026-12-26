@@ -55,6 +55,7 @@ pub struct Noted {
     nodes: Vec<Arc<Ref>>,
     victims: VecDeque<Marked>,
     batch: Vec<Marked>,
+    carried: bool,
 }
 
 struct Marked {
@@ -63,6 +64,11 @@ struct Marked {
 }
 
 impl Noted {
+    pub fn carry(&mut self) {
+        self.carried = true;
+        self.nodes = Vec::new();
+    }
+
     fn note(&mut self, r: &Arc<Ref>, path: &mut [(Arc<Ref>, bool)]) {
         for (a, added) in path.iter_mut().rev() {
             if *added {
@@ -1151,9 +1157,6 @@ impl Tree {
     ) {
         let id = r.id();
         if id != 0 && victim(id) {
-            if level == 1 {
-                drop(self.fetch(r));
-            }
             noted.note(r, path);
         }
         if level == 1 {
@@ -1195,11 +1198,39 @@ impl Tree {
                 };
                 pins.batch.insert(id, p);
             }
+            if noted.carried {
+                self.pin_route(&v.r, pins);
+            }
             noted.batch.push(v);
             n += 1;
         }
 
         n
+    }
+
+    fn pin_route(&self, victim: &Arc<Ref>, pins: &mut Pins) {
+        let Some(mut r) = self.root.clone() else {
+            return;
+        };
+        let Some(page) = pins.get(victim).filter(|p| !p.is_empty()) else {
+            return;
+        };
+        let key = page.min_key();
+
+        while r.id() != victim.id() || r.id() == 0 {
+            let p = match pins.get(&r) {
+                Some(p) => p,
+                None => self.fetch(&r).into_arc(),
+            };
+            let next = (!p.leaf).then(|| p.kids[p.child_index(key)].clone());
+            if r.id() != 0 {
+                pins.batch.insert(r.id(), p);
+            }
+            let Some(next) = next else {
+                return;
+            };
+            r = next;
+        }
     }
 
     fn fetch_pinned(&self, r: &Arc<Ref>, pins: &Pins) -> PageRef {
@@ -1305,12 +1336,13 @@ impl Tree {
                 id: v.r.id(),
                 key,
                 path: &v.path,
+                carried: noted.carried,
             });
         }
         targets.sort_by(|a, b| compare_keys(&a.key, &b.key));
         let targets: Vec<(usize, &Target<'_>)> = targets
             .iter()
-            .filter(|t| leads(root, t))
+            .filter(|t| t.carried || leads(root, t))
             .map(|t| (0, t))
             .collect();
         if targets.is_empty() {
@@ -1391,6 +1423,7 @@ struct Target<'a> {
     id: u64,
     key: Vec<u8>,
     path: &'a [u64],
+    carried: bool,
 }
 
 fn leads(kid: &Arc<Ref>, t: &Target<'_>) -> bool {
@@ -1404,10 +1437,13 @@ fn route(p: &Page, t: &Target<'_>) -> Option<usize> {
         return Some(i);
     }
 
-    p.kids.iter().position(|k| {
-        let id = k.id();
-        id != 0 && (id == t.id || t.path.contains(&id))
-    })
+    p.kids
+        .iter()
+        .position(|k| {
+            let id = k.id();
+            id != 0 && (id == t.id || t.path.contains(&id))
+        })
+        .or_else(|| t.carried.then_some(i))
 }
 
 fn for_each_dirty(r: &Arc<Ref>, f: &mut DirtyVisit<'_>) -> Result<(), BoxError> {
