@@ -25,8 +25,8 @@ const OPTIMISTIC_ATTEMPTS: usize = 8;
 const SEQ_RESERVE: u64 = 1 << 16;
 const MAX_SEQ: u64 = u32::MAX as u64 - SEQ_RESERVE;
 pub const FAILED_WRITE_WAIT: Duration = Duration::from_secs(2);
-const RETRY_FIRST: Duration = Duration::from_millis(20);
-const RETRY_MAX: Duration = Duration::from_secs(1);
+pub(super) const RETRY_FIRST: Duration = Duration::from_millis(20);
+pub(super) const RETRY_MAX: Duration = Duration::from_secs(1);
 
 struct TxOp {
     kind: Kind,
@@ -249,7 +249,10 @@ impl Engine {
         if until.is_some() {
             self.stats.braked_writes.fetch_add(1, Ordering::SeqCst);
         }
-        self.wait_durable(ticket)?;
+        if self.put_off(ticket, until) {
+            return Ok(());
+        }
+        self.wait_here(ticket)?;
         if let Some(until) = until {
             self.bell.wait_until(until);
         }
@@ -308,10 +311,14 @@ impl Engine {
     }
 
     pub(crate) fn wait_durable(&self, ticket: &Ticket) -> Result<(), BoxError> {
-        let Err(mut err) = ticket.wait() else {
+        if self.put_off(ticket, None) {
             return Ok(());
-        };
+        }
 
+        self.wait_here(ticket)
+    }
+
+    pub(super) fn log_write_failure(&self, err: &BoxError) {
         let occupied = matches!(
             errors::find::<journal::Error>(err.as_ref()),
             Some(journal::Error::SegmentHoldsData { .. })
@@ -321,10 +328,18 @@ impl Engine {
             if ok {
                 ENGINE_LOG.error(
                     "log write failed, writes are refused until the disk accepts them",
-                    &log::with_suppressed(crate::kv!["err" => log::display(&err)], suppressed),
+                    &log::with_suppressed(crate::kv!["err" => log::display(err)], suppressed),
                 );
             }
         }
+    }
+
+    pub(super) fn wait_here(&self, ticket: &Ticket) -> Result<(), BoxError> {
+        let Err(mut err) = ticket.wait() else {
+            return Ok(());
+        };
+
+        self.log_write_failure(&err);
 
         let mut delay = RETRY_FIRST;
         let deadline = Instant::now() + FAILED_WRITE_WAIT;

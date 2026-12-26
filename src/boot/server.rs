@@ -24,6 +24,7 @@ use crate::transport::http::api as http_api;
 use crate::transport::http::observe;
 
 use super::init::config;
+use super::later_write::{PendingWrite, later_route};
 use super::restore_guard::refuse_during_restore;
 use super::tcp::{AddrError, go_addr, resolve_tcp_addr};
 
@@ -90,7 +91,18 @@ pub fn refuse_writes_without_disk(next: Handler) -> Handler {
         let refused = || engine.as_ref().map_or(0, |e| e.refused_writes());
         let before = refused();
         api::take_write_failure();
-        next(ctx);
+        let route =
+            later_route(ctx.method(), ctx.uri().path_original()).filter(|_| ctx.may_answer_later());
+        match (route, &engine) {
+            (Some(route), Some(engine)) => {
+                let ((), write) = ariane::collect(engine.clone(), || next(ctx));
+                if let Some(write) = write {
+                    observe::defer(ctx);
+                    ctx.answer_later(Box::new(PendingWrite { write, route }));
+                }
+            }
+            _ => next(ctx),
+        }
 
         let failure = api::take_write_failure();
         if ctx.hijacked() {
@@ -147,7 +159,7 @@ pub fn refusal_for(
     refusal
 }
 
-fn send_write_failure(ctx: &mut RequestCtx, failure: WriteFailure) {
+pub(super) fn send_write_failure(ctx: &mut RequestCtx, failure: WriteFailure) {
     let (status, message) = match failure {
         WriteFailure::Closed => (STATUS_SERVICE_UNAVAILABLE, "server shutting down"),
         WriteFailure::EntityFull => (
@@ -174,7 +186,7 @@ fn send_write_failure(ctx: &mut RequestCtx, failure: WriteFailure) {
     observe::set_rejected(ctx, message);
 }
 
-fn send_refused_write(ctx: &mut RequestCtx, err: ariane::Error) {
+pub(super) fn send_refused_write(ctx: &mut RequestCtx, err: ariane::Error) {
     let status = if err == ariane::ERR_DISK_FULL {
         STATUS_INSUFFICIENT_STORAGE
     } else {
@@ -227,6 +239,22 @@ fn reserved_route(h: &RequestHeader) -> bool {
     path == b"/health" || path == b"/ready"
 }
 
+fn write_route(h: &RequestHeader) -> bool {
+    if h.is_get() || h.is_head() || h.is_options() {
+        return false;
+    }
+    let uri = h.request_uri();
+    let path = match uri.iter().position(|&c| c == b'?') {
+        Some(i) => &uri[..i],
+        None => uri,
+    };
+    let reads = matches!(
+        path,
+        b"/api/query" | b"/api/security/login" | b"/api/security/logout" | b"/api/restore"
+    ) || path.starts_with(b"/api/tx/") && !path.ends_with(b"/commit");
+    !reads && (path.starts_with(b"/api/") || path.starts_with(b"/kv/"))
+}
+
 pub fn new_http_server() -> Server {
     let cfg = config();
 
@@ -235,6 +263,7 @@ pub fn new_http_server() -> Server {
     )));
     sc.header_received = Some(http_api::streaming_routes);
     sc.reserved = Some(reserved_route);
+    sc.writes = Some(write_route);
     sc.admission = Some(Admission {
         classify: http_api::admission_route,
         permits: http_api::admission_permits,

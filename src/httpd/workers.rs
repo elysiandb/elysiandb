@@ -50,6 +50,15 @@ struct Waiting {
     http: bool,
 }
 
+type Late = Option<(Instant, usize)>;
+
+fn first_with_limit(queue: &VecDeque<Waiting>) -> Late {
+    queue
+        .iter()
+        .enumerate()
+        .find_map(|(i, w)| w.expires.map(|at| (at, i)))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Overload {
     pub(crate) queued: usize,
@@ -128,6 +137,33 @@ struct State {
     idle_reserve: usize,
     closed: bool,
     shedding: Shedding,
+    writes: VecDeque<Waiting>,
+    write_shedding: Shedding,
+    writing: usize,
+    write_limit: usize,
+    write_turn: bool,
+}
+
+impl State {
+    fn may_write(&self) -> bool {
+        self.writing < self.write_limit && !self.writes.is_empty()
+    }
+
+    fn take(&mut self, write: bool, at: Option<usize>, now: Instant) -> Option<Waiting> {
+        let (queue, shedding) = if write {
+            (&mut self.writes, &mut self.write_shedding)
+        } else {
+            (&mut self.ordinary, &mut self.shedding)
+        };
+        let waiting = match at {
+            Some(at) => queue.remove(at),
+            None => queue.pop_front(),
+        }?;
+        if waiting.http {
+            shedding.left(now);
+        }
+        Some(waiting)
+    }
 }
 
 struct Shared {
@@ -193,6 +229,11 @@ impl Pool {
                 idle_reserve: 0,
                 closed: false,
                 shedding: Shedding::default(),
+                writes: VecDeque::new(),
+                write_shedding: Shedding::default(),
+                writing: 0,
+                write_limit: (workers / 2).max(1),
+                write_turn: false,
             }),
             wake: (0..workers).map(|_| Condvar::new()).collect(),
             watch: Condvar::new(),
@@ -244,7 +285,7 @@ impl Pool {
     pub(crate) fn view(&self) -> PoolView {
         let st = self.shared.state.lock();
         PoolView {
-            ordinary_queue: st.ordinary.len(),
+            ordinary_queue: st.ordinary.len() + st.writes.len(),
             reserved_queue: st.reserved.len(),
             busy: self
                 .threads
@@ -272,21 +313,43 @@ impl Pool {
             }
             return;
         }
-        self.push_ordinary(
+        self.push(
             st,
             Waiting {
                 job,
                 expires,
                 http: false,
             },
+            false,
         );
     }
 
-    fn push_ordinary(&self, mut st: MutexGuard<'_, State>, waiting: Waiting) {
+    pub(crate) fn submit_write(&self, job: Job, expires: Option<Instant>) {
+        let st = self.shared.state.lock();
+        self.push(
+            st,
+            Waiting {
+                job,
+                expires,
+                http: false,
+            },
+            true,
+        );
+    }
+
+    fn push(&self, mut st: MutexGuard<'_, State>, waiting: Waiting, write: bool) {
         let expires = waiting.expires;
-        st.ordinary.push_back(waiting);
-        let watch = expires.is_some() && st.ordinary.len() > st.idle.len() && st.idle_reserve > 0;
-        let worker = st.idle.pop();
+        let served = !write || st.writing < st.write_limit;
+        let queue = if write {
+            &mut st.writes
+        } else {
+            &mut st.ordinary
+        };
+        queue.push_back(waiting);
+        let queued = queue.len();
+        let blocked = write && st.writing + queued > st.write_limit;
+        let watch = expires.is_some() && (blocked || queued > st.idle.len()) && st.idle_reserve > 0;
+        let worker = if served { st.idle.pop() } else { None };
         drop(st);
         if let Some(i) = worker {
             self.shared.wake[i].notify_one();
@@ -303,24 +366,50 @@ impl Pool {
         expires: Option<Instant>,
         wrap: impl FnOnce(T) -> Job,
     ) -> Result<(), (T, Option<Overload>)> {
+        self.submit_bounded(item, at, expires, wrap, false)
+    }
+
+    pub(crate) fn submit_http_write<T>(
+        &self,
+        item: T,
+        at: Instant,
+        expires: Option<Instant>,
+        wrap: impl FnOnce(T) -> Job,
+    ) -> Result<(), (T, Option<Overload>)> {
+        self.submit_bounded(item, at, expires, wrap, true)
+    }
+
+    fn submit_bounded<T>(
+        &self,
+        item: T,
+        at: Instant,
+        expires: Option<Instant>,
+        wrap: impl FnOnce(T) -> Job,
+        write: bool,
+    ) -> Result<(), (T, Option<Overload>)> {
         let mut st = self.shared.state.lock();
-        let fresh = st.shedding.assess(at, expires.is_some());
-        let full = st.shedding.arrivals.len()
-            >= self.ordinary.max(1).saturating_mul(HTTP_QUEUE_PER_WORKER)
-            && st.shedding.oldest_wait(at) > SHED_FULL_AFTER;
-        if st.shedding.active || full {
-            let fresh = st.shedding.refused(at) || fresh;
-            let overload = fresh.then(|| st.shedding.overload(at));
+        let most = self.ordinary.max(1).saturating_mul(HTTP_QUEUE_PER_WORKER);
+        let shedding = if write {
+            &mut st.write_shedding
+        } else {
+            &mut st.shedding
+        };
+        let fresh = shedding.assess(at, expires.is_some());
+        let full = shedding.arrivals.len() >= most && shedding.oldest_wait(at) > SHED_FULL_AFTER;
+        if shedding.active || full {
+            let fresh = shedding.refused(at) || fresh;
+            let overload = fresh.then(|| shedding.overload(at));
             return Err((item, overload));
         }
-        st.shedding.arrivals.push_back(at);
-        self.push_ordinary(
+        shedding.arrivals.push_back(at);
+        self.push(
             st,
             Waiting {
                 job: wrap(item),
                 expires,
                 http: true,
             },
+            write,
         );
         Ok(())
     }
@@ -354,20 +443,38 @@ fn spawn(name: &'static str, stack_size: usize, shared: &Arc<Shared>, slot: Opti
 }
 
 fn run(shared: &Shared, slot: Option<usize>) {
+    let mut wrote = false;
     loop {
         let mut st = shared.state.lock();
+        if std::mem::take(&mut wrote) {
+            st.writing -= 1;
+        }
         let (job, expired) = loop {
             if st.closed {
                 return;
             }
             if let Some(job) = st.reserved.pop_front() {
+                if slot.is_some()
+                    && st.may_write()
+                    && let Some(other) = st.idle.pop()
+                {
+                    shared.wake[other].notify_one();
+                }
                 break (job, false);
             }
             if let Some(i) = slot {
-                if let Some(w) = st.ordinary.pop_front() {
-                    let now = Instant::now();
-                    if w.http {
-                        st.shedding.left(now);
+                let write = st.may_write() && (st.write_turn || st.ordinary.is_empty());
+                let now = Instant::now();
+                if let Some(w) = st.take(write, None, now) {
+                    st.write_turn = !write;
+                    if write {
+                        st.writing += 1;
+                        wrote = true;
+                    }
+                    if (!st.ordinary.is_empty() || st.may_write())
+                        && let Some(other) = st.idle.pop()
+                    {
+                        shared.wake[other].notify_one();
                     }
                     let expired = w.expires.is_some_and(|at| at <= now);
                     break (w.job, expired);
@@ -380,18 +487,26 @@ fn run(shared: &Shared, slot: Option<usize>) {
                 continue;
             }
             let now = Instant::now();
-            let due = st.ordinary.front().and_then(|w| w.expires);
-            if due.is_some_and(|at| at <= now)
-                && let Some(w) = st.ordinary.pop_front()
+            let (write, late) = match (first_with_limit(&st.ordinary), first_with_limit(&st.writes))
             {
-                if w.http {
-                    st.shedding.left(now);
-                }
+                (Some(ordinary), Some(write)) if write.0 < ordinary.0 => (true, Some(write)),
+                (None, Some(write)) => (true, Some(write)),
+                (ordinary, _) => (false, ordinary),
+            };
+            if let Some((at, position)) = late
+                && at <= now
+                && let Some(w) = st.take(write, Some(position), now)
+            {
                 break (w.job, true);
             }
             st.idle_reserve += 1;
-            st = match due {
-                Some(at) => shared.watch.wait_timeout(st, at - now).0,
+            st = match late {
+                Some((at, _)) => {
+                    shared
+                        .watch
+                        .wait_timeout(st, at.saturating_duration_since(now))
+                        .0
+                }
                 None => shared.watch.wait(st),
             };
             st.idle_reserve -= 1;
@@ -531,6 +646,195 @@ mod shedding_tests {
             Err(None)
         );
         drain(&pool, &release);
+    }
+
+    #[test]
+    fn test_a_late_task_behind_one_without_a_limit_is_still_expired() {
+        let pool = Pool::new("test-worker", 1 << 20, 1, 1);
+        let release = block(&pool);
+        let (done, ran) = mpsc::channel::<(&str, bool)>();
+        let first = done.clone();
+        pool.submit(
+            Box::new(move |turn| {
+                let _ = first.send(("unlimited", turn.expired));
+            }),
+            false,
+            None,
+        );
+        pool.submit(
+            Box::new(move |turn| {
+                let _ = done.send(("limited", turn.expired));
+            }),
+            false,
+            Some(Instant::now() + 20 * MS),
+        );
+        let patience = Duration::from_secs(20);
+        assert_eq!(ran.recv_timeout(patience), Ok(("limited", true)));
+        release.send(()).expect("release the worker");
+        assert_eq!(ran.recv_timeout(patience), Ok(("unlimited", false)));
+    }
+
+    fn block_write(pool: &Pool) -> mpsc::Sender<()> {
+        let (release, wait) = mpsc::channel::<()>();
+        let (started, running) = mpsc::channel::<()>();
+        pool.submit_write(
+            Box::new(move |_| {
+                let _ = started.send(());
+                let _ = wait.recv();
+            }),
+            None,
+        );
+        running.recv().expect("the write runs");
+        release
+    }
+
+    #[test]
+    fn test_writes_hold_at_most_half_the_workers_and_the_rest_is_served() {
+        let pool = Pool::new("test-worker", 1 << 20, 4, 0);
+        let first = block_write(&pool);
+        let second = block_write(&pool);
+        let (done, ran) = mpsc::channel::<&str>();
+        let third = done.clone();
+        pool.submit_write(
+            Box::new(move |_| {
+                let _ = third.send("write");
+            }),
+            None,
+        );
+        pool.submit(
+            Box::new(move |_| {
+                let _ = done.send("read");
+            }),
+            false,
+            None,
+        );
+        let patience = Duration::from_secs(20);
+        assert_eq!(ran.recv_timeout(patience), Ok("read"));
+        assert!(ran.recv_timeout(50 * MS).is_err(), "a third write ran");
+        first.send(()).expect("release the first write");
+        assert_eq!(ran.recv_timeout(patience), Ok("write"));
+        second.send(()).expect("release the second write");
+    }
+
+    #[test]
+    fn test_a_write_waiting_past_its_time_for_a_place_is_expired() {
+        let pool = Pool::new("test-worker", 1 << 20, 2, 1);
+        let holding = block_write(&pool);
+        let (done, ran) = mpsc::channel::<bool>();
+        pool.submit_write(
+            Box::new(move |turn| {
+                let _ = done.send(turn.expired);
+            }),
+            Some(Instant::now() + 20 * MS),
+        );
+        assert_eq!(ran.recv_timeout(Duration::from_secs(20)), Ok(true));
+        holding.send(()).expect("release the write");
+    }
+
+    #[test]
+    fn test_a_write_that_panics_gives_its_place_back() {
+        let pool = Pool::new("test-worker", 1 << 20, 2, 0);
+        pool.submit_write(Box::new(|_| panic!("a write that stops")), None);
+        let (done, ran) = mpsc::channel::<()>();
+        pool.submit_write(
+            Box::new(move |_| {
+                let _ = done.send(());
+            }),
+            None,
+        );
+        assert_eq!(ran.recv_timeout(Duration::from_secs(20)), Ok(()));
+    }
+
+    #[test]
+    fn test_no_queued_job_is_left_behind_while_workers_are_free() {
+        let pool = Pool::new("test-worker", 1 << 20, 4, 1);
+        let (done, ran) = mpsc::channel::<()>();
+        let jobs = 2000;
+        std::thread::scope(|scope| {
+            for thread in 0..4 {
+                let done = done.clone();
+                let pool = &pool;
+                scope.spawn(move || {
+                    for job in 0..jobs / 4 {
+                        let done = done.clone();
+                        let run: Job = Box::new(move |_| {
+                            let _ = done.send(());
+                        });
+                        if (thread + job) % 3 == 0 {
+                            pool.submit(run, false, None);
+                        } else {
+                            pool.submit_write(run, None);
+                        }
+                        if job % 16 == 0 {
+                            std::thread::yield_now();
+                        }
+                    }
+                });
+            }
+        });
+        for job in 0..jobs {
+            assert_eq!(
+                ran.recv_timeout(Duration::from_secs(20)),
+                Ok(()),
+                "job {job} was left in a queue"
+            );
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while pool.view() != PoolView::default() {
+            assert!(Instant::now() < deadline, "the workers come back to rest");
+            std::thread::sleep(MS);
+        }
+    }
+
+    #[test]
+    fn test_the_reserve_serves_while_writes_and_other_jobs_hold_the_workers() {
+        let pool = Pool::new("test-worker", 1 << 20, 2, 1);
+        let write = block_write(&pool);
+        let other = block(&pool);
+        let (done, ran) = mpsc::channel::<&str>();
+        let health = done.clone();
+        pool.submit(
+            Box::new(move |turn| {
+                let _ = health.send(if turn.reserve { "health" } else { "busy" });
+            }),
+            true,
+            None,
+        );
+        let patience = Duration::from_secs(20);
+        assert_eq!(ran.recv_timeout(patience), Ok("health"));
+        pool.submit_write(
+            Box::new(move |turn| {
+                let _ = done.send(if turn.expired { "expired" } else { "run" });
+            }),
+            Some(Instant::now() + 20 * MS),
+        );
+        assert_eq!(ran.recv_timeout(patience), Ok("expired"));
+        write.send(()).expect("release the write");
+        other.send(()).expect("release the other job");
+    }
+
+    #[test]
+    fn test_a_write_queued_behind_one_not_yet_taken_still_expires() {
+        let pool = Pool::new("test-worker", 1 << 20, 4, 1);
+        let holding = block_write(&pool);
+        let (release, wait) = mpsc::channel::<()>();
+        let patience = Duration::from_secs(20);
+        pool.submit_write(
+            Box::new(move |_| {
+                let _ = wait.recv();
+            }),
+            Some(Instant::now() + patience),
+        );
+        let (done, ran) = mpsc::channel::<bool>();
+        pool.submit_write(
+            Box::new(move |turn| {
+                let _ = done.send(turn.expired);
+            }),
+            Some(Instant::now() + 20 * MS),
+        );
+        assert_eq!(ran.recv_timeout(patience), Ok(true));
+        release.send(()).expect("release the second write");
+        holding.send(()).expect("release the first write");
     }
 
     #[test]
