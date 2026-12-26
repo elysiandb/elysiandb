@@ -16,6 +16,7 @@ mod entity;
 mod indexkey;
 mod indexmeta;
 mod kv;
+mod later;
 mod migrate;
 mod names;
 mod pagecheck;
@@ -23,6 +24,7 @@ mod pagesync;
 mod pointintime;
 mod recount;
 mod release;
+mod rescue;
 mod trigram;
 mod tx;
 mod unreadable;
@@ -72,6 +74,7 @@ pub use indexkey::{
 pub use indexmeta::{IndexState, ORIGIN_ADVISOR, ORIGIN_HOOK, ORIGIN_QUERY, index_kind_name};
 pub(crate) use kv::has_expired;
 pub use kv::{KvFault, KvUnreadable, KvValue, UnreadableKeys, lower_key};
+pub(crate) use later::{Unsynced, collect, has_unsynced};
 pub use migrate::{LEGACY_FOLDER, MigrationReport};
 pub use pagecheck::{PageKind, PageRead};
 pub use pagesync::{
