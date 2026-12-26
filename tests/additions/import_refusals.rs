@@ -521,8 +521,8 @@ fn test_each_document_is_checked_against_what_earlier_ones_taught_its_schema() {
 
     assert_eq!(status, 400, "{reply}");
     let expected = [
-        ("b2", "pages"),
         ("b4", "name"),
+        ("b2", "pages"),
         ("b5", "year"),
         ("z2", "pages"),
     ];
