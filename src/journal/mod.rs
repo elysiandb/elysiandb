@@ -8,6 +8,7 @@ mod loss;
 pub mod readonly;
 pub mod record;
 pub mod skipped;
+mod watch;
 
 pub use check::{Document, Expected};
 pub use failure::{ReadFailure, read_failure};
@@ -34,3 +35,4 @@ pub use skipped::{
     SKIPPED_FILE, SkippedBatch, copy_name, lsn_range, read_batch_at, read_batch_file, read_skipped,
     skipped_path, write_skipped,
 };
+pub(crate) use watch::{Outbox, Verdict};

@@ -6,10 +6,12 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use elysiandb::api;
 use elysiandb::ariane::LOG_FOLDER;
 use elysiandb::boot;
 use elysiandb::configuration::{MAX_HTTP_WORKERS, MIN_HTTP_WORKERS, WorkerCount, load_config};
 use elysiandb::durable::{DirEntry, File, Fs, FsError, OpenFlags, OsFs};
+use elysiandb::gocompat::json::{Map, Value};
 use elysiandb::httpd::{RESERVE_WORKERS, worker_limit};
 use elysiandb::sync::{Condvar, Mutex};
 
@@ -405,28 +407,57 @@ fn test_a_read_passes_when_more_workers_than_waiting_writes_are_chosen() {
 }
 
 #[test]
-fn test_a_read_waits_for_a_worker_when_writes_hold_all_the_automatic_ones() {
+fn test_a_read_passes_when_writes_outnumber_the_automatic_workers() {
     let s = served(WorkerCount(0));
     assert!(worker_limit() < WRITES);
     let hold = Hold::new(&s.disk);
     let mut writes: Vec<TcpStream> = (0..WRITES).map(|id| post(&s, id)).collect();
-    wait_for("the writes did not fill the workers", || {
-        let view = s.running.server.path_view();
-        view.serving >= worker_limit() as i64 && view.queued + view.serving >= WRITES as i64
+    wait_for("the writes did not all wait for the disk", || {
+        s.running.server.parked_answers().0 == WRITES
     });
 
-    let mut read = s.running.get("/api/items/seed");
-    read.set_read_timeout(Some(Duration::from_secs(1)))
-        .expect("read timeout");
-    assert!(read.read(&mut [0]).is_err());
+    let got = answer(&mut s.running.get("/api/items/seed"));
+    assert!(got.starts_with("HTTP/1.1 200 OK"), "{got}");
+    assert!(writes.iter().all(unanswered));
 
     drop(hold);
-    read.set_read_timeout(Some(PATIENCE)).expect("read timeout");
-    let got = answer(&mut read);
-    assert!(got.starts_with("HTTP/1.1 200 OK"), "{got}");
     for write in &mut writes {
         let got = answer(write);
         assert!(got.starts_with("HTTP/1.1 200 OK"), "{got}");
+    }
+}
+
+#[test]
+fn test_a_read_passes_when_writes_that_keep_their_worker_hold_all_theirs() {
+    let s = served(WorkerCount(0));
+    for id in 0..WRITES {
+        let mut document = Map::from([("id".to_string(), Value::String("d".to_string()))]);
+        assert!(api::write_entity(format!("gone{id}").as_bytes(), &mut document).is_empty());
+    }
+    let hold = Hold::new(&s.disk);
+    let mut writes: Vec<TcpStream> = (0..WRITES)
+        .map(|id| {
+            s.running.send(
+                format!("DELETE /api/gone{id} HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+        })
+        .collect();
+    let most = worker_limit() as i64 / 2;
+    wait_for("the writes did not take their workers", || {
+        let view = s.running.server.path_view();
+        view.serving == most && view.queued + view.serving >= WRITES as i64
+    });
+    assert_eq!(s.running.server.parked_answers(), (0, 0));
+
+    let got = answer(&mut s.running.get("/api/items/seed"));
+    assert!(got.starts_with("HTTP/1.1 200 OK"), "{got}");
+    assert!(writes.iter().all(unanswered));
+
+    drop(hold);
+    for write in &mut writes {
+        let got = answer(write);
+        assert!(got.starts_with("HTTP/1.1 204"), "{got}");
     }
 }
 

@@ -19,6 +19,7 @@ pub(crate) struct ConnInner {
     nonblocking: AtomicBool,
     given: AtomicUsize,
     whole: AtomicBool,
+    pub(crate) writes: AtomicBool,
     remote: SocketAddr,
     local: SocketAddr,
 }
@@ -33,6 +34,7 @@ impl ConnInner {
             nonblocking: AtomicBool::new(false),
             given: AtomicUsize::new(0),
             whole: AtomicBool::new(false),
+            writes: AtomicBool::new(false),
             remote,
             local,
         }
