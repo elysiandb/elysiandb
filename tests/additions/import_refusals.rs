@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use elysiandb::api;
@@ -6,6 +7,7 @@ use elysiandb::configuration::Config;
 use elysiandb::globals;
 use elysiandb::gocompat::json::{self, Map, Value};
 use elysiandb::httpd::{Request, RequestCtx};
+use elysiandb::schema::SCHEMA_ENTITY;
 use elysiandb::storage;
 
 const BOOKS: &[u8] = b"books";
@@ -472,4 +474,92 @@ fn test_an_export_with_a_dead_link_is_imported_back() {
     assert_eq!(api::count_entities(AUTHORS), 1);
     assert_eq!(api::count_entities(BOOKS), 1);
     assert!(field(BOOKS, "b1", "author").is_some());
+}
+
+fn declare(entity: &[u8], name: &str, kind: &str) {
+    api::update_entity_schema(
+        entity,
+        &Map::from([(
+            name.to_string(),
+            Value::Object(Map::from([("type".to_string(), text(kind))])),
+        )]),
+    );
+}
+
+fn refused(reply: &str) -> Vec<(String, String)> {
+    let reply = json::unmarshal_value(reply.as_bytes()).expect("a JSON reply");
+    let Some(Value::Array(rejected)) = reply.get("rejected") else {
+        panic!("nothing is listed as rejected");
+    };
+
+    rejected
+        .iter()
+        .map(|r| {
+            let id = r.get("id").and_then(Value::as_str).unwrap_or_default();
+            let field = r
+                .get("errors")
+                .and_then(|errors| errors.index(0))
+                .and_then(|error| error.get("Field"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            (id.to_string(), field.to_string())
+        })
+        .collect()
+}
+
+#[test]
+fn test_each_document_is_checked_against_what_earlier_ones_taught_its_schema() {
+    let _setup = crate::hook::setup_with(open_config);
+    enable_schemas();
+    seed_all();
+    declare(BOOKS, "name", "string");
+    declare(ZINES, "name", "string");
+
+    let (status, reply) = import(
+        br#"{"books":[{"id":"b1","pages":3},{"id":"b2","pages":"three"},{"id":"b3","pages":4,"year":"old"},{"id":"b4","name":9},{"id":"b5","year":1}],"zines":[{"id":"z1","pages":"x"},{"id":"z2","pages":2},{"id":"z3","pages":"y"}]}"#,
+    );
+
+    assert_eq!(status, 400, "{reply}");
+    let expected = [
+        ("b2", "pages"),
+        ("b4", "name"),
+        ("b5", "year"),
+        ("z2", "pages"),
+    ];
+    assert_eq!(
+        refused(&reply),
+        expected.map(|(id, field)| (id.to_string(), field.to_string())),
+        "{reply}"
+    );
+    assert_untouched();
+}
+
+#[test]
+fn test_a_schema_listed_in_the_dump_replaces_the_stored_one_for_the_documents_after_it() {
+    let _setup = crate::hook::setup_with(open_config);
+    enable_schemas();
+    declare(BOOKS, "pages", "number");
+    let listed = api::get_entity_schema(BOOKS).expect("the schema to list");
+    declare(BOOKS, "name", "string");
+    let document = |id: &str, name: &str, value: Value| {
+        Map::from([("id".to_string(), text(id)), (name.to_string(), value)])
+    };
+    let dump = BTreeMap::from([
+        (SCHEMA_ENTITY.as_bytes().to_vec(), vec![listed]),
+        (
+            BOOKS.to_vec(),
+            vec![
+                document("b1", "pages", text("many")),
+                document("b2", "pages", Value::Number(2.0)),
+                document("b3", "name", Value::Number(5.0)),
+            ],
+        ),
+    ]);
+
+    let rejected: Vec<(i64, String)> = api::import_reference_rejections(&dump)
+        .into_iter()
+        .map(|r| (r.index, r.errors[0].field.clone()))
+        .collect();
+
+    assert_eq!(rejected, [(0, "pages".to_string())]);
 }
