@@ -123,6 +123,7 @@ mod stalled_clients;
 mod stopped_checkpoints;
 mod storage;
 mod stored_copies;
+mod stored_reads;
 mod streams;
 mod tcp_routing;
 mod together;

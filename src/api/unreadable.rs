@@ -137,6 +137,19 @@ fn reported(doc: &Doc, cause: &dyn fmt::Display) -> Unreadable {
     unreadable
 }
 
+type Found = (Doc, Arc<[u8]>);
+
+pub(crate) fn find_document(entity: &[u8], id: &[u8]) -> Result<Option<Found>, Unreadable> {
+    let Some(e) = db() else {
+        return Ok(None);
+    };
+    let Some(doc) = e.snapshot(entity).get(id) else {
+        return Ok(None);
+    };
+
+    Ok(stored_bytes(&doc)?.map(|bytes| (doc, bytes)))
+}
+
 pub(crate) fn stored_bytes(doc: &Doc) -> Result<Option<Arc<[u8]>>, Unreadable> {
     match doc.bytes() {
         Ok(bytes) if is_stored_null(&bytes) => Ok(None),
