@@ -176,6 +176,7 @@ pub(crate) struct CkptState {
     pub(crate) last_page_walk: Option<Instant>,
     moving: VecDeque<Moving>,
     walk_again: bool,
+    writes_at_clean: i64,
     unbudgeted: bool,
 }
 
@@ -188,6 +189,7 @@ impl CkptState {
             last_page_walk: None,
             moving: VecDeque::new(),
             walk_again: false,
+            writes_at_clean: 0,
             unbudgeted: false,
         }
     }
@@ -1218,7 +1220,6 @@ impl Engine {
             types,
             ..Manifest::default()
         };
-        let writes_before = self.pages.stats().writes;
         for snap in &snaps {
             let mut trees: Vec<Tree> = vec![snap.r.slots.clone(), snap.r.ids.clone()];
             let mut me = ManifestEntity {
@@ -1309,8 +1310,6 @@ impl Engine {
         if let Some(err) = sync_err {
             return Err(errors::wrap("cannot sync the pages: ", Box::new(err)));
         }
-
-        let written = (self.pages.stats().writes - writes_before).max(0) as usize;
 
         let mut live: BTreeMap<u32, i64> = doc_live.clone();
         let mut weight: BTreeMap<u32, i64> = doc_live.clone();
@@ -1403,7 +1402,7 @@ impl Engine {
         }
         let mut cleaning = Cleaning::default();
         self.guarded("page cleaning", || {
-            cleaning = self.clean_pages(&snaps, current, written, &mut ck);
+            cleaning = self.clean_pages(&snaps, current, &mut ck);
         });
         let relocated = cleaning.relocated;
         let clean_ms = log::since(step);
@@ -1479,7 +1478,11 @@ impl Engine {
 
     pub(crate) fn reclaim_round(&self) -> Result<(), BoxError> {
         *self.last_reclaim.lock() = Some(Instant::now());
-        self.walk_pages_without_budget();
+        if self.log_since_checkpoint() == 0 {
+            self.walk_pages_without_budget();
+        } else {
+            self.ckpt.lock().last_page_walk = None;
+        }
 
         let left = self.reclaim.fetch_sub(1, Ordering::SeqCst) - 1;
         self.pages.rotate()?;
@@ -1518,10 +1521,11 @@ impl Engine {
         &self,
         snaps: &[EntitySnapshot],
         current: u32,
-        written: usize,
         ck: &mut MutexGuard<'_, CkptState>,
     ) -> Cleaning {
         let mut cleaning = Cleaning::default();
+        let writes = self.pages.stats().writes;
+        let written = (writes - std::mem::replace(&mut ck.writes_at_clean, writes)).max(0) as usize;
         let budget = if std::mem::take(&mut ck.unbudgeted) {
             usize::MAX
         } else {
@@ -1533,6 +1537,9 @@ impl Engine {
                 .last_page_walk
                 .is_some_and(|t| t.elapsed() < PAGE_WALK_EVERY)
         {
+            for listed in ck.moving.iter_mut() {
+                listed.noted.carry();
+            }
             ck.walk_again |= self.relocate_pages(&mut ck.moving, budget, &mut cleaning);
             return cleaning;
         }
@@ -1703,10 +1710,6 @@ impl Engine {
             if exhausted {
                 moving.pop_front();
             }
-        }
-
-        for rest in moving.iter_mut() {
-            rest.noted.carry();
         }
 
         left < budget

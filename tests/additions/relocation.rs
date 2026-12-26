@@ -1006,16 +1006,33 @@ fn page_segments_stay_bounded_under_continuous_overwrites() {
     let _g = crate::serial();
     let tmp = TempDir::new();
     let fs = LoadFs::default();
-    let (opts, mut want) = cold_full_segment(&tmp, &fs, 6_000);
+    let (opts, mut want) = cold_full_segment(&tmp, &fs, 24_000);
 
     let e = open(&opts, &fs);
-    for round in 0..200 {
-        for k in 0..100 {
-            overwrite(&e, &mut want, (round * 100 + k) * 4_999 % 6_000, "w");
+    let before = page_segments(tmp.path());
+    for round in 0..150 {
+        let docs: Vec<usize> = (0..10).map(|k| (round * 37 + k * 2_399) % 24_000).collect();
+        e.update(|tx| {
+            for &i in &docs {
+                let key = id(i);
+                tx.put(b"a", key.as_bytes(), &doc(&key, &format!("w{round}-{i}")))?;
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|err| panic!("{err}"));
+        for &i in &docs {
+            want.insert(i, Some(format!("w{round}-{i}")));
         }
         e.checkpoint().unwrap_or_else(|err| panic!("{err}"));
     }
     let under_load = page_bytes(tmp.path());
+    assert!(
+        before
+            .difference(&page_segments(tmp.path()))
+            .next()
+            .is_some(),
+        "no page segment was cleaned under load"
+    );
     check_all("under load", &e, &want);
     e.compact_pages().unwrap_or_else(|err| panic!("{err}"));
     let compacted = page_bytes(tmp.path());
