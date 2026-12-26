@@ -356,6 +356,11 @@ impl Pool {
                 delay = (delay * 2).min(SPAWN_RETRY_MAX);
             }
         }
+        let limits = write_limits(ordinary.max(1));
+        {
+            let mut st = shared.state.lock();
+            (st.write_limit, st.long_limit) = limits;
+        }
         if threads < workers + reserve {
             POOL_LOG.warn(
                 "fewer workers started than requested",
@@ -1097,6 +1102,30 @@ mod shedding_tests {
         release.send(()).expect("release the second write");
         holding.send(()).expect("release the first write");
         also.send(()).expect("release the other write");
+    }
+
+    #[test]
+    fn test_the_write_limits_follow_the_workers_that_started() {
+        let mut started = 0;
+        let pool = Pool::start(16, 0, |shared, slot| {
+            started += 1;
+            started <= 4 && spawn("test-worker", 1 << 20, shared, slot)
+        });
+        let first = hold(&pool, Lane::LongWrite);
+        let second = hold(&pool, Lane::LongWrite);
+        let (done, ran) = mpsc::channel::<&str>();
+        pool.submit_write(report(&done, "long"), Lane::LongWrite, None);
+        let third = block_write(&pool);
+        pool.submit_write(report(&done, "write"), Lane::Write, None);
+        pool.submit(report(&done, "read"), false, None);
+        let patience = Duration::from_secs(20);
+        assert_eq!(ran.recv_timeout(patience), Ok("read"));
+        assert!(ran.recv_timeout(50 * MS).is_err(), "a fourth write ran");
+        third.send(()).expect("release the short write");
+        assert_eq!(ran.recv_timeout(patience), Ok("write"));
+        first.send(()).expect("release the first long write");
+        assert_eq!(ran.recv_timeout(patience), Ok("long"));
+        second.send(()).expect("release the second long write");
     }
 
     #[test]

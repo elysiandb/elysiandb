@@ -254,7 +254,9 @@ impl Engine {
             return Ok(());
         }
         self.wait_here(ticket)?;
-        later::note_stored();
+        if ticket.mode().is_some() {
+            later::note_stored();
+        }
         if let Some(until) = until {
             self.bell.wait_until(until);
         }
@@ -318,7 +320,9 @@ impl Engine {
         }
 
         self.wait_here(ticket)?;
-        later::note_stored();
+        if ticket.mode().is_some() {
+            later::note_stored();
+        }
 
         Ok(())
     }

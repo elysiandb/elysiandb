@@ -1012,6 +1012,65 @@ fn test_no_write_is_refused_with_many_writers_on_a_held_disk() {
     }
 }
 
+const MIGRATION: &str = r#"[{"set":{"moved":1}}]"#;
+
+#[test]
+fn test_writes_past_the_write_limit_wait_their_turn_while_reads_pass() {
+    let s = served_as("fsync", None, false, 2_000, false);
+    let long = worker_limit() / 2;
+    let short = worker_limit() * 3 / 4 - long;
+    for id in 0..long {
+        let mut document = Map::from([("id".to_string(), Value::String("d".to_string()))]);
+        assert!(api::write_entity(format!("gone{id}").as_bytes(), &mut document).is_empty());
+    }
+    let hold = Hold::new(&s.disk);
+    let mut kept: Vec<TcpStream> = (0..long)
+        .map(|id| send(&s, "POST", &format!("/api/gone{id}/migrate"), MIGRATION))
+        .collect();
+    wait_for("the migrations did not take their places", || {
+        s.running.server.path_view().serving == long as i64
+    });
+    wait_for("the log is not held", || s.disk.state.lock().blocked > 0);
+    let mut large = send(&s, "PUT", "/kv/large", &"x".repeat(17 << 20));
+    wait_for("the large write is not in the log", || {
+        storage::get_by_key(b"large").is_ok()
+    });
+    let mut small: Vec<TcpStream> = (1..short)
+        .map(|id| send(&s, "PUT", &format!("/kv/k{id}"), "v"))
+        .collect();
+    wait_for("the writes did not take every place", || {
+        s.running.server.path_view().serving == (long + short) as i64
+    });
+
+    assert_eq!(s.running.server.parked_answers().0, 0);
+
+    let mut both = text("GET", "/api/items/seed", "", "keep-alive");
+    both.push_str(&text("PUT", "/kv/behind", "v", "close"));
+    let mut behind = s.running.send(both.as_bytes());
+    wait_for("the read was not answered", || !unanswered(&behind));
+
+    let mut late = send(&s, "PUT", "/kv/late", "v");
+    let got = answer(&mut s.running.get("/api/items/seed"));
+    assert!(got.starts_with("HTTP/1.1 200 OK"), "{got}");
+    assert_eq!(status(&mut late), "HTTP/1.1 503 Service Unavailable");
+    assert!(
+        storage::get_by_key(b"behind").is_err(),
+        "a write behind a read ran past the limit"
+    );
+
+    drop(hold);
+    for write in &mut kept {
+        assert_eq!(status(write), "HTTP/1.1 200 OK");
+    }
+    assert_eq!(status(&mut large), "HTTP/1.1 204 No Content");
+    for write in &mut small {
+        assert_eq!(status(write), "HTTP/1.1 204 No Content");
+    }
+    let got = answer(&mut behind);
+    assert!(got.contains("HTTP/1.1 204 No Content"), "{got}");
+    settled(&s);
+}
+
 #[test]
 fn test_a_long_write_sent_behind_a_short_one_waits_for_its_own_place() {
     let s = served("fsync", None);
