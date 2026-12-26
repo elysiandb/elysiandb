@@ -63,6 +63,7 @@ pub use server::{
     MSG_SERVER_BUSY, MSG_TOO_MANY_CONNECTIONS, PathObserver, PathView, RequestConfig, Reserved,
     Server, ServerConfig, ShutdownError, handler,
 };
+pub(crate) use server::{Rescue, Unsettled};
 pub use status::*;
 pub(crate) use sys::{TCP_KEEPIDLE_OPTION, somaxconn};
 pub use textproto::{MimeHeader, canonical_mime_header_key, header_get as mime_header_get};

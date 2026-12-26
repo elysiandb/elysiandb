@@ -31,6 +31,12 @@ use crate::log::{self, Logger, Throttle, ToValue, for_component};
 use crate::metrics::{self, PathTimes};
 use crate::sync::{Condvar, Mutex};
 
+mod answers;
+
+use answers::{Answers, Held};
+
+pub(crate) use answers::{Rescue, Unsettled};
+
 pub type Handler = Arc<dyn Fn(&mut RequestCtx) + Send + Sync>;
 pub type HeaderReceived = fn(&mut RequestHeader) -> RequestConfig;
 pub type Reserved = fn(&RequestHeader) -> bool;
@@ -54,6 +60,7 @@ const STALL_WINDOW: Duration = Duration::from_secs(30);
 const TRANSFER_PLACES: usize = 3;
 const LONG_ANSWER_WORKERS: usize = 32;
 const PLACES_KEPT_FROM_LISTS: usize = 4;
+const PARKED_OVERHEAD: usize = 1024;
 const CUT_LOG_INTERVAL: Duration = Duration::from_secs(60);
 const CUT_NOT_READING: &str = "the client stopped reading";
 const CUT_NO_PLACE: &str = "too many long responses";
@@ -271,10 +278,18 @@ struct ServingMark<'a> {
 impl<'a> ServingMark<'a> {
     fn new(counts: &'a WorkerCounts) -> ServingMark<'a> {
         counts.picked.fetch_add(1, Ordering::Relaxed);
+        ServingMark::resume(counts)
+    }
+
+    fn resume(counts: &'a WorkerCounts) -> ServingMark<'a> {
         ServingMark {
             counts,
             active: Cell::new(true),
         }
+    }
+
+    fn hand_over(&self) {
+        self.active.set(false);
     }
 
     fn leave(&self) {
@@ -492,9 +507,16 @@ pub(crate) struct PendingHold {
     total: Arc<Mutex<PendingTotal>>,
     n: usize,
     list: bool,
+    quiet: bool,
 }
 
 impl PendingHold {
+    fn announce(&mut self) {
+        if std::mem::replace(&mut self.quiet, false) {
+            self.total.lock().writes += 1;
+        }
+    }
+
     fn resize(&mut self, n: usize) {
         let mut total = self.total.lock();
         total.bytes = total.bytes.saturating_sub(self.n).saturating_add(n);
@@ -512,7 +534,9 @@ impl Drop for PendingHold {
         if self.list {
             total.lists = total.lists.saturating_sub(self.n);
         }
-        total.writes -= 1;
+        if !self.quiet {
+            total.writes -= 1;
+        }
     }
 }
 
@@ -578,11 +602,13 @@ pub(crate) struct ServerInner {
     received_limit: usize,
     phases: Phases,
     gate: Arc<Gate>,
+    answers: Arc<Answers>,
 }
 
 impl Drop for ServerInner {
     fn drop(&mut self) {
         self.gate.close();
+        self.answers.close();
     }
 }
 
@@ -623,6 +649,8 @@ struct Shape {
     write_timeout: Duration,
     times: PathTimes,
     write_from: Instant,
+    hijacked: bool,
+    hijack_no_response: bool,
 }
 
 enum Outcome {
@@ -634,6 +662,7 @@ enum Outcome {
     Close(ConnState),
     Deferred,
     Detached,
+    Parked,
 }
 
 enum Filled {
@@ -673,6 +702,7 @@ impl Server {
                 received_limit: MAX_RECEIVED_BYTES,
                 phases: Phases::default(),
                 gate: Arc::new(Gate::default()),
+                answers: Arc::default(),
             }),
         }
     }
@@ -696,6 +726,10 @@ impl Server {
     pub fn long_exchanges(&self) -> (usize, usize) {
         let gate = self.inner.gate.state.lock();
         (gate.long_lists, gate.transfers)
+    }
+
+    pub fn parked_answers(&self) -> (usize, usize) {
+        self.inner.answers.held()
     }
 
     pub fn pending_list_bytes(&self) -> usize {
@@ -1537,6 +1571,7 @@ impl ServerInner {
             total: self.pending_bytes.clone(),
             n,
             list: true,
+            quiet: false,
         })
     }
 
@@ -1782,6 +1817,10 @@ impl ServerInner {
         let outcome = self.serve_conn(st, turn.reserve, &guard, &serving);
         guard.counted.set(false);
         serving.leave();
+        self.proceed(outcome);
+    }
+
+    fn proceed(self: &Arc<Self>, outcome: Outcome) {
         match outcome {
             Outcome::Idle(st) => self.park_idle(st),
             Outcome::Partial(st) => self.park_partial(st),
@@ -1789,7 +1828,7 @@ impl ServerInner {
             Outcome::Writing(st) => self.park_writing(st),
             Outcome::Behind(st) => self.park_behind(st),
             Outcome::Close(st) => self.close_conn(st),
-            Outcome::Deferred | Outcome::Detached => {}
+            Outcome::Deferred | Outcome::Detached | Outcome::Parked => {}
         }
     }
 
@@ -1847,6 +1886,10 @@ impl ServerInner {
     }
 
     fn reserve(&self, n: usize) -> Option<PendingHold> {
+        self.reserve_as(n, false)
+    }
+
+    fn reserve_as(&self, n: usize, quiet: bool) -> Option<PendingHold> {
         let limit = self.cfg.max_pending_write_bytes;
         let mut total = self.pending_bytes.lock();
         let next = total.bytes.checked_add(n)?;
@@ -1854,12 +1897,55 @@ impl ServerInner {
             return None;
         }
         total.bytes = next;
-        total.writes += 1;
+        total.writes += i64::from(!quiet);
         Some(PendingHold {
             total: self.pending_bytes.clone(),
             n,
             list: false,
+            quiet,
         })
+    }
+
+    fn room_to_park(
+        &self,
+        ctx: &mut RequestCtx,
+        write: &dyn Unsettled,
+        write_timeout: Duration,
+        received: usize,
+    ) -> Option<(PendingHold, usize)> {
+        if write.is_settled() || write_timeout.is_zero() || ctx.response.is_body_stream() {
+            return None;
+        }
+        let answer = ctx.response.copied_len();
+        let size = answer + received.max(ctx.request.body().len()) + PARKED_OVERHEAD;
+        let hold = self.reserve_as(answer, true)?;
+        self.answers.admit(size).then_some((hold, size))
+    }
+
+    fn follow_answered(self: &Arc<Self>, mut st: ConnState, ctx: RequestCtx) {
+        if !st.inner.caught_up() {
+            st.labels = self.labels(&ctx);
+            self.park_behind(st);
+            return;
+        }
+        drop(ctx);
+        match self.next_request(&mut st, None) {
+            Next::Close => self.close_conn(st),
+            Next::Idle => self.park_idle(st),
+            Next::Partial => self.park_partial(st),
+            Next::Ready => {
+                self.count_received(&mut st);
+                self.phases.workers.requeued.fetch_add(1, Ordering::Relaxed);
+                st.queued_at = Some(Instant::now());
+                let server = self.clone();
+                let reserved = st.reserved;
+                self.pool().submit(
+                    Box::new(move |turn| server.run_conn(st, &turn)),
+                    reserved,
+                    None,
+                );
+            }
+        }
     }
 
     fn reserve_small(&self, n: usize) -> Option<PendingHold> {
@@ -1874,6 +1960,7 @@ impl ServerInner {
             total: self.small_bytes.clone(),
             n,
             list: false,
+            quiet: false,
         })
     }
 
@@ -2048,6 +2135,7 @@ impl ServerInner {
             st.labels = None;
             st.reserved = false;
 
+            let received = st.leftover.len();
             let mut br = BufReader::with_capacity(
                 read_buffer_size,
                 PrefixReader::new(
@@ -2135,6 +2223,7 @@ impl ServerInner {
             let handler_from = Instant::now();
             ctx.set_server_places(self.clone());
             ctx.set_admission_pass(pass);
+            ctx.allow_later_answer();
             (self.cfg.handler)(&mut ctx);
             let mut place = ctx.take_long_place();
             let handler_to = Instant::now();
@@ -2156,14 +2245,41 @@ impl ServerInner {
 
             let (hijack_handler, hijack_no_response) = ctx.take_hijack();
 
-            let shape = Shape {
+            let mut shape = Shape {
                 connection_close,
                 write_timeout,
                 times,
                 write_from: handler_to,
+                hijacked: hijack_handler.is_some(),
+                hijack_no_response,
             };
-            let taken = (hijack_handler.is_some(), hijack_no_response);
-            st = match self.send_answer(st, &mut ctx, &mut br, &shape, taken, &mut place) {
+            if let Some(write) = ctx.take_unsettled() {
+                let plain = !shape.hijacked && !hijack_no_response && place.is_none();
+                let room = plain
+                    .then(|| self.room_to_park(&mut ctx, write.as_ref(), write_timeout, received))
+                    .flatten();
+                if let Some((hold, size)) = room {
+                    st.keep_rest(&mut br);
+                    serving.hand_over();
+                    self.answers.park(Held {
+                        server: self.clone(),
+                        st,
+                        ctx,
+                        write,
+                        shape,
+                        hold,
+                        size,
+                    });
+                    return Outcome::Parked;
+                }
+                let verdict = write.wait();
+                write.finish(&mut ctx, verdict);
+                let now = Instant::now();
+                shape.times.handler += now.saturating_duration_since(shape.write_from);
+                shape.write_from = now;
+            }
+            let br_left = Some(&mut br);
+            st = match self.send_answer(st, &mut ctx, br_left, &shape, &mut place, None) {
                 Sent::On(st) => st,
                 Sent::Over(outcome) => return outcome,
             };
@@ -2211,16 +2327,18 @@ impl ServerInner {
         self: &Arc<Self>,
         mut st: ConnState,
         ctx: &mut RequestCtx,
-        br: &mut BufReader<PrefixReader>,
+        mut br: Option<&mut BufReader<PrefixReader>>,
         shape: &Shape,
-        (hijacked, hijack_no_response): (bool, bool),
         place: &mut Option<LongPlace>,
+        early: Option<PendingHold>,
     ) -> Sent {
         let Shape {
             mut connection_close,
             write_timeout,
             times,
             write_from,
+            hijacked,
+            hijack_no_response,
         } = *shape;
         let name = self.server_name();
 
@@ -2253,7 +2371,7 @@ impl ServerInner {
             && let Some((listed, head, tail)) = ctx.response.take_listed()
         {
             st.inner.send_whole(false);
-            if !connection_close {
+            if !connection_close && let Some(br) = br.as_deref_mut() {
                 st.keep_rest(br);
             }
             st.labels = self.labels(ctx);
@@ -2275,8 +2393,8 @@ impl ServerInner {
             let parkable = !hijacked && !ctx.response.is_body_stream() && !write_timeout.is_zero();
             let mut rest = Unsent::default();
             st.inner.send_whole(!parkable);
-            let mut held = None;
-            if parkable && ctx.response.copied_len() > SEND_BLOCK {
+            let mut held = early;
+            if parkable && held.is_none() && ctx.response.copied_len() > SEND_BLOCK {
                 held = self.reserve(ctx.response.copied_len());
                 st.inner.send_whole(held.is_none());
             }
@@ -2329,8 +2447,9 @@ impl ServerInner {
                     }
                 }
                 if !rest.is_empty() {
-                    if let Some(hold) = hold {
-                        if !connection_close {
+                    if let Some(mut hold) = hold {
+                        hold.announce();
+                        if !connection_close && let Some(br) = br {
                             st.keep_rest(br);
                         }
                         st.labels = self.labels(ctx);

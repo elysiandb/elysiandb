@@ -380,9 +380,10 @@ fn run(shared: &Shared, slot: Option<usize>) {
                 continue;
             }
             let now = Instant::now();
-            let due = st.ordinary.front().and_then(|w| w.expires);
+            let late = st.ordinary.iter().position(|w| w.expires.is_some());
+            let due = late.and_then(|i| st.ordinary[i].expires);
             if due.is_some_and(|at| at <= now)
-                && let Some(w) = st.ordinary.pop_front()
+                && let Some(w) = late.and_then(|i| st.ordinary.remove(i))
             {
                 if w.http {
                     st.shedding.left(now);
@@ -531,6 +532,32 @@ mod shedding_tests {
             Err(None)
         );
         drain(&pool, &release);
+    }
+
+    #[test]
+    fn test_a_late_task_behind_one_without_a_limit_is_still_expired() {
+        let pool = Pool::new("test-worker", 1 << 20, 1, 1);
+        let release = block(&pool);
+        let (done, ran) = mpsc::channel::<(&str, bool)>();
+        let first = done.clone();
+        pool.submit(
+            Box::new(move |turn| {
+                let _ = first.send(("unlimited", turn.expired));
+            }),
+            false,
+            None,
+        );
+        pool.submit(
+            Box::new(move |turn| {
+                let _ = done.send(("limited", turn.expired));
+            }),
+            false,
+            Some(Instant::now() + 20 * MS),
+        );
+        let patience = Duration::from_secs(20);
+        assert_eq!(ran.recv_timeout(patience), Ok(("limited", true)));
+        release.send(()).expect("release the worker");
+        assert_eq!(ran.recv_timeout(patience), Ok(("unlimited", false)));
     }
 
     #[test]
