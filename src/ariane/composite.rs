@@ -139,6 +139,7 @@ impl IndexView {
 
         IndexView {
             idx: self.idx.clone(),
+            root: self.root.clone(),
             prefix: prefix.to_vec(),
             base,
             end,

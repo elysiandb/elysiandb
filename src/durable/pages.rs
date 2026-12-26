@@ -1,9 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
+
+use arc_swap::ArcSwap;
 
 use super::disk::{preallocate, trim_preallocated};
 use super::fs::{File, Fs, FsError, OpenFlags, filepath, or};
@@ -18,7 +20,7 @@ pub const PAGES_FOLDER: &str = "pages";
 const PAGE_SEGMENT_SUFFIX: &str = ".pgs";
 const PAGE_SEGMENT_SIZE: i64 = 64 << 20;
 pub const PAGE_HEADER_SIZE: i64 = 8;
-const PAGE_CLOSE_DELAY: Duration = Duration::from_secs(5 * 60);
+const PAGE_CLOSE_DELAY: Duration = Duration::from_secs(10);
 const PAGE_FLUSH_BYTES: usize = 4 << 20;
 const SWEEP_CHUNK: usize = 1024;
 const EVICT_CHUNK: usize = 4096;
@@ -70,12 +72,52 @@ impl Failure {
 struct Files {
     files: BTreeMap<u32, Arc<dyn File>>,
     retired: BTreeMap<u32, Arc<dyn File>>,
+    waiting: VecDeque<Retired>,
+    closer: Weak<()>,
+}
+
+pub struct Reading;
+
+struct Retired {
+    reading: Weak<Reading>,
+    at: Instant,
+    ids: Vec<u32>,
 }
 
 struct Shared {
     files: RwLock<Files>,
+    reading: ArcSwap<Reading>,
     holds: AtomicI32,
     close_delay: AtomicU64,
+}
+
+impl Shared {
+    fn close_unread(&self) -> bool {
+        let delay = Duration::from_nanos(self.close_delay.load(Ordering::SeqCst));
+        let mut closing: Vec<Arc<dyn File>> = Vec::new();
+        let waiting = {
+            let mut files = self.files.write();
+            while self.holds.load(Ordering::SeqCst) == 0
+                && let Some(first) = files.waiting.front()
+                && first.reading.strong_count() == 0
+                && first.at.elapsed() >= delay
+                && let Some(first) = files.waiting.pop_front()
+            {
+                closing.extend(first.ids.iter().filter_map(|id| files.retired.remove(id)));
+            }
+            let waiting = !files.waiting.is_empty();
+            if !waiting {
+                files.closer = Weak::new();
+            }
+            waiting
+        };
+
+        for f in closing {
+            let _ = f.close();
+        }
+
+        waiting
+    }
 }
 
 struct Ring {
@@ -173,6 +215,7 @@ pub(crate) fn open_page_store_with(
         sizes: Mutex::new(BTreeMap::new()),
         shared: Arc::new(Shared {
             files: RwLock::new(Files::default()),
+            reading: ArcSwap::new(Arc::new(Reading)),
             holds: AtomicI32::new(0),
             close_delay: AtomicU64::new(duration_nanos(PAGE_CLOSE_DELAY)),
         }),
@@ -254,6 +297,10 @@ impl PageStore {
     pub fn set_limit(&self, limit: i64) {
         self.limit.store(limit, Ordering::SeqCst);
         self.evict();
+    }
+
+    pub fn reading(&self) -> Arc<Reading> {
+        self.shared.reading.load_full()
     }
 
     pub fn hold(&self) {
@@ -719,16 +766,7 @@ impl PageStore {
 
         ids.sort_unstable();
 
-        let mut retired = Vec::new();
-        {
-            let mut files = self.shared.files.write();
-            for &id in ids.iter() {
-                if let Some(f) = files.files.remove(&id) {
-                    files.retired.insert(id, f);
-                    retired.push(id);
-                }
-            }
-        }
+        let closer = self.retire(ids);
 
         {
             let mut sizes = self.sizes.lock();
@@ -745,33 +783,49 @@ impl PageStore {
 
         let _ = self.fs.sync_dir(&self.dir);
 
-        self.close_later(retired);
+        if let Some(alive) = closer {
+            self.close_later(alive);
+        }
     }
 
-    fn close_later(&self, ids: Vec<u32>) {
-        if ids.is_empty() {
-            return;
+    fn retire(&self, ids: &[u32]) -> Option<Arc<()>> {
+        let mut files = self.shared.files.write();
+        let mut retired = Vec::new();
+        for &id in ids {
+            if let Some(f) = files.files.remove(&id) {
+                files.retired.insert(id, f);
+                retired.push(id);
+            }
+        }
+        if retired.is_empty() {
+            return None;
         }
 
+        let before = self.shared.reading.swap(Arc::new(Reading));
+        files.waiting.push_back(Retired {
+            reading: Arc::downgrade(&before),
+            at: Instant::now(),
+            ids: retired,
+        });
+        if files.closer.strong_count() > 0 {
+            return None;
+        }
+
+        let alive = Arc::new(());
+        files.closer = Arc::downgrade(&alive);
+        Some(alive)
+    }
+
+    fn close_later(&self, alive: Arc<()>) {
         let shared = self.shared.clone();
         spawn("pages-close", move || {
+            let _alive = alive;
             loop {
                 let delay = Duration::from_nanos(shared.close_delay.load(Ordering::SeqCst));
                 std::thread::sleep(delay);
-                if shared.holds.load(Ordering::SeqCst) > 0 {
-                    continue;
+                if !shared.close_unread() {
+                    return;
                 }
-
-                let closing: Vec<Arc<dyn File>> = {
-                    let mut files = shared.files.write();
-                    ids.iter()
-                        .filter_map(|id| files.retired.remove(id))
-                        .collect()
-                };
-                for f in closing {
-                    let _ = f.close();
-                }
-                return;
             }
         });
     }
@@ -794,6 +848,7 @@ impl PageStore {
 
         let (open, retired) = {
             let mut files = self.shared.files.write();
+            files.waiting.clear();
             (
                 std::mem::take(&mut files.files),
                 std::mem::take(&mut files.retired),

@@ -869,6 +869,7 @@ impl Engine {
             }
 
             let r = Root {
+                reading: self.pages.reading(),
                 number: super::entity::next_root_number(),
                 gen_: ce.gen_,
                 next_seq: ce.next_seq,
@@ -1030,6 +1031,7 @@ impl Engine {
             }
 
             let r = Root {
+                reading: self.pages.reading(),
                 number: super::entity::next_root_number(),
                 gen_: me.gen_,
                 next_seq: me.next_seq,
@@ -1608,6 +1610,9 @@ impl Engine {
 
         let dead_count = dead.len();
         self.pages.remove(&mut dead);
+        if dead_count > 0 {
+            self.renew_readings();
+        }
         self.stats.live_pages.store(held, Ordering::SeqCst);
 
         let garbage = total - held;
@@ -1659,6 +1664,19 @@ impl Engine {
             });
         }
         cleaning.preload_ms += log::since(start);
+    }
+
+    fn renew_readings(&self) {
+        let reading = self.pages.reading();
+        for ent in self.all_entities() {
+            let _g = ent.apply.lock();
+            let cur = ent.root.load_full();
+            if !Arc::ptr_eq(&cur.reading, &reading) {
+                let mut nr = (*cur).clone();
+                nr.reading = reading.clone();
+                ent.root.store(Arc::new(nr));
+            }
+        }
     }
 
     fn relocate_pages(
