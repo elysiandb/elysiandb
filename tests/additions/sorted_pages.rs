@@ -1,10 +1,12 @@
 use std::io::Write;
 use std::sync::Arc;
 
-use elysiandb::api;
+use elysiandb::api::{self, GuardError};
 use elysiandb::ariane::{INDEX_FILTER, INDEX_SORT, IndexSpec, composite_spec};
+use elysiandb::boot;
 use elysiandb::configuration::Config;
-use elysiandb::gocompat::json::{Map, Value};
+use elysiandb::gocompat::json::{self, Map, Value};
+use elysiandb::httpd::{Request, RequestCtx};
 use elysiandb::query::{Filters, Ops, Sort};
 use elysiandb::storage;
 
@@ -380,9 +382,7 @@ fn sorted_pages_of_an_equality_index_follow_the_sorted_list() {
     }
 }
 
-#[test]
-fn a_skipped_group_is_not_read() {
-    let (_setup, _hooks) = setup();
+fn seed_with_an_unreadable_document() {
     let engine = storage::engine().expect("the storage engine is not open");
     for field in ["r", "u"] {
         assert!(engine.ensure_index(ENTITY, &IndexSpec::new(INDEX_SORT, field)));
@@ -393,6 +393,7 @@ fn a_skipped_group_is_not_read() {
                 ("id".to_string(), Value::String(format!("d{i:05}"))),
                 ("r".to_string(), Value::Int(i / 10)),
                 ("u".to_string(), Value::Int(i)),
+                ("t".to_string(), Value::String("word".to_string())),
             ])
         })
         .collect();
@@ -409,6 +410,12 @@ fn a_skipped_group_is_not_read() {
             Ok(())
         })
         .expect("seed");
+}
+
+#[test]
+fn a_skipped_group_is_not_read() {
+    let (_setup, _hooks) = setup();
+    seed_with_an_unreadable_document();
     let guard = api::Guard::new(None, None);
     let sorts = vec![Sort::new("r", true), Sort::new("u", true)];
     let page_at = |offset: i64| {
@@ -429,5 +436,77 @@ fn a_skipped_group_is_not_read() {
     assert!(
         page_at(0).err.is_some(),
         "the unreadable document was served"
+    );
+}
+
+fn answer(method: &str, uri: &str, body: &str) -> (u16, Vec<String>) {
+    let handler = boot::new_http_handler(boot::new_router());
+    let mut req = Request::new();
+    req.header.set_method(method);
+    req.set_request_uri(uri);
+    if !body.is_empty() {
+        req.header.set_content_type("application/json");
+        req.set_body(body.as_bytes());
+    }
+    let mut ctx = RequestCtx::new();
+    ctx.init(&req, None);
+    handler(&mut ctx);
+
+    let status = ctx.response.status_code();
+    let mut rows: Vec<Map> = Vec::new();
+    if status == 200 {
+        json::unmarshal(ctx.response.body(), &mut rows).expect("a list of documents");
+    }
+
+    (status, rows.iter().map(id_of).collect())
+}
+
+fn query(offset: i64, filters: &str) -> (u16, Vec<String>) {
+    let body = format!(
+        r#"{{"entity":"item","offset":{offset},"limit":3,"sorts":{{"r":"asc","u":"asc"}},"filters":{{{filters}}}}}"#
+    );
+
+    answer("POST", "/api/query", &body)
+}
+
+fn served(ids: [&str; 3]) -> (u16, Vec<String>) {
+    (200, ids.map(str::to_string).to_vec())
+}
+
+#[test]
+fn a_sorted_page_fails_when_it_needs_the_unreadable_document() {
+    let (_setup, _hooks) = setup();
+    seed_with_an_unreadable_document();
+
+    assert_eq!(query(50, ""), served(["d00050", "d00051", "d00052"]));
+    assert_eq!(query(10, ""), served(["d00010", "d00011", "d00012"]));
+    assert_eq!(query(2, "").0, 500, "the document is in the page");
+    assert_eq!(query(9, "").0, 500, "its group reaches the page");
+    assert_eq!(
+        query(50, r#""t":{"contains":"wor"}"#).0,
+        500,
+        "a filter reads it"
+    );
+
+    assert_eq!(
+        answer("GET", "/api/item?sort[u]=asc&offset=50&limit=3", ""),
+        served(["d00050", "d00051", "d00052"])
+    );
+    let searched = "/api/item?sort[u]=asc&search=word&offset=50&limit=3";
+    assert_eq!(answer("GET", searched, "").0, 500, "a search reads it");
+
+    let guard = api::Guard::new(None, None);
+    let result = api::plan(api::ListQuery {
+        entity: ENTITY,
+        sorts: vec![Sort::new("r", true), Sort::new("u", true)],
+        search: b"word",
+        offset: 50,
+        limit: 3,
+        guard: Some(&guard),
+        ..api::ListQuery::default()
+    });
+    assert!(
+        matches!(result.err, Some(GuardError::Unreadable)),
+        "a search on several sort fields reads it"
     );
 }
