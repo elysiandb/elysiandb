@@ -10,32 +10,34 @@ use crate::schema;
 use crate::security;
 
 use super::core_entity::{references_core_entity, send_core_entity_forbidden};
-use super::create::{nested_entity_types_in_body, owner, purge_cache, send_validation_errors};
+use super::create::{nested_types_of, owner, purge_cache, send_validation_errors};
 use super::guard::{refuse_unreadable_write, write_allowed};
 
 fn strict_schema() -> bool {
     globals::config().is_some_and(|cfg| cfg.api.schema.strict)
 }
 
-fn decode_object(body: &[u8]) -> Result<Map, ()> {
-    let mut obj: Option<Map> = None;
-    if json::unmarshal(body, &mut obj).is_err() {
-        return Err(());
+fn object_of(decoded: Result<Value, json::Error>) -> Option<Map> {
+    let mut value = decoded.ok()?;
+    match &mut value {
+        Value::Null => Some(Map::new()),
+        Value::Object(obj) => Some(std::mem::take(obj)),
+        _ => None,
     }
-
-    Ok(obj.unwrap_or_default())
 }
 
 pub fn update_by_id_controller(ctx: &mut RequestCtx) {
     let entity = ctx.param("entity").to_vec();
     let id = ctx.param("id").to_vec();
-    let body = ctx.post_body().to_vec();
+    let decoded = json::unmarshal_value(ctx.post_body());
 
-    let nested_types = nested_entity_types_in_body(&body);
+    let nested_types = nested_types_of(&decoded);
     if references_core_entity(&nested_types) {
         send_core_entity_forbidden(ctx);
         return;
     }
+
+    let update = object_of(decoded);
 
     let stored = match api::read_document(&entity, &id) {
         Ok(Some(stored)) => stored,
@@ -44,16 +46,16 @@ pub fn update_by_id_controller(ctx: &mut RequestCtx) {
             return;
         }
         Err(document) => {
-            refuse_unreadable_update(ctx, &entity, &id, &body, document);
+            refuse_unreadable_update(ctx, &entity, &id, update, document);
             return;
         }
     };
 
     if strict_schema()
         && schema::is_manual_schema(&entity, None)
-        && let Ok(obj) = decode_object(&body)
+        && let Some(obj) = &update
     {
-        let errs = schema::validate_entity_update(&entity, Some(&stored), &obj, None);
+        let errs = schema::validate_entity_update(&entity, Some(&stored), obj, None);
         if !errs.is_empty() {
             send_validation_errors(ctx, &errs);
 
@@ -61,7 +63,7 @@ pub fn update_by_id_controller(ctx: &mut RequestCtx) {
         }
     }
 
-    if handle_single_update(ctx, &entity, &id, &body) {
+    if handle_single_update(ctx, &entity, &id, update) {
         purge_cache(&entity, &nested_types);
         return;
     }
@@ -69,15 +71,22 @@ pub fn update_by_id_controller(ctx: &mut RequestCtx) {
     send_bad_request(ctx);
 }
 
-fn decode_list(body: &[u8]) -> Option<Vec<Map>> {
-    let mut list: Option<Vec<Option<Map>>> = None;
-    if json::unmarshal(body, &mut list).is_err() {
+fn list_of(decoded: Result<Value, json::Error>) -> Option<Vec<Map>> {
+    let mut value = decoded.ok()?;
+    let Value::Array(items) = &mut value else {
+        return None;
+    };
+    if items.is_empty() {
         return None;
     }
 
-    let list: Vec<Map> = list?.into_iter().map(Option::unwrap_or_default).collect();
-    if list.is_empty() {
-        return None;
+    let mut list = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            Value::Null => list.push(Map::new()),
+            Value::Object(obj) => list.push(std::mem::take(obj)),
+            _ => return None,
+        }
     }
 
     Some(list)
@@ -85,15 +94,15 @@ fn decode_list(body: &[u8]) -> Option<Vec<Map>> {
 
 pub fn update_list_controller(ctx: &mut RequestCtx) {
     let entity = ctx.param("entity").to_vec();
-    let body = ctx.post_body().to_vec();
+    let decoded = json::unmarshal_value(ctx.post_body());
 
-    let nested_types = nested_entity_types_in_body(&body);
+    let nested_types = nested_types_of(&decoded);
     if references_core_entity(&nested_types) {
         send_core_entity_forbidden(ctx);
         return;
     }
 
-    let Some(list) = decode_list(&body) else {
+    let Some(list) = list_of(decoded) else {
         send_bad_request(ctx);
         return;
     };
@@ -174,10 +183,10 @@ fn refuse_unreadable_update(
     ctx: &mut RequestCtx,
     entity: &[u8],
     id: &[u8],
-    body: &[u8],
+    update: Option<Map>,
     document: Unreadable,
 ) {
-    let Ok(updates) = decode_object(body) else {
+    let Some(updates) = update else {
         send_bad_request(ctx);
         return;
     };
@@ -200,11 +209,12 @@ fn refuse_unreadable_list(ctx: &mut RequestCtx, entity: &[u8], list: &[Map], doc
     }
 }
 
-fn handle_single_update(ctx: &mut RequestCtx, entity: &[u8], id: &[u8], body: &[u8]) -> bool {
-    let mut single: Option<Map> = None;
-    if json::unmarshal(body, &mut single).is_err() {
-        return false;
-    }
+fn handle_single_update(
+    ctx: &mut RequestCtx,
+    entity: &[u8],
+    id: &[u8],
+    single: Option<Map>,
+) -> bool {
     let Some(single) = single.filter(|s| !s.is_empty()) else {
         return false;
     };

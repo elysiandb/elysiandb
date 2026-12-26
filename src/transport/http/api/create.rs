@@ -18,13 +18,8 @@ fn strict_schema() -> bool {
 
 pub fn create_controller(ctx: &mut RequestCtx) {
     let entity = ctx.param("entity").to_vec();
-    let body = ctx.post_body().to_vec();
-
-    let decoded = json::unmarshal_value(&body);
-    let nested_types = match &decoded {
-        Ok(data) => api::nested_entity_types(data),
-        Err(_) => Vec::new(),
-    };
+    let decoded = json::unmarshal_value(ctx.post_body());
+    let nested_types = nested_types_of(&decoded);
     if references_core_entity(&nested_types) {
         send_core_entity_forbidden(ctx);
         return;
@@ -57,18 +52,43 @@ pub fn create_controller(ctx: &mut RequestCtx) {
         }
     }
 
-    if handle_single_entity(ctx, &entity, &body) {
-        finalize_create(&entity, &nested_types);
-        return;
+    match payload_of(decoded) {
+        Some(Payload::Single(data)) => create_one(ctx, &entity, data),
+        Some(Payload::List(list)) => create_many(ctx, &entity, list),
+        None => {
+            ctx.set_status_code(STATUS_BAD_REQUEST);
+            ctx.set_body_string("Invalid JSON");
+            return;
+        }
     }
 
-    if handle_entity_list(ctx, &entity, &body) {
-        finalize_create(&entity, &nested_types);
-        return;
+    finalize_create(&entity, &nested_types);
+}
+
+enum Payload {
+    Single(Map),
+    List(Vec<Map>),
+}
+
+fn payload_of(decoded: Result<Value, json::Error>) -> Option<Payload> {
+    let mut value = decoded.ok()?;
+    match &mut value {
+        Value::Object(obj) if !obj.is_empty() => Some(Payload::Single(std::mem::take(obj))),
+        Value::Array(items) if !items.is_empty() => objects_of(items).map(Payload::List),
+        _ => None,
+    }
+}
+
+fn objects_of(items: &mut [Value]) -> Option<Vec<Map>> {
+    let mut list = Vec::with_capacity(items.len());
+    for item in items {
+        let Value::Object(obj) = item else {
+            return None;
+        };
+        list.push(std::mem::take(obj));
     }
 
-    ctx.set_status_code(STATUS_BAD_REQUEST);
-    ctx.set_body_string("Invalid JSON");
+    Some(list)
 }
 
 pub(crate) fn send_validation_errors(ctx: &mut RequestCtx, errs: &[ValidationError]) {
@@ -97,20 +117,12 @@ fn ensure_id(data: &mut Map) {
     }
 }
 
-fn handle_single_entity(ctx: &mut RequestCtx, entity: &[u8], body: &[u8]) -> bool {
-    let mut data: Option<Map> = None;
-    if json::unmarshal(body, &mut data).is_err() {
-        return false;
-    }
-    let Some(mut data) = data.filter(|d| !d.is_empty()) else {
-        return false;
-    };
-
+fn create_one(ctx: &mut RequestCtx, entity: &[u8], mut data: Map) {
     let username = security::get_current_username(ctx);
     let allowed = acl::can_write_entity(&username, entity, &data)
         .and_then(|allowed| Ok(allowed && acl::can_write_nested_entities(&username, &data)?));
     if !write_allowed(ctx, allowed, send_forbidden) {
-        return true;
+        return;
     }
 
     ensure_id(&mut data);
@@ -123,45 +135,22 @@ fn handle_single_entity(ctx: &mut RequestCtx, entity: &[u8], body: &[u8]) -> boo
         ctx.response.header.set("Content-Type", "application/json");
         ctx.set_status_code(STATUS_BAD_REQUEST);
         ctx.set_body(response);
-        return true;
+        return;
     }
 
     let response = encode_document(&data, &fields).unwrap_or_default();
     ctx.response.header.set("Content-Type", "application/json");
     ctx.set_status_code(STATUS_OK);
     ctx.set_body(response);
-
-    true
 }
 
-fn decode_object_list(body: &[u8]) -> Option<Vec<Option<Map>>> {
-    let mut list: Option<Vec<Option<Map>>> = None;
-    if json::unmarshal(body, &mut list).is_err() {
-        return None;
-    }
-
-    list
-}
-
-fn handle_entity_list(ctx: &mut RequestCtx, entity: &[u8], body: &[u8]) -> bool {
-    let Some(items) = decode_object_list(body).filter(|l| !l.is_empty()) else {
-        return false;
-    };
-
-    let mut list: Vec<Map> = Vec::with_capacity(items.len());
-    for item in items {
-        let Some(item) = item else {
-            return false;
-        };
-        list.push(item);
-    }
-
+fn create_many(ctx: &mut RequestCtx, entity: &[u8], mut list: Vec<Map>) {
     let username = security::get_current_username(ctx);
     let allowed = acl::can_write_list_of_entities(&username, entity, &list).and_then(|allowed| {
         Ok(allowed && acl::can_write_nested_entities_of_list(&username, &list)?)
     });
     if !write_allowed(ctx, allowed, send_forbidden) {
-        return true;
+        return;
     }
 
     let fields = owner_fields(&username);
@@ -176,7 +165,7 @@ fn handle_entity_list(ctx: &mut RequestCtx, entity: &[u8], body: &[u8]) -> bool 
     if has_validation_errors(&validation_errors) {
         send_list_validation_errors(ctx, &validation_errors);
 
-        return true;
+        return;
     }
 
     let mut response = vec![b'['];
@@ -190,8 +179,6 @@ fn handle_entity_list(ctx: &mut RequestCtx, entity: &[u8], body: &[u8]) -> bool 
     ctx.response.header.set("Content-Type", "application/json");
     ctx.set_status_code(STATUS_OK);
     ctx.set_body(response);
-
-    true
 }
 
 fn has_validation_errors(validation_errors: &[Vec<ValidationError>]) -> bool {
@@ -205,11 +192,11 @@ fn send_list_validation_errors(ctx: &mut RequestCtx, validation_errors: &[Vec<Va
     ctx.set_body(response);
 }
 
-pub(crate) fn nested_entity_types_in_body(body: &[u8]) -> Vec<Vec<u8>> {
-    match json::unmarshal_value(body) {
-        Ok(data) => api::nested_entity_types(&data),
-        Err(_) => Vec::new(),
-    }
+pub(crate) fn nested_types_of(decoded: &Result<Value, json::Error>) -> Vec<Vec<u8>> {
+    decoded
+        .as_ref()
+        .map(api::nested_entity_types)
+        .unwrap_or_default()
 }
 
 pub(crate) fn purge_cache<E: AsRef<[u8]>>(entity: &[u8], nested_types: &[E]) {
