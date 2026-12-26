@@ -1,10 +1,13 @@
 use std::sync::Arc;
 
+use crate::ariane;
 use crate::backup::BackupRefusedError;
 use crate::gocompat::json::append_string;
 use crate::httpd::{Handler, RequestCtx, STATUS_SERVICE_UNAVAILABLE};
 use crate::storage::restoring::{self, Phase};
 use crate::transport::http::observe;
+
+use super::later_write::RESTORE_WRITE_KEY;
 
 const RUNNING_MESSAGE: &str = "a restore is running";
 const INCOMPLETE_MESSAGE: &str = "the last restore did not finish, the data is not available";
@@ -56,7 +59,7 @@ pub fn refuse_during_restore(next: Handler) -> Handler {
         let route = classify(ctx);
         let entered = restoring::state();
 
-        let _write = match route {
+        let write = match route {
             Route::Write => match restoring::enter_write() {
                 Ok(write) => Some(write),
                 Err(phase) => return refuse(ctx, route, phase),
@@ -68,6 +71,13 @@ pub fn refuse_during_restore(next: Handler) -> Handler {
         };
 
         next(ctx);
+        let _write = match write {
+            Some(write) if ariane::has_unsynced() => {
+                ctx.set_user_value(RESTORE_WRITE_KEY, write);
+                None
+            }
+            write => write,
+        };
         if ctx.hijacked() {
             return;
         }
