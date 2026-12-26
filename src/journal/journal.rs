@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::error::Error as StdError;
 use std::fmt;
 use std::io;
@@ -19,6 +19,7 @@ use super::record::{
     append_batch, batch_fits, batch_payload, batch_size, check_batches, check_segment_header,
     decode_batch, is_empty_batch, read_batch, recover_batch, segment_header, whole_batch,
 };
+use super::watch::{Notices, Outbox, Verdict, Watch};
 use crate::durable::{self, DirEntry, FsError, OpenFlags, filepath, find_errno};
 use crate::gocompat::errors::{self as goerrors, BoxError};
 use crate::gocompat::time as gotime;
@@ -120,6 +121,7 @@ struct State {
     checkpointed_at: Option<String>,
     accept: Option<(Accept, Vec<Loss>)>,
     replayed: u64,
+    watches: BTreeMap<(u64, u64), Watch>,
 }
 
 #[derive(Default)]
@@ -320,6 +322,7 @@ pub(crate) fn open_without_folder(dir: &Path, mut opts: Options) -> Arc<Journal>
             replayed: 0,
             attempts: 0,
             closed: false,
+            watches: BTreeMap::new(),
         }),
         done: Condvar::new(),
         room: Condvar::new(),
@@ -811,6 +814,68 @@ impl Ticket {
             Some(j) => j.wait_written(self.at),
         }
     }
+
+    pub(crate) fn mode(&self) -> Option<Mode> {
+        self.j.as_ref().map(|j| j.opts.mode)
+    }
+
+    pub(crate) fn same_journal(&self, other: &Ticket) -> bool {
+        match (&self.j, &other.j) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn raise(&mut self, other: &Ticket) {
+        self.at = self.at.max(other.at);
+    }
+
+    pub(crate) fn pending(&self) -> Option<(u64, u64)> {
+        let st = self.j.as_ref()?.mu.lock();
+        if st.written >= self.at || st.closed {
+            return None;
+        }
+
+        Some((st.appended.saturating_sub(st.written), st.attempts))
+    }
+
+    pub(crate) fn durable(&self) -> bool {
+        self.j
+            .as_ref()
+            .is_none_or(|j| j.mu.lock().written >= self.at)
+    }
+
+    pub(crate) fn settled(&self, start: u64) -> bool {
+        match &self.j {
+            None => true,
+            Some(j) => verdict(&j.mu.lock(), self.at, start).is_some(),
+        }
+    }
+
+    pub(crate) fn watch(&self, start: u64, id: u64, to: Arc<dyn Outbox>) -> Option<Verdict> {
+        let Some(j) = &self.j else {
+            return Some(Ok(()));
+        };
+        let mut st = j.mu.lock();
+        let now = verdict(&st, self.at, start);
+        if now.is_none() {
+            st.watches.insert((self.at, id), Watch { start, to });
+        }
+
+        now
+    }
+}
+
+fn verdict(st: &State, at: u64, start: u64) -> Option<Verdict> {
+    if st.written >= at {
+        return Some(Ok(()));
+    }
+
+    match &st.write_err {
+        Some(e) if st.attempts > start || st.closed => Some(Err(shared(e))),
+        None if st.closed => Some(Err(Box::new(Error::Closed))),
+        _ => None,
+    }
 }
 
 impl Journal {
@@ -1051,19 +1116,38 @@ impl Journal {
         let mut st = self.mu.lock();
 
         let start = st.attempts;
-        while st.written < at && !(st.write_err.is_some() && st.attempts > start) && !st.closed {
+        loop {
+            if let Some(verdict) = verdict(&st, at, start) {
+                return verdict;
+            }
             st = self.done.wait(st);
         }
+    }
 
-        if st.written >= at {
-            return Ok(());
+    fn announce(&self, st: &mut State) -> Notices {
+        self.done.notify_all();
+        let mut notices = Notices::default();
+        if st.write_err.is_none() && !st.closed {
+            while let Some(entry) = st.watches.first_entry() {
+                if entry.key().0 > st.written {
+                    break;
+                }
+                let ((_, id), watch) = entry.remove_entry();
+                notices.add(watch.to, id, Ok(()));
+            }
+            return notices;
         }
 
-        if let Some(e) = &st.write_err {
-            return Err(shared(e));
+        for ((at, id), watch) in std::mem::take(&mut st.watches) {
+            match verdict(st, at, watch.start) {
+                Some(verdict) => notices.add(watch.to, id, verdict),
+                None => {
+                    st.watches.insert((at, id), watch);
+                }
+            }
         }
 
-        Err(Box::new(Error::Closed))
+        notices
     }
 
     pub fn mode(&self) -> Mode {
@@ -1176,9 +1260,10 @@ impl Journal {
                 st.rewrite = true;
                 st.failures = st.failures.wrapping_add(1);
                 self.degraded.store(true, Ordering::SeqCst);
-                self.done.notify_all();
+                let notices = self.announce(&mut st);
                 self.room.notify_all();
                 drop(st);
+                notices.deliver();
                 self.signal();
 
                 Err(Box::new(SharedError(err)))
@@ -1325,14 +1410,17 @@ impl Journal {
         let mut st = self.mu.lock();
         st.attempts += 1;
         st.inflight.clear();
-        self.done.notify_all();
-        match err {
+        let notices = self.announce(&mut st);
+        let err = match err {
             Some(err) => err,
             None => match &st.write_err {
                 Some(e) => shared(e),
                 None => Box::new(Error::Closed),
             },
-        }
+        };
+        drop(st);
+        notices.deliver();
+        err
     }
 
     fn recover_empty(&self) -> Result<(), BoxError> {
@@ -1349,8 +1437,9 @@ impl Journal {
             st.write_err = None;
             self.degraded.store(false, Ordering::SeqCst);
         }
-        self.done.notify_all();
+        let notices = self.announce(&mut st);
         drop(st);
+        notices.deliver();
         if !recovered {
             self.signal();
         }
@@ -1405,8 +1494,9 @@ impl Journal {
             st.pending_len += pending_len;
             let err: Arc<dyn StdError + Send + Sync> = Arc::from(e);
             st.write_err = Some(err.clone());
-            self.done.notify_all();
+            let notices = self.announce(&mut st);
             drop(st);
+            notices.deliver();
 
             return Err(Box::new(SharedError(err)));
         }
@@ -1440,11 +1530,14 @@ impl Journal {
         st.attempts += 1;
         st.inflight.clear();
         if synced && st.failures != seen {
-            self.done.notify_all();
-            return Err(match &st.write_err {
+            let notices = self.announce(&mut st);
+            let err = match &st.write_err {
                 Some(e) => shared(e),
                 None => Box::new(Error::Closed),
-            });
+            };
+            drop(st);
+            notices.deliver();
+            return Err(err);
         }
         st.written = target;
         if synced && again && st.failures == seen {
@@ -1461,8 +1554,9 @@ impl Journal {
                 Ordering::SeqCst,
             );
         }
-        self.done.notify_all();
+        let notices = self.announce(&mut st);
         drop(st);
+        notices.deliver();
 
         if synced {
             self.note_written(pending_len as u64);
@@ -2822,17 +2916,18 @@ impl Journal {
 
         self.stop_writer();
 
-        let (mut err, active) = {
+        let (mut err, active, notices) = {
             let mut st = self.mu.lock();
             st.closed = true;
             let mut err = st.write_err.as_ref().map(shared);
             if !st.pending.is_empty() && err.is_none() {
                 err = Some(Box::new(Error::UnwrittenAtClose) as BoxError);
             }
-            self.done.notify_all();
+            let notices = self.announce(&mut st);
             self.room.notify_all();
-            (err, st.active)
+            (err, st.active, notices)
         };
+        notices.deliver();
 
         if let Err(sync_err) = self.sync_dirty()
             && err.is_none()
@@ -2870,7 +2965,7 @@ impl Journal {
     }
 
     pub fn abandon(&self) {
-        {
+        let notices = {
             let mut st = self.mu.lock();
             if st.closed {
                 return;
@@ -2879,9 +2974,11 @@ impl Journal {
             st.closed = true;
             st.pending.clear();
             st.pending_len = 0;
-            self.done.notify_all();
+            let notices = self.announce(&mut st);
             self.room.notify_all();
-        }
+            notices
+        };
+        notices.deliver();
 
         self.stop_writer();
 

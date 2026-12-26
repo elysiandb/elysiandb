@@ -8,6 +8,8 @@ use super::release::release_under_critical_pressure;
 
 pub const DEFAULT_DIRTY_FLUSH_BYTES: i64 = 256 << 20;
 pub const DIRTY_INTERVAL: Duration = Duration::from_millis(200);
+const DIRTY_FAST_INTERVAL: Duration = Duration::from_millis(20);
+const DIRTY_MEASURE_SHARE: u32 = 10;
 pub const WRITER_WAIT_LIMIT: Duration = Duration::from_secs(30);
 pub const BRAKE_PER_OP: Duration = Duration::from_millis(2);
 pub const BRAKE_LIMIT: Duration = Duration::from_millis(900);
@@ -23,6 +25,15 @@ pub fn write_brake(pressure: i64, start: i64, full: i64, ops: usize) -> Duration
     let nanos = BRAKE_PER_OP.as_nanos() as f64 * x * x * ops as f64;
 
     Duration::from_nanos(nanos.min(BRAKE_LIMIT.as_nanos() as f64) as u64)
+}
+
+fn measure_period(dirty: i64, flush: i64, took: Duration) -> Duration {
+    if dirty < flush / 2 {
+        return DIRTY_INTERVAL;
+    }
+
+    took.saturating_mul(DIRTY_MEASURE_SHARE)
+        .clamp(DIRTY_FAST_INTERVAL, DIRTY_INTERVAL)
 }
 
 impl Engine {
@@ -65,14 +76,23 @@ impl Engine {
     }
 
     pub(crate) fn dirty_loop(&self) {
-        self.every(DIRTY_INTERVAL, || {
-            if self.measure_dirty() >= self.dirty_flush_bytes() {
+        let mut period = DIRTY_INTERVAL;
+        let mut checked = Instant::now();
+        while !self.bell.wait_until(Instant::now() + period) {
+            let from = Instant::now();
+            let dirty = self.measure_dirty();
+            let flush = self.dirty_flush_bytes();
+            if dirty >= flush {
                 self.request_flush();
             }
+            period = measure_period(dirty, flush, from.elapsed());
 
-            self.follow_pressure();
-            self.check_disk();
-        });
+            if from.saturating_duration_since(checked) >= DIRTY_INTERVAL {
+                checked = from;
+                self.follow_pressure();
+                self.check_disk();
+            }
+        }
     }
 
     pub(crate) fn request_flush(&self) {
@@ -168,5 +188,25 @@ pub(crate) fn scaled(base: i64, level: Level) -> i64 {
         Level::High => base / 2,
         Level::Critical => base / 4,
         Level::Normal => base,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_dirty_pages_are_measured_more_often_from_half_the_threshold() {
+        let quick = Duration::from_micros(100);
+        assert_eq!(measure_period(49, 100, quick), DIRTY_INTERVAL);
+        assert_eq!(measure_period(50, 100, quick), DIRTY_FAST_INTERVAL);
+        assert_eq!(
+            measure_period(300, 100, Duration::from_millis(5)),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            measure_period(300, 100, Duration::from_secs(1)),
+            DIRTY_INTERVAL
+        );
     }
 }

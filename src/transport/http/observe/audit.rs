@@ -1,3 +1,4 @@
+use crate::ariane;
 use crate::httpd::RequestCtx;
 use crate::log::{self, Attr, Logger, ToValue};
 use crate::security;
@@ -7,6 +8,10 @@ use super::observe::request_id;
 const AUDIT_LOG: Logger = log::for_component("audit");
 
 pub fn audit(ctx: &RequestCtx, msg: &str, args: &[Attr<'_>]) {
+    if ariane::has_unsynced() {
+        return;
+    }
+
     audit_context(ctx)(msg, args);
 }
 

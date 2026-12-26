@@ -11,7 +11,7 @@ use super::header::DEFAULT_CONTENT_TYPE;
 use super::multipart::Form;
 use super::request::{MultipartFormError, Request};
 use super::response::{Response, StreamWriter};
-use super::server::{Long, LongPlace, Pass, PendingHold, ServerInner};
+use super::server::{Long, LongPlace, Pass, PendingHold, ServerInner, Unsettled};
 use super::uri::URI;
 
 pub type HijackHandler = Box<dyn FnOnce(&mut RequestCtx, &mut HijackConn) + Send>;
@@ -48,6 +48,8 @@ pub struct RequestCtx {
     place: Option<LongPlace>,
     pass: Option<Pass>,
     list_hold: Option<PendingHold>,
+    may_answer_later: bool,
+    unsettled: Option<Box<dyn Unsettled>>,
 }
 
 impl Default for RequestCtx {
@@ -89,6 +91,8 @@ impl RequestCtx {
             place: None,
             pass: None,
             list_hold: None,
+            may_answer_later: false,
+            unsettled: None,
         }
     }
 
@@ -132,6 +136,24 @@ impl RequestCtx {
         self.place = None;
         self.pass = None;
         self.list_hold = None;
+        self.may_answer_later = false;
+        self.unsettled = None;
+    }
+
+    pub(crate) fn may_answer_later(&self) -> bool {
+        self.may_answer_later
+    }
+
+    pub(crate) fn allow_later_answer(&mut self) {
+        self.may_answer_later = true;
+    }
+
+    pub(crate) fn answer_later(&mut self, write: Box<dyn Unsettled>) {
+        self.unsettled = Some(write);
+    }
+
+    pub(crate) fn take_unsettled(&mut self) -> Option<Box<dyn Unsettled>> {
+        self.unsettled.take()
     }
 
     pub(crate) fn set_server_places(&mut self, server: Arc<ServerInner>) {
