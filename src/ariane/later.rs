@@ -14,6 +14,8 @@ const BRAKE_WAIT_LIMIT: Duration = Duration::from_secs(1);
 pub(crate) struct Unsynced {
     pub(super) engine: Arc<Engine>,
     pub(super) ticket: Ticket,
+    first: Ticket,
+    after_stored: bool,
     start: u64,
     until: Option<Instant>,
     own: Option<Instant>,
@@ -22,6 +24,7 @@ pub(crate) struct Unsynced {
 struct Scope {
     engine: Arc<Engine>,
     unsynced: Option<Unsynced>,
+    stored: bool,
 }
 
 thread_local! {
@@ -40,10 +43,26 @@ pub(crate) fn collect<T>(engine: Arc<Engine>, f: impl FnOnce() -> T) -> (T, Opti
     SCOPE.set(Some(Scope {
         engine,
         unsynced: None,
+        stored: false,
     }));
     let _leave = Leave;
     let out = f();
-    (out, SCOPE.take().and_then(|scope| scope.unsynced))
+    let unsynced = SCOPE.take().and_then(|scope| {
+        let after_stored = scope.stored;
+        scope.unsynced.map(|write| Unsynced {
+            after_stored,
+            ..write
+        })
+    });
+    (out, unsynced)
+}
+
+pub(super) fn note_stored() {
+    SCOPE.with_borrow_mut(|scope| {
+        if let Some(scope) = scope {
+            scope.stored = true;
+        }
+    });
 }
 
 pub(crate) fn has_unsynced() -> bool {
@@ -113,6 +132,8 @@ impl Engine {
                     *slot = Some(Unsynced {
                         engine,
                         ticket: ticket.clone(),
+                        first: ticket.clone(),
+                        after_stored: false,
                         start,
                         until,
                         own,
@@ -130,10 +151,16 @@ impl Unsynced {
         Unsynced {
             engine: self.engine.clone(),
             ticket: self.ticket.clone(),
+            first: self.first.clone(),
+            after_stored: self.after_stored,
             start: self.start,
             until: self.until,
             own: self.own,
         }
+    }
+
+    pub(crate) fn first_is_durable(&self) -> bool {
+        self.after_stored || self.first.durable()
     }
 
     pub(crate) fn settled(&self) -> bool {

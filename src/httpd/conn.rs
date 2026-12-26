@@ -2,10 +2,11 @@ use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use super::listener::{throttle_sends, wait_writable};
+use super::workers::Lane;
 use crate::sync::Mutex;
 
 pub(crate) const SEND_BLOCK: usize = 64 << 10;
@@ -19,7 +20,7 @@ pub(crate) struct ConnInner {
     nonblocking: AtomicBool,
     given: AtomicUsize,
     whole: AtomicBool,
-    pub(crate) writes: AtomicBool,
+    lane: AtomicU8,
     remote: SocketAddr,
     local: SocketAddr,
 }
@@ -34,10 +35,22 @@ impl ConnInner {
             nonblocking: AtomicBool::new(false),
             given: AtomicUsize::new(0),
             whole: AtomicBool::new(false),
-            writes: AtomicBool::new(false),
+            lane: AtomicU8::new(Lane::Plain as u8),
             remote,
             local,
         }
+    }
+
+    pub(crate) fn lane(&self) -> Lane {
+        match self.lane.load(Ordering::Relaxed) {
+            n if n == Lane::Write as u8 => Lane::Write,
+            n if n == Lane::LongWrite as u8 => Lane::LongWrite,
+            _ => Lane::Plain,
+        }
+    }
+
+    pub(crate) fn set_lane(&self, lane: Lane) {
+        self.lane.store(lane as u8, Ordering::Relaxed);
     }
 
     pub(crate) fn fd(&self) -> RawFd {

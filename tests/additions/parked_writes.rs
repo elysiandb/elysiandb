@@ -10,10 +10,13 @@ use elysiandb::api;
 use elysiandb::ariane::LOG_FOLDER;
 use elysiandb::boot;
 use elysiandb::durable::{DirEntry, File, Fs, FsError, OpenFlags, OsFs};
+use elysiandb::gocompat::json::{Map, Value};
+use elysiandb::httpd::worker_limit;
 use elysiandb::security::{self, BasicUser, Role};
 use elysiandb::storage::{self, restoring};
 use elysiandb::sync::{Condvar, Mutex};
 
+use crate::fresh_segment::logged_by;
 use crate::hook::Setup;
 use crate::long_transfers::{KeptStore, Running, reopen, store_with, write_document};
 use crate::tempdir::TempDir;
@@ -28,6 +31,8 @@ struct DiskState {
     failing_once: bool,
     writes_held: bool,
     writes_failing: bool,
+    failing_after_one: bool,
+    synced: usize,
     failures: usize,
     blocked: usize,
     lost: Vec<Range>,
@@ -65,6 +70,8 @@ impl Disk {
             state.failing_once = false;
             state.held = true;
         } else if !state.failing {
+            state.synced += 1;
+            state.failing = std::mem::take(&mut state.failing_after_one);
             return Ok(());
         }
         state.failures += 1;
@@ -126,6 +133,18 @@ impl Disk {
         state.failing = failing;
         drop(state);
         self.changed.notify_all();
+    }
+
+    fn fail_after_one_more_sync(&self) {
+        let mut state = self.state.lock();
+        state.held = false;
+        state.failing_after_one = true;
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    fn synced(&self) -> usize {
+        self.state.lock().synced
     }
 
     fn failures(&self) -> usize {
@@ -288,7 +307,7 @@ struct Served {
 }
 
 fn served(durability: &str, segment_size: Option<i64>) -> Served {
-    served_as(durability, segment_size, false, -1)
+    served_as(durability, segment_size, false, -1, false)
 }
 
 fn served_as(
@@ -296,9 +315,11 @@ fn served_as(
     segment_size: Option<i64>,
     users: bool,
     queue_timeout_ms: i64,
+    schema: bool,
 ) -> Served {
     let setup = crate::hook::setup_with(|cfg| {
         cfg.api.hooks.enabled = false;
+        cfg.api.schema.enabled = schema;
         cfg.security.authentication.enabled = users;
         cfg.security.authentication.mode = "user".to_string();
         cfg.store.durability = durability.to_string();
@@ -609,7 +630,7 @@ fn test_a_shutdown_while_the_disk_fails_never_answers_success() {
 
 #[test]
 fn test_a_document_and_its_rights_survive_a_failing_disk_and_a_restart() {
-    let s = served_as("fsync", None, true, -1);
+    let s = served_as("fsync", None, true, -1, false);
     let account = r#"{"username":"admin","password":"password-one"}"#;
     let login = answer(&mut send(&s, "POST", "/api/security/login", account));
     let session = login
@@ -754,12 +775,225 @@ fn test_a_large_parked_answer_reaches_a_client_that_reads_late() {
     settled(&s);
 }
 
+fn typed(s: &Served) {
+    for name in ["books", "games"] {
+        let path = format!("/api/{name}");
+        assert_eq!(
+            status(&mut send(s, "POST", &path, r#"{"id":"d1"}"#)),
+            "HTTP/1.1 200 OK"
+        );
+    }
+}
+
+#[test]
+fn test_type_changes_are_answered_and_audited_once_the_disk_has_them() {
+    let s = served_as("fsync", None, false, -1, true);
+    typed(&s);
+    let fields = r#"{"fields":{}}"#;
+    let audits = [
+        "entity type created",
+        "schema changed",
+        "entities destroyed",
+    ];
+    let mut held = None;
+    let before = logged_by(|| {
+        let hold = Hold::new(&s.disk);
+        let writes = [
+            (
+                send(&s, "POST", "/api/films/create", fields),
+                "HTTP/1.1 200 OK",
+            ),
+            (
+                send(&s, "PUT", "/api/games/schema", fields),
+                "HTTP/1.1 200 OK",
+            ),
+            (
+                send(&s, "DELETE", "/api/books", ""),
+                "HTTP/1.1 204 No Content",
+            ),
+        ];
+        parked(&s, writes.len());
+        assert!(writes.iter().all(|(conn, _)| unanswered(conn)));
+        held = Some((hold, writes));
+    });
+    for audit in audits {
+        assert!(!before.contains(audit), "audited before the disk: {before}");
+    }
+
+    let after = logged_by(|| {
+        let (hold, mut writes) = held.take().expect("the writes");
+        drop(hold);
+        for (conn, expected) in &mut writes {
+            assert_eq!(status(conn), *expected);
+        }
+    });
+    for audit in audits {
+        assert_eq!(after.matches(audit).count(), 1, "{audit}: {after}");
+    }
+    settled(&s);
+}
+
+#[test]
+fn test_a_type_change_refused_by_the_disk_is_not_audited() {
+    let s = served_as("fsync", None, false, -1, true);
+    typed(&s);
+    let lines = logged_by(|| {
+        let hold = Hold::new(&s.disk);
+        let mut write = send(&s, "DELETE", "/api/books", "");
+        parked(&s, 1);
+        s.disk.set(false, true);
+        let got = answer(&mut write);
+        assert!(got.starts_with("HTTP/1.1 503"), "{got}");
+        drop(hold);
+    });
+    assert!(!lines.contains("entities destroyed"), "{lines}");
+    settled(&s);
+}
+
+#[test]
+fn test_without_schemas_a_document_named_schema_is_an_ordinary_write() {
+    let s = served("fsync", None);
+    typed(&s);
+    assert_eq!(
+        status(&mut send(&s, "POST", "/api/books", r#"{"id":"schema"}"#)),
+        "HTTP/1.1 200 OK"
+    );
+    let lines = logged_by(|| {
+        let hold = Hold::new(&s.disk);
+        let mut write = send(&s, "PUT", "/api/books/schema", r#"{"v":1}"#);
+        parked(&s, 1);
+        drop(hold);
+        assert_eq!(status(&mut write), "HTTP/1.1 200 OK");
+    });
+    assert!(!lines.contains("schema changed"), "{lines}");
+    settled(&s);
+}
+
+fn created_by_an_admin(s: &Served) -> TcpStream {
+    let conn = create_as_an_admin(s, r#"{"fields":{}}"#);
+    parked(s, 1);
+    conn
+}
+
+fn create_as_an_admin(s: &Served, body: &str) -> TcpStream {
+    let session = admin_session(s);
+    send_as(s, &session, "POST", "/api/films/create", body)
+}
+
+fn admin_session(s: &Served) -> String {
+    let account = r#"{"username":"admin","password":"password-one"}"#;
+    let login = answer(&mut send(s, "POST", "/api/security/login", account));
+    login
+        .lines()
+        .find_map(|line| line.strip_prefix("Set-Cookie: "))
+        .and_then(|value| value.split(';').next())
+        .expect("a session")
+        .to_string()
+}
+
+fn send_as(s: &Served, session: &str, method: &str, path: &str, body: &str) -> TcpStream {
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: h\r\nConnection: close\r\nCookie: {session}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    s.running.send(request.as_bytes())
+}
+
+#[test]
+fn test_creating_a_type_with_its_rights_costs_at_most_two_syncs() {
+    let s = served_as("fsync", None, true, -1, true);
+    let hold = Hold::new(&s.disk);
+    let before = s.disk.synced();
+    let mut write = created_by_an_admin(&s);
+    drop(hold);
+    assert_eq!(status(&mut write), "HTTP/1.1 200 OK");
+    let syncs = s.disk.synced() - before;
+    assert!(syncs <= 2, "{syncs} syncs");
+    settled(&s);
+}
+
+#[test]
+fn test_a_type_on_the_disk_is_audited_even_if_its_rights_are_not() {
+    let s = served_as("fsync", None, true, -1, true);
+    let lines = logged_by(|| {
+        let hold = Hold::new(&s.disk);
+        let mut write = created_by_an_admin(&s);
+        s.disk.fail_after_one_more_sync();
+        let got = answer(&mut write);
+        assert!(got.starts_with("HTTP/1.1 "), "{got}");
+        drop(hold);
+    });
+    assert_eq!(lines.matches("entity type created").count(), 1, "{lines}");
+    settled(&s);
+}
+
+#[test]
+fn test_a_type_written_on_its_worker_is_audited_even_if_its_rights_are_not_stored() {
+    let s = served_as("fsync", None, true, -1, true);
+    let body = format!(
+        r#"{{"fields":{{"{}":{{"type":"string"}}}}}}"#,
+        "f".repeat(17 << 20)
+    );
+    let lines = logged_by(|| {
+        s.disk.fail_after_one_more_sync();
+        let got = answer(&mut create_as_an_admin(&s, &body));
+        assert!(
+            got.starts_with("HTTP/1.1 503"),
+            "{}",
+            &got[..got.len().min(200)]
+        );
+        s.disk.set(false, false);
+    });
+    assert_eq!(
+        lines.matches("entity type created").count(),
+        1,
+        "{} bytes of log lines",
+        lines.len()
+    );
+    settled(&s);
+}
+
+#[test]
+fn test_a_type_change_is_audited_when_its_client_has_left() {
+    let s = served_as("fsync", None, false, -1, true);
+    typed(&s);
+    let lines = logged_by(|| {
+        let hold = Hold::new(&s.disk);
+        let write = send(&s, "DELETE", "/api/books", "");
+        parked(&s, 1);
+        drop(write);
+        drop(hold);
+        settled(&s);
+    });
+    assert_eq!(lines.matches("entities destroyed").count(), 1, "{lines}");
+}
+
+#[test]
+fn test_a_type_change_is_audited_when_the_server_is_stopping() {
+    let s = served_as("fsync", None, false, -1, true);
+    typed(&s);
+    let lines = logged_by(|| {
+        let hold = Hold::new(&s.disk);
+        let mut write = send(&s, "DELETE", "/api/books", "");
+        parked(&s, 1);
+        let server = s.running.server.clone();
+        let stopping = thread::spawn(move || server.shutdown_with_timeout(PATIENCE));
+        drop(hold);
+        assert_eq!(status(&mut write), "HTTP/1.1 204 No Content");
+        stopping
+            .join()
+            .expect("the shutdown")
+            .expect("within its time");
+    });
+    assert_eq!(lines.matches("entities destroyed").count(), 1, "{lines}");
+}
+
 #[test]
 fn test_no_write_is_refused_with_many_writers_on_a_held_disk() {
     let budget = crate::boot::connection_budget();
     assert!(budget >= 1000, "only {budget} connections may be opened");
     for writers in [200, 1000] {
-        let s = served_as("fsync", None, false, 0);
+        let s = served_as("fsync", None, false, 0, false);
         let hold = Hold::new(&s.disk);
         let mut writes: Vec<TcpStream> = (0..writers)
             .map(|id| send(&s, "PUT", &format!("/kv/k{id}"), "v"))
@@ -776,6 +1010,131 @@ fn test_no_write_is_refused_with_many_writers_on_a_held_disk() {
         }
         settled(&s);
     }
+}
+
+#[test]
+fn test_a_long_write_sent_behind_a_short_one_waits_for_its_own_place() {
+    let s = served("fsync", None);
+    let most = worker_limit() / 2;
+    for id in 0..=most {
+        let mut document = Map::from([("id".to_string(), Value::String("d".to_string()))]);
+        assert!(api::write_entity(format!("gone{id}").as_bytes(), &mut document).is_empty());
+    }
+    let hold = Hold::new(&s.disk);
+    let change = r#"[{"set":{"moved":1}}]"#;
+    let mut kept: Vec<TcpStream> = (0..most)
+        .map(|id| send(&s, "POST", &format!("/api/gone{id}/migrate"), change))
+        .collect();
+    wait_for("the migrations did not take their places", || {
+        s.running.server.path_view().serving == most as i64
+    });
+
+    let mut both = text("PUT", "/api/items", "{", "keep-alive");
+    both.push_str(&text(
+        "POST",
+        &format!("/api/gone{most}/migrate"),
+        change,
+        "close",
+    ));
+    let mut behind = s.running.send(both.as_bytes());
+    wait_for("the write before it was not answered", || {
+        !unanswered(&behind)
+    });
+    wait_for("the migration behind it did not queue", || {
+        let view = s.running.server.path_view();
+        view.serving == most as i64 && view.queued == 1
+    });
+
+    drop(hold);
+    for write in &mut kept {
+        assert_eq!(status(write), "HTTP/1.1 200 OK");
+    }
+    let got = answer(&mut behind);
+    assert!(got.contains("HTTP/1.1 400 Bad Request"), "{got}");
+    assert!(got.contains("HTTP/1.1 200 OK"), "{got}");
+    settled(&s);
+}
+
+#[test]
+fn test_as_many_long_writes_as_workers_wait_their_turn_without_a_time_limit() {
+    let s = served_as("fsync", None, false, 500, false);
+    let workers = worker_limit();
+    let running = workers / 2;
+    for id in 0..=workers {
+        let mut document = Map::from([("id".to_string(), Value::String("d".to_string()))]);
+        assert!(api::write_entity(format!("gone{id}").as_bytes(), &mut document).is_empty());
+    }
+    let hold = Hold::new(&s.disk);
+    let change = r#"[{"set":{"moved":1}}]"#;
+    let migrate = |id: usize| send(&s, "POST", &format!("/api/gone{id}/migrate"), change);
+    let mut kept: Vec<TcpStream> = (0..workers).map(migrate).collect();
+    wait_for("the migrations did not take their places", || {
+        let view = s.running.server.path_view();
+        view.serving == running as i64 && view.queued == (workers - running) as i64
+    });
+    let mut small = send(&s, "PUT", "/kv/small", "v");
+    parked(&s, 1);
+
+    thread::sleep(Duration::from_millis(1500));
+    assert!(
+        kept.iter().all(unanswered),
+        "a waiting migration was refused"
+    );
+    let mut over = migrate(workers);
+    assert_eq!(status(&mut over), "HTTP/1.1 503 Service Unavailable");
+
+    let server = s.running.server.clone();
+    let stopping = thread::spawn(move || server.shutdown_with_timeout(PATIENCE));
+    thread::sleep(Duration::from_millis(200));
+    assert!(!stopping.is_finished(), "the shutdown did not wait");
+
+    drop(hold);
+    for write in &mut kept {
+        assert_eq!(status(write), "HTTP/1.1 200 OK");
+    }
+    assert_eq!(status(&mut small), "HTTP/1.1 204 No Content");
+    stopping
+        .join()
+        .expect("the shutdown")
+        .expect("within its time");
+    settled(&s);
+}
+
+#[test]
+fn test_a_password_change_does_not_wait_for_the_long_writes() {
+    let s = served_as("fsync", None, true, -1, false);
+    let running = worker_limit() / 2;
+    for id in 0..running {
+        let mut document = Map::from([("id".to_string(), Value::String("d".to_string()))]);
+        assert!(api::write_entity(format!("gone{id}").as_bytes(), &mut document).is_empty());
+    }
+    let session = admin_session(&s);
+    let hold = Hold::new(&s.disk);
+    let change = r#"[{"set":{"moved":1}}]"#;
+    let mut kept: Vec<TcpStream> = (0..running)
+        .map(|id| {
+            let path = format!("/api/gone{id}/migrate");
+            send_as(&s, &session, "POST", &path, change)
+        })
+        .collect();
+    wait_for("the migrations did not take their places", || {
+        s.running.server.path_view().serving == running as i64
+    });
+
+    let path = "/api/security/user/admin/password";
+    let new = r#"{"password":"password-two"}"#;
+    let mut password = send_as(&s, &session, "PUT", path, new);
+    wait_for("the password change waited for the migrations", || {
+        let view = s.running.server.path_view();
+        view.serving == running as i64 + 1 && view.queued == 0
+    });
+
+    drop(hold);
+    assert_eq!(status(&mut password), "HTTP/1.1 200 OK");
+    for write in &mut kept {
+        assert_eq!(status(write), "HTTP/1.1 200 OK");
+    }
+    settled(&s);
 }
 
 #[test]

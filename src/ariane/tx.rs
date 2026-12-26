@@ -18,6 +18,7 @@ use super::entity::{
     DocRef, Entity, EntityState, Prepared, decode_doc, decode_map, is_too_deep_inferred_schema,
 };
 use super::indexkey::{RefPath, limited_document_refs, unique_document_refs};
+use super::later;
 use super::unreadable::Unreadable;
 use super::warm::{Warm, WarmDoc};
 
@@ -253,6 +254,7 @@ impl Engine {
             return Ok(());
         }
         self.wait_here(ticket)?;
+        later::note_stored();
         if let Some(until) = until {
             self.bell.wait_until(until);
         }
@@ -315,7 +317,10 @@ impl Engine {
             return Ok(());
         }
 
-        self.wait_here(ticket)
+        self.wait_here(ticket)?;
+        later::note_stored();
+
+        Ok(())
     }
 
     pub(super) fn log_write_failure(&self, err: &BoxError) {
