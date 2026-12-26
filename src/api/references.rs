@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -12,8 +13,8 @@ use crate::uuid;
 use super::listing::{CopyPaths, ListedIds};
 use super::relationship::{extract_sub_entities_keeping, merge_with_existing, relink_copies};
 use super::storage::{
-    ImportItem, ImportRejection, new_import_rejection, read_entity_by_id, schema_enabled,
-    schema_strict,
+    ImportItem, ImportRejection, new_import_rejection, read_entity_by_id, read_entity_bytes_by_id,
+    schema_enabled, schema_strict,
 };
 
 fn as_stored(doc: &Map) -> Option<Value> {
@@ -84,6 +85,10 @@ pub fn batch_end(
 }
 
 type DocKey = (Vec<u8>, Vec<u8>);
+
+type Docs = HashMap<DocKey, Arc<Map>>;
+
+type DecodedSchema = (Arc<[u8]>, Option<Arc<Map>>);
 
 const SCHEMAS: &[u8] = schema::SCHEMA_ENTITY.as_bytes();
 
@@ -180,35 +185,63 @@ pub(super) fn nested_errors(
 struct ImportCheck {
     listed: ListedIds,
     targets: HashSet<DocKey>,
-    overlay: HashMap<DocKey, Map>,
+    overlay: Docs,
     reset: HashSet<Vec<u8>>,
     written: HashSet<DocKey>,
+    schemas_read: RefCell<HashMap<Vec<u8>, DecodedSchema>>,
 }
 
 impl ImportCheck {
-    fn stored(&self, pending: &HashMap<DocKey, Map>, key: &DocKey) -> Option<Map> {
-        if let Some(doc) = pending.get(key) {
-            return Some(doc.clone());
-        }
-        if let Some(doc) = self.overlay.get(key) {
-            return Some(doc.clone());
+    fn in_import(&self, pending: &Docs, key: &DocKey) -> Option<Arc<Map>> {
+        pending
+            .get(key)
+            .or_else(|| self.overlay.get(key))
+            .map(Arc::clone)
+    }
+
+    fn stored(&self, pending: &Docs, key: &DocKey) -> Option<Arc<Map>> {
+        if let Some(doc) = self.in_import(pending, key) {
+            return Some(doc);
         }
         if self.reset.contains(&key.0) {
             return None;
         }
-        read_entity_by_id(&key.0, &key.1)
+        read_entity_by_id(&key.0, &key.1).map(Arc::new)
     }
 
-    fn holds(&self, pending: &HashMap<DocKey, Map>, key: &DocKey) -> bool {
+    fn holds(&self, pending: &Docs, key: &DocKey) -> bool {
         self.written.contains(key) || self.stored(pending, key).is_some()
     }
 
-    fn schema_of(&self, pending: &HashMap<DocKey, Map>, entity: &[u8]) -> Option<Map> {
-        self.stored(pending, &(SCHEMAS.to_vec(), entity.to_vec()))
+    fn schema_of(&self, pending: &Docs, entity: &[u8]) -> Option<Arc<Map>> {
+        let key = (SCHEMAS.to_vec(), entity.to_vec());
+        if let Some(doc) = self.in_import(pending, &key) {
+            return Some(doc);
+        }
+        if self.reset.contains(SCHEMAS) {
+            return None;
+        }
+        self.stored_schema(entity)
     }
 
-    fn breaks_schema(&self, pending: &HashMap<DocKey, Map>, entity: &[u8], doc: &Map) -> bool {
-        !schema_errors(self.schema_of(pending, entity), entity, doc).is_empty()
+    fn stored_schema(&self, entity: &[u8]) -> Option<Arc<Map>> {
+        let bytes = read_entity_bytes_by_id(SCHEMAS, entity)?;
+        if let Some((read, schema)) = self.schemas_read.borrow().get(entity)
+            && *read == bytes
+        {
+            return schema.clone();
+        }
+
+        let schema = decode_map(&bytes).ok().flatten().map(Arc::new);
+        self.schemas_read
+            .borrow_mut()
+            .insert(entity.to_vec(), (bytes, schema.clone()));
+
+        schema
+    }
+
+    fn breaks_schema(&self, pending: &Docs, entity: &[u8], doc: &Map) -> bool {
+        !schema_errors(|| self.schema_of(pending, entity), entity, doc).is_empty()
     }
 
     fn errors_of_a_schema_changed_by_the_import(
@@ -216,9 +249,9 @@ impl ImportCheck {
         entity: &[u8],
         doc: &Map,
     ) -> Vec<ValidationError> {
-        let errors = schema_errors(self.schema_of(&HashMap::new(), entity), entity, doc);
+        let errors = schema_errors(|| self.schema_of(&Docs::new(), entity), entity, doc);
         if errors.is_empty()
-            || !schema_errors(read_entity_by_id(SCHEMAS, entity), entity, doc).is_empty()
+            || !schema_errors(|| self.stored_schema(entity), entity, doc).is_empty()
         {
             return Vec::new();
         }
@@ -226,12 +259,7 @@ impl ImportCheck {
         errors
     }
 
-    fn update_schema(
-        &self,
-        entity: &[u8],
-        doc: &Map,
-        pending: &mut HashMap<DocKey, Map>,
-    ) -> Option<Refusal> {
+    fn update_schema(&self, entity: &[u8], doc: &Map, pending: &mut Docs) -> Option<Refusal> {
         if !schema_enabled() || entity == SCHEMAS {
             return None;
         }
@@ -243,25 +271,20 @@ impl ImportCheck {
         {
             return None;
         }
-        let merged = schema::merge_analyzed_schema(entity, current.as_ref(), doc)?;
-        if current.as_ref() == Some(&merged) {
+        let merged = schema::merge_analyzed_schema(entity, current.as_deref(), doc)?;
+        if current.as_deref() == Some(&merged) {
             return None;
         }
         self.write(SCHEMAS, merged, pending)
     }
 
-    fn write_sub(
-        &self,
-        mut sub: Map,
-        rank: usize,
-        pending: &mut HashMap<DocKey, Map>,
-    ) -> Option<Refusal> {
+    fn write_sub(&self, mut sub: Map, rank: usize, pending: &mut Docs) -> Option<Refusal> {
         let name = match sub.remove("@entity").as_ref() {
             Some(Value::String(s)) => s.as_bytes().to_vec(),
             _ => Vec::new(),
         };
         let key = (name, string_bytes(&sub, "id"));
-        let mut stored = self.stored(pending, &key);
+        let mut stored = self.stored(pending, &key).map(Arc::unwrap_or_clone);
         if let Some(stored) = &mut stored {
             relink_copies(stored, |entity, id| {
                 !self.listed.drops(entity, id)
@@ -269,7 +292,7 @@ impl ImportCheck {
             });
         }
         let merged = merge_with_existing(sub, stored);
-        let errors = schema_errors(self.schema_of(pending, &key.0), &key.0, &merged);
+        let errors = schema_errors(|| self.schema_of(pending, &key.0), &key.0, &merged);
         if !errors.is_empty() {
             return Some(match stored_reference_limit(&merged) {
                 Some(err) => Refusal::Limit(err),
@@ -284,12 +307,7 @@ impl ImportCheck {
         self.store(&key.0, merged, pending)
     }
 
-    fn write(
-        &self,
-        entity: &[u8],
-        mut doc: Map,
-        pending: &mut HashMap<DocKey, Map>,
-    ) -> Option<Refusal> {
+    fn write(&self, entity: &[u8], mut doc: Map, pending: &mut Docs) -> Option<Refusal> {
         if self.breaks_schema(pending, entity, &doc) {
             return first_limit(entity, &doc, &self.listed).map(Refusal::Limit);
         }
@@ -312,12 +330,7 @@ impl ImportCheck {
         self.store(entity, doc, pending)
     }
 
-    fn store(
-        &self,
-        entity: &[u8],
-        doc: Map,
-        pending: &mut HashMap<DocKey, Map>,
-    ) -> Option<Refusal> {
+    fn store(&self, entity: &[u8], doc: Map, pending: &mut Docs) -> Option<Refusal> {
         let stored = as_stored(&doc)?;
         if let Err(limit) = limited_document_refs(Some(&stored)) {
             return Some(Refusal::Limit(ariane::Error::from(limit)));
@@ -325,11 +338,11 @@ impl ImportCheck {
 
         let key = (entity.to_vec(), string_bytes(&doc, "id"));
         let err = self.update_schema(entity, &doc, pending);
-        pending.insert(key, doc);
+        pending.insert(key, Arc::new(doc));
         err
     }
 
-    fn keep(&mut self, pending: HashMap<DocKey, Map>) {
+    fn keep(&mut self, pending: Docs) {
         for (key, doc) in pending {
             self.written.insert(key.clone());
             if key.0 == SCHEMAS || self.targets.contains(&key) {
@@ -339,17 +352,21 @@ impl ImportCheck {
     }
 }
 
-fn schema_errors(current: Option<Map>, entity: &[u8], doc: &Map) -> Vec<ValidationError> {
+fn schema_errors(
+    current: impl FnOnce() -> Option<Arc<Map>>,
+    entity: &[u8],
+    doc: &Map,
+) -> Vec<ValidationError> {
     if !schema_enabled() || entity == SCHEMAS {
         return Vec::new();
     }
-    let Some(current) = current else {
+    let Some(current) = current() else {
         return Vec::new();
     };
     if !schema::is_manual_schema(entity, Some(&current)) {
         return Vec::new();
     }
-    schema::validate_entity_shared(entity, doc, &Arc::new(current))
+    schema::validate_entity_shared(entity, doc, &current)
 }
 
 pub fn import_reference_rejections<T: ImportItem>(
@@ -361,6 +378,7 @@ pub fn import_reference_rejections<T: ImportItem>(
         overlay: HashMap::new(),
         reset: HashSet::new(),
         written: HashSet::new(),
+        schemas_read: RefCell::default(),
     };
     for items in data.values() {
         for item in items.iter().filter_map(ImportItem::document) {
@@ -381,7 +399,7 @@ pub fn import_reference_rejections<T: ImportItem>(
                 rejections.push(new_import_rejection(entity, index, item, errs));
                 continue;
             }
-            let mut pending = HashMap::new();
+            let mut pending = Docs::new();
             match check.write(entity, item.clone(), &mut pending) {
                 None => check.keep(pending),
                 Some(refusal) => {
