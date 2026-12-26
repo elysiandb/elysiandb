@@ -920,6 +920,11 @@ fn cold_full_segment(
         }
     }
     e.close().unwrap_or_else(|err| panic!("{err}"));
+
+    let e = open(&opts, fs);
+    overwrite(&e, &mut want, 0, "moved-on");
+    e.checkpoint().unwrap_or_else(|err| panic!("{err}"));
+    e.close().unwrap_or_else(|err| panic!("{err}"));
     (opts, want)
 }
 
