@@ -24,9 +24,23 @@ pub(super) enum Route {
     UpdateList,
     Delete,
     Commit,
+    DropType,
+    CreateType,
+    Schema,
 }
 
-pub(super) fn later_route(method: &[u8], path: &[u8]) -> Option<Route> {
+impl Route {
+    fn audit(self) -> Option<&'static str> {
+        match self {
+            Route::DropType => Some("entities destroyed"),
+            Route::CreateType => Some("entity type created"),
+            Route::Schema => Some("schema changed"),
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn later_route(method: &[u8], path: &[u8], schema: bool) -> Option<Route> {
     let mut parts = path.strip_prefix(b"/")?.split(|&c| c == b'/');
     let root = parts.next()?;
     let name = parts.next().filter(|name| !name.is_empty())?;
@@ -42,8 +56,13 @@ pub(super) fn later_route(method: &[u8], path: &[u8]) -> Option<Route> {
         (b"POST", b"api", None, None) if !matches!(name, b"import" | b"restore" | b"query") => {
             Some(Route::Create)
         }
+        (b"POST", b"api", Some(b"create"), None) if schema && name != b"hook" => {
+            Some(Route::CreateType)
+        }
         (b"PUT", b"api", None, None) => Some(Route::UpdateList),
-        (b"PUT", b"api", Some(id), None) if id != b"schema" => Some(Route::Update),
+        (b"PUT", b"api", Some(b"schema"), None) if schema => Some(Route::Schema),
+        (b"PUT", b"api", Some(_), None) => Some(Route::Update),
+        (b"DELETE", b"api", None, None) => Some(Route::DropType),
         (b"DELETE", b"api", Some(_), None) => Some(Route::Delete),
         (b"POST", b"api", Some(_), Some(b"commit")) if name == b"tx" => Some(Route::Commit),
         _ => None,
@@ -86,7 +105,7 @@ impl Unsettled for PendingWrite {
                 send_write_failure(ctx, WriteFailure::Closed);
                 restore_request_id(ctx);
             }
-            Ok(()) => {}
+            Ok(()) => self.audit(ctx),
         }
         api::take_write_failure();
         observe::finish_deferred(ctx);
@@ -94,6 +113,13 @@ impl Unsettled for PendingWrite {
 }
 
 impl PendingWrite {
+    fn audit(&self, ctx: &RequestCtx) {
+        if let Some(message) = self.route.audit() {
+            let entity = ctx.param("entity");
+            observe::audit(ctx, message, crate::kv!["entity" => entity]);
+        }
+    }
+
     fn report(&self, ctx: &mut RequestCtx, err: BoxError) {
         let closed = matches!(
             goerrors::find::<ariane::Error>(err.as_ref()),
@@ -105,8 +131,13 @@ impl PendingWrite {
             Route::Update => Some("update"),
             Route::UpdateList => Some("update_list"),
             Route::Delete => Some("delete"),
+            Route::DropType => Some("delete_all"),
+            Route::CreateType | Route::Schema => Some("write"),
             Route::PutKey | Route::DeleteKey | Route::Commit => None,
         };
+        if self.route == Route::CreateType && self.write.first_is_durable() {
+            self.audit(ctx);
+        }
         if let Some(operation) = operation {
             let entity = ctx.param("entity").to_vec();
             api::storage::log_write_error(operation, &entity, Err(err));
@@ -147,7 +178,15 @@ mod tests {
 
     #[test]
     fn test_only_the_listed_write_routes_may_answer_later() {
-        let later = |method: &str, path: &str| later_route(method.as_bytes(), path.as_bytes());
+        let later =
+            |method: &str, path: &str| later_route(method.as_bytes(), path.as_bytes(), true);
+        let without_schemas =
+            |method: &str, path: &str| later_route(method.as_bytes(), path.as_bytes(), false);
+        assert_eq!(
+            without_schemas("PUT", "/api/items/schema"),
+            Some(Route::Update)
+        );
+        assert_eq!(without_schemas("POST", "/api/items/create"), None);
         assert_eq!(later("PUT", "/kv/k"), Some(Route::PutKey));
         assert_eq!(later("DELETE", "/kv/a*"), Some(Route::DeleteKey));
         assert_eq!(later("POST", "/api/items"), Some(Route::Create));
@@ -155,6 +194,9 @@ mod tests {
         assert_eq!(later("PUT", "/api/items/1"), Some(Route::Update));
         assert_eq!(later("DELETE", "/api/items/1"), Some(Route::Delete));
         assert_eq!(later("POST", "/api/tx/1/commit"), Some(Route::Commit));
+        assert_eq!(later("DELETE", "/api/items"), Some(Route::DropType));
+        assert_eq!(later("POST", "/api/items/create"), Some(Route::CreateType));
+        assert_eq!(later("PUT", "/api/items/schema"), Some(Route::Schema));
         for (method, path) in [
             ("GET", "/kv/k"),
             ("PUT", "/kv/"),
@@ -162,11 +204,8 @@ mod tests {
             ("POST", "/api/import"),
             ("POST", "/api/restore"),
             ("POST", "/api/query"),
-            ("DELETE", "/api/items"),
-            ("PUT", "/api/items/schema"),
             ("PUT", "/api/items/"),
             ("POST", "/api/items/migrate"),
-            ("POST", "/api/items/create"),
             ("POST", "/api/tx/begin"),
             ("POST", "/api/tx/1/rollback"),
             ("POST", "/api/tx/1/entity/items"),
@@ -174,6 +213,7 @@ mod tests {
             ("PUT", "/api/acl/bob/items"),
             ("DELETE", "/api/hook/items/1"),
             ("POST", "/api/hook/items"),
+            ("POST", "/api/hook/create"),
             ("POST", "/api/security/logout"),
             ("POST", "/save"),
             ("POST", "/reset"),

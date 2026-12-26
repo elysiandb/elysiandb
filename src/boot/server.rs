@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use crate::api::{self, WriteFailure};
 use crate::ariane::{self, ERR_WRITE_FAILED};
+use crate::globals;
 use crate::gocompat::json::append_string;
 use crate::httpd::{
     Admission, DEFAULT_MAX_REQUEST_BODY_SIZE, HEADER_EXPECT, Handler, RequestCtx, RequestHeader,
@@ -91,8 +92,9 @@ pub fn refuse_writes_without_disk(next: Handler) -> Handler {
         let refused = || engine.as_ref().map_or(0, |e| e.refused_writes());
         let before = refused();
         api::take_write_failure();
-        let route =
-            later_route(ctx.method(), ctx.uri().path_original()).filter(|_| ctx.may_answer_later());
+        let schema = globals::config().is_some_and(|cfg| cfg.api.schema.enabled);
+        let route = later_route(ctx.method(), ctx.uri().path_original(), schema)
+            .filter(|_| ctx.may_answer_later());
         match (route, &engine) {
             (Some(route), Some(engine)) => {
                 let ((), write) = ariane::collect(engine.clone(), || next(ctx));

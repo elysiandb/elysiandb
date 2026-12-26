@@ -20,6 +20,7 @@ use crate::process::free_port;
 use crate::tempdir::TempDir;
 
 const WRITES: usize = 40;
+const MIGRATION: &str = r#"[{"set":{"moved":1}}]"#;
 const PATIENCE: Duration = Duration::from_secs(60);
 
 fn config_file(dir: &Path, port: u16, workers: Option<&str>) -> PathBuf {
@@ -438,8 +439,11 @@ fn test_a_read_passes_when_writes_that_keep_their_worker_hold_all_theirs() {
     let mut writes: Vec<TcpStream> = (0..WRITES)
         .map(|id| {
             s.running.send(
-                format!("DELETE /api/gone{id} HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n")
-                    .as_bytes(),
+                format!(
+                    "POST /api/gone{id}/migrate HTTP/1.1\r\nHost: h\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{MIGRATION}",
+                    MIGRATION.len()
+                )
+                .as_bytes(),
             )
         })
         .collect();
@@ -457,7 +461,7 @@ fn test_a_read_passes_when_writes_that_keep_their_worker_hold_all_theirs() {
     drop(hold);
     for write in &mut writes {
         let got = answer(write);
-        assert!(got.starts_with("HTTP/1.1 204"), "{got}");
+        assert!(got.starts_with("HTTP/1.1 200 OK"), "{got}");
     }
 }
 

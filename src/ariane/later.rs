@@ -14,6 +14,7 @@ const BRAKE_WAIT_LIMIT: Duration = Duration::from_secs(1);
 pub(crate) struct Unsynced {
     pub(super) engine: Arc<Engine>,
     pub(super) ticket: Ticket,
+    first: Ticket,
     start: u64,
     until: Option<Instant>,
     own: Option<Instant>,
@@ -113,6 +114,7 @@ impl Engine {
                     *slot = Some(Unsynced {
                         engine,
                         ticket: ticket.clone(),
+                        first: ticket.clone(),
                         start,
                         until,
                         own,
@@ -130,10 +132,15 @@ impl Unsynced {
         Unsynced {
             engine: self.engine.clone(),
             ticket: self.ticket.clone(),
+            first: self.first.clone(),
             start: self.start,
             until: self.until,
             own: self.own,
         }
+    }
+
+    pub(crate) fn first_is_durable(&self) -> bool {
+        self.first.durable()
     }
 
     pub(crate) fn settled(&self) -> bool {
