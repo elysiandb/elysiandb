@@ -38,6 +38,7 @@ pub const LEGACY_CHECKPOINTS: &str = "legacy-checkpoint";
 pub const PAGE_WALK_EVERY: Duration = Duration::from_secs(15);
 pub const PAGE_VICTIMS_PER_CYCLE: usize = 4;
 pub const RELOCATE_BATCH: usize = 256;
+pub const RECLAIM_MIN_BUDGET: usize = 4096;
 pub const RECLAIM_ABOVE_BYTES: i64 = 128 << 20;
 pub const RECLAIM_QUIET_LOG: i64 = 16 << 20;
 pub const COMPACT_PAGES_ROUNDS: usize = 6;
@@ -177,7 +178,7 @@ pub(crate) struct CkptState {
     moving: VecDeque<Moving>,
     walk_again: bool,
     writes_at_clean: i64,
-    unbudgeted: bool,
+    min_budget: usize,
 }
 
 impl CkptState {
@@ -190,7 +191,7 @@ impl CkptState {
             moving: VecDeque::new(),
             walk_again: false,
             writes_at_clean: 0,
-            unbudgeted: false,
+            min_budget: 0,
         }
     }
 }
@@ -1478,11 +1479,12 @@ impl Engine {
 
     pub(crate) fn reclaim_round(&self) -> Result<(), BoxError> {
         *self.last_reclaim.lock() = Some(Instant::now());
-        if self.log_since_checkpoint() == 0 {
-            self.walk_pages_without_budget();
+        let least = if self.log_since_checkpoint() == 0 {
+            usize::MAX
         } else {
-            self.ckpt.lock().last_page_walk = None;
-        }
+            RECLAIM_MIN_BUDGET
+        };
+        self.walk_pages_next(least);
 
         let left = self.reclaim.fetch_sub(1, Ordering::SeqCst) - 1;
         self.pages.rotate()?;
@@ -1499,7 +1501,7 @@ impl Engine {
     pub fn compact_pages(&self) -> Result<usize, BoxError> {
         let before = self.pages.segment_sizes().len();
         for _ in 0..COMPACT_PAGES_ROUNDS {
-            self.walk_pages_without_budget();
+            self.walk_pages_next(usize::MAX);
 
             self.checkpoint_with(true)?;
         }
@@ -1507,10 +1509,10 @@ impl Engine {
         Ok(before.saturating_sub(self.pages.segment_sizes().len()))
     }
 
-    fn walk_pages_without_budget(&self) {
+    fn walk_pages_next(&self, least: usize) {
         let mut ck = self.ckpt.lock();
         ck.last_page_walk = None;
-        ck.unbudgeted = true;
+        ck.min_budget = ck.min_budget.max(least);
     }
 
     pub fn page_stats(&self) -> durable::PageStats {
@@ -1526,11 +1528,9 @@ impl Engine {
         let mut cleaning = Cleaning::default();
         let writes = self.pages.stats().writes;
         let written = (writes - std::mem::replace(&mut ck.writes_at_clean, writes)).max(0) as usize;
-        let budget = if std::mem::take(&mut ck.unbudgeted) {
-            usize::MAX
-        } else {
-            (written / 3).max(RELOCATE_BATCH)
-        };
+        let budget = (written / 3)
+            .max(RELOCATE_BATCH)
+            .max(std::mem::take(&mut ck.min_budget));
         let emptied = ck.moving.is_empty() && ck.walk_again;
         if !emptied
             && ck
