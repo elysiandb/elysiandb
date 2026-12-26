@@ -1,6 +1,5 @@
 use crate::acl;
 use crate::cache;
-use crate::engine;
 use crate::httpd::{RequestCtx, STATUS_FORBIDDEN, STATUS_NO_CONTENT};
 use crate::kv;
 use crate::security;
@@ -18,8 +17,7 @@ pub fn destroy_controller(ctx: &mut RequestCtx) {
         return;
     }
 
-    if engine::try_delete_all_entities(&entity) {
-        let _ = acl::delete_acl_for_entity_type(&entity);
+    if acl::delete_entities_with_acls(&entity) {
         observe::audit(
             ctx,
             "entities destroyed",
