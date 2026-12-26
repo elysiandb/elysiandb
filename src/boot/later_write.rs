@@ -57,7 +57,7 @@ pub(super) struct PendingWrite {
 
 impl Unsettled for PendingWrite {
     fn is_settled(&self) -> bool {
-        self.write.settled()
+        self.write.settled() && self.write.until().is_none_or(|at| at <= Instant::now())
     }
 
     fn watch(&self, id: u64, to: Arc<dyn Outbox>) -> Option<Verdict> {

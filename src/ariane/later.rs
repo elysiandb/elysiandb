@@ -16,6 +16,7 @@ pub(crate) struct Unsynced {
     pub(super) ticket: Ticket,
     start: u64,
     until: Option<Instant>,
+    own: Option<Instant>,
 }
 
 struct Scope {
@@ -88,6 +89,7 @@ impl Engine {
             if unwritten > UNWRITTEN_LIMIT {
                 return false;
             }
+            let own = until;
             let until = match until {
                 Some(until) => {
                     let pause = until.saturating_duration_since(Instant::now());
@@ -104,6 +106,7 @@ impl Engine {
                 Some(known) if known.ticket.same_journal(ticket) => {
                     known.ticket.raise(ticket);
                     known.until = known.until.max(until);
+                    known.own = known.own.max(own);
                 }
                 Some(_) => return false,
                 slot => {
@@ -112,6 +115,7 @@ impl Engine {
                         ticket: ticket.clone(),
                         start,
                         until,
+                        own,
                     });
                 }
             }
@@ -128,6 +132,7 @@ impl Unsynced {
             ticket: self.ticket.clone(),
             start: self.start,
             until: self.until,
+            own: self.own,
         }
     }
 
@@ -145,8 +150,8 @@ impl Unsynced {
 
     pub(crate) fn wait(&self) -> Verdict {
         self.engine.wait_here(&self.ticket)?;
-        if let Some(until) = self.until {
-            self.engine.bell.wait_until(until);
+        if let Some(own) = self.own {
+            self.engine.bell.wait_until(own);
         }
 
         Ok(())

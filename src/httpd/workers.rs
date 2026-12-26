@@ -347,7 +347,8 @@ impl Pool {
         };
         queue.push_back(waiting);
         let queued = queue.len();
-        let watch = expires.is_some() && (!served || queued > st.idle.len()) && st.idle_reserve > 0;
+        let blocked = write && st.writing + queued > st.write_limit;
+        let watch = expires.is_some() && (blocked || queued > st.idle.len()) && st.idle_reserve > 0;
         let worker = if served { st.idle.pop() } else { None };
         drop(st);
         if let Some(i) = worker {
@@ -453,6 +454,12 @@ fn run(shared: &Shared, slot: Option<usize>) {
                 return;
             }
             if let Some(job) = st.reserved.pop_front() {
+                if slot.is_some()
+                    && st.may_write()
+                    && let Some(other) = st.idle.pop()
+                {
+                    shared.wake[other].notify_one();
+                }
                 break (job, false);
             }
             if let Some(i) = slot {
@@ -804,6 +811,30 @@ mod shedding_tests {
         assert_eq!(ran.recv_timeout(patience), Ok("expired"));
         write.send(()).expect("release the write");
         other.send(()).expect("release the other job");
+    }
+
+    #[test]
+    fn test_a_write_queued_behind_one_not_yet_taken_still_expires() {
+        let pool = Pool::new("test-worker", 1 << 20, 4, 1);
+        let holding = block_write(&pool);
+        let (release, wait) = mpsc::channel::<()>();
+        let patience = Duration::from_secs(20);
+        pool.submit_write(
+            Box::new(move |_| {
+                let _ = wait.recv();
+            }),
+            Some(Instant::now() + patience),
+        );
+        let (done, ran) = mpsc::channel::<bool>();
+        pool.submit_write(
+            Box::new(move |turn| {
+                let _ = done.send(turn.expired);
+            }),
+            Some(Instant::now() + 20 * MS),
+        );
+        assert_eq!(ran.recv_timeout(patience), Ok(true));
+        release.send(()).expect("release the second write");
+        holding.send(()).expect("release the first write");
     }
 
     #[test]

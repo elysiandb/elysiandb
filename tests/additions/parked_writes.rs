@@ -755,6 +755,8 @@ fn test_a_large_parked_answer_reaches_a_client_that_reads_late() {
 
 #[test]
 fn test_no_write_is_refused_with_many_writers_on_a_held_disk() {
+    let budget = crate::boot::connection_budget();
+    assert!(budget >= 1000, "only {budget} connections may be opened");
     for writers in [200, 1000] {
         let s = served_as("fsync", None, false, 0);
         let hold = Hold::new(&s.disk);

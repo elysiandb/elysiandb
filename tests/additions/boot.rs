@@ -68,7 +68,7 @@ pub(crate) fn threads() -> usize {
     usize::try_from(unsafe { info.assume_init() }.pti_threadnum).expect("thread count")
 }
 
-fn connection_budget() -> usize {
+pub(crate) fn connection_budget() -> usize {
     let mut lim = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
