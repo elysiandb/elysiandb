@@ -1178,6 +1178,7 @@ pub fn plan<'g>(mut q: ListQuery<'_, 'g>) -> ListResult<'g> {
             &failure,
             &mut |d| v.verify(d),
             &mut |d| each(d),
+            None,
         );
     } else if q.count_only
         && q.sorts.is_empty()
@@ -1193,9 +1194,13 @@ pub fn plan<'g>(mut q: ListQuery<'_, 'g>) -> ListResult<'g> {
         res.total = total;
     } else {
         let (docs, total) = paginate(
-            |emit| {
+            |emit, seen| {
                 let mut verify = |d: &Doc| v.verify(d);
-                p.order_for(&q, &cand, needs_match, &failure, &mut verify, emit)
+                let skip = (!q.count_only).then_some(Skip {
+                    seen,
+                    offset: q.offset,
+                });
+                p.order_for(&q, &cand, needs_match, &failure, &mut verify, emit, skip)
             },
             q.offset,
             q.limit,
@@ -1494,6 +1499,45 @@ pub fn deadline_from_config() -> Option<Instant> {
     None
 }
 
+struct Skip<'a> {
+    seen: &'a Cell<i64>,
+    offset: i64,
+}
+
+impl Skip<'_> {
+    fn group(&self, seqs: &[u32], cand: &Candidates, needs_match: bool) -> bool {
+        let Some(count) = counted_without_reading(seqs, cand, needs_match) else {
+            return false;
+        };
+        let seen = self.seen.get() + count;
+        if seen > self.offset {
+            return false;
+        }
+        self.seen.set(seen);
+
+        true
+    }
+}
+
+fn counted_without_reading(seqs: &[u32], cand: &Candidates, needs_match: bool) -> Option<i64> {
+    if !needs_match {
+        return Some(seqs.len() as i64);
+    }
+
+    let mut count = 0;
+    for &seq in seqs {
+        if !cand.all && !cand.set.has(seq) {
+            continue;
+        }
+        if !cand.exact.as_ref().is_some_and(|e| e.has(seq)) {
+            return None;
+        }
+        count += 1;
+    }
+
+    Some(count)
+}
+
 impl Planner {
     fn direct_page(&mut self, q: &ListQuery<'_, '_>) -> Option<(Vec<Doc>, usize)> {
         let sorts = effective_sorts(q);
@@ -1532,6 +1576,7 @@ impl Planner {
         Some((docs, snap.len()))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn order_for(
         &mut self,
         q: &ListQuery<'_, '_>,
@@ -1540,6 +1585,7 @@ impl Planner {
         failure: &ReadFailure,
         verify: &mut dyn FnMut(&Doc) -> bool,
         emit: &mut dyn FnMut(Doc) -> bool,
+        skip: Option<Skip<'_>>,
     ) {
         let mut snap = self.snap.clone();
         let sorts = effective_sorts(q);
@@ -1591,7 +1637,14 @@ impl Planner {
                 return;
             }
 
-            walk_sort_groups(&view, primary.ascending, &mut |seqs| {
+            walk_sort_groups(&view, primary.ascending, &mut |seqs, has_value| {
+                if has_value
+                    && skip
+                        .as_ref()
+                        .is_some_and(|skip| skip.group(seqs, cand, needs_match))
+                {
+                    return true;
+                }
                 let docs: Vec<Doc> = seqs.iter().filter_map(|&seq| accept(seq)).collect();
                 let sorted = sort_group(docs, &sorts[1..], failure);
                 if failure.met() {
@@ -1749,7 +1802,7 @@ fn iterate_candidates(
 }
 
 fn paginate(
-    src: impl FnOnce(&mut dyn FnMut(Doc) -> bool),
+    src: impl FnOnce(&mut dyn FnMut(Doc) -> bool, &Cell<i64>),
     offset: i64,
     limit: i64,
     count_all: bool,
@@ -1757,17 +1810,91 @@ fn paginate(
     let offset = offset.max(0);
 
     let mut docs: Vec<Doc> = Vec::new();
-    let mut n: i64 = 0;
-    src(&mut |d| {
-        if n >= offset && (limit <= 0 || (docs.len() as i64) < limit) {
-            docs.push(d);
-        }
-        n += 1;
+    let n = Cell::new(0i64);
+    src(
+        &mut |d| {
+            if n.get() >= offset && (limit <= 0 || (docs.len() as i64) < limit) {
+                docs.push(d);
+            }
+            n.set(n.get() + 1);
 
-        count_all || limit <= 0 || (docs.len() as i64) < limit || n < offset
+            count_all || limit <= 0 || (docs.len() as i64) < limit || n.get() < offset
+        },
+        &n,
+    );
+
+    (docs, n.get() as usize)
+}
+
+const REVERSE_WINDOW: i64 = 256;
+
+enum Run<'a> {
+    Held(&'a [u32]),
+    Range(i64, i64),
+}
+
+fn walk_runs_down(view: &IndexView, mut end: i64, f: &mut dyn FnMut(Run<'_>) -> bool) -> bool {
+    let mut seqs: Vec<u32> = Vec::new();
+    let mut starts: Vec<usize> = Vec::new();
+    let mut first: Vec<u8> = Vec::new();
+    let mut payload: Vec<u8> = Vec::new();
+
+    while end >= 0 {
+        let low = (end - REVERSE_WINDOW + 1).max(0);
+        seqs.clear();
+        starts.clear();
+        let mut i = low;
+        view.ascend_at(low, |key, seq| {
+            let current = key_payload(key);
+            if seqs.is_empty() || current != payload.as_slice() {
+                if seqs.is_empty() {
+                    first.clear();
+                    first.extend_from_slice(current);
+                }
+                starts.push(seqs.len());
+                payload.clear();
+                payload.extend_from_slice(current);
+            }
+            seqs.push(seq);
+            i += 1;
+            i <= end
+        });
+        if seqs.is_empty() {
+            return true;
+        }
+
+        let head = view.rank(&first);
+        let partial = head < low;
+        if partial && starts.len() == 1 {
+            if !f(Run::Range(head, end)) {
+                return false;
+            }
+            end = head - 1;
+            continue;
+        }
+
+        let whole = usize::from(partial);
+        let mut upper = seqs.len();
+        for &start in starts[whole..].iter().rev() {
+            if !f(Run::Held(&seqs[start..upper])) {
+                return false;
+            }
+            upper = start;
+        }
+        end = low + upper as i64 - 1;
+    }
+
+    true
+}
+
+fn range_seqs(view: &IndexView, start: i64, end: i64) -> Vec<u32> {
+    let mut seqs: Vec<u32> = Vec::with_capacity((end - start + 1).max(0) as usize);
+    emit_range(view, start, end, &mut |seq| {
+        seqs.push(seq);
+        true
     });
 
-    (docs, n as usize)
+    seqs
 }
 
 fn group_end(view: &IndexView, i: i64) -> i64 {
@@ -1818,22 +1945,23 @@ pub(crate) fn walk_sort_index_from(
         return;
     }
 
-    let mut end = missing_start - 1;
-    while end >= 0 {
-        let start = group_start(view, end);
-        let size = end - start + 1;
-        if skip >= size {
-            skip -= size;
-            end = start - 1;
-            continue;
-        }
-
-        if !emit_range(view, start + skip, end, f) {
+    if skip < missing_start {
+        let target = missing_start - 1 - skip;
+        let start = group_start(view, target);
+        let end = group_end(view, target);
+        if !emit_range(view, start + skip - (missing_start - 1 - end), end, f) {
             return;
         }
-
+        let more = walk_runs_down(view, start - 1, &mut |run| match run {
+            Run::Held(seqs) => seqs.iter().all(|&seq| f(seq)),
+            Run::Range(start, end) => emit_range(view, start, end, f),
+        });
+        if !more {
+            return;
+        }
         skip = 0;
-        end = start - 1;
+    } else {
+        skip -= missing_start;
     }
 
     if missing_start + skip < total {
@@ -1845,41 +1973,47 @@ fn walk_sort_index(view: &IndexView, ascending: bool, f: &mut dyn FnMut(u32) -> 
     walk_sort_index_from(view, ascending, 0, f);
 }
 
-fn walk_sort_groups(view: &IndexView, ascending: bool, f: &mut dyn FnMut(&[u32]) -> bool) {
+fn walk_sort_groups(view: &IndexView, ascending: bool, f: &mut dyn FnMut(&[u32], bool) -> bool) {
     let missing_start = view.rank(&[SORT_RANK_MISSING]);
     let total = view.len();
 
-    let mut group = |start: i64, end: i64| -> bool {
-        let mut seqs: Vec<u32> = Vec::with_capacity((end - start + 1).max(0) as usize);
-        emit_range(view, start, end, &mut |seq| {
+    if ascending {
+        let mut seqs: Vec<u32> = Vec::new();
+        let mut payload: Vec<u8> = Vec::new();
+        let mut i = 0;
+        let mut stopped = false;
+        view.ascend_at(0, |key, seq| {
+            if i >= missing_start {
+                return false;
+            }
+            i += 1;
+            let current = key_payload(key);
+            if !seqs.is_empty() && current != payload.as_slice() {
+                if !f(&seqs, true) {
+                    stopped = true;
+                    return false;
+                }
+                seqs.clear();
+            }
+            if seqs.is_empty() {
+                payload.clear();
+                payload.extend_from_slice(current);
+            }
             seqs.push(seq);
             true
         });
-        f(&seqs)
-    };
-
-    if ascending {
-        let mut i = 0;
-        while i < missing_start {
-            let end = group_end(view, i);
-            if !group(i, end) {
-                return;
-            }
-            i = end + 1;
+        if stopped || (!seqs.is_empty() && !f(&seqs, true)) {
+            return;
         }
-    } else {
-        let mut end = missing_start - 1;
-        while end >= 0 {
-            let start = group_start(view, end);
-            if !group(start, end) {
-                return;
-            }
-            end = start - 1;
-        }
+    } else if !walk_runs_down(view, missing_start - 1, &mut |run| match run {
+        Run::Held(seqs) => f(seqs, true),
+        Run::Range(start, end) => f(&range_seqs(view, start, end), true),
+    }) {
+        return;
     }
 
     if missing_start < total {
-        group(missing_start, total - 1);
+        f(&range_seqs(view, missing_start, total - 1), false);
     }
 }
 
