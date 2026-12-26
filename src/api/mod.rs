@@ -79,4 +79,4 @@ pub use storage::{
 pub use unreadable::{
     Report, UnreadableReports, forget_unreadable_reports, read_document, report_unreadable,
 };
-pub(crate) use unreadable::{decode_bytes, decode_stored, stored_bytes};
+pub(crate) use unreadable::{decode_bytes, decode_stored, find_document, stored_bytes};

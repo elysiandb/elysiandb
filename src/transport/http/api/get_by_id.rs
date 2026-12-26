@@ -1,5 +1,6 @@
 use crate::acl::{self, ReadMode};
 use crate::api::{self, GuardError};
+use crate::ariane::Unreadable;
 use crate::cache;
 use crate::engine;
 use crate::gocompat::json::{self, Map};
@@ -48,60 +49,65 @@ pub fn get_by_id_controller(ctx: &mut RequestCtx) {
         cache::Stamp::default()
     };
 
-    let mut data = match api::read_document(&entity, &id) {
-        Ok(Some(data)) => data,
-        Ok(None) => {
-            ctx.set_status_code(STATUS_NOT_FOUND);
-            ctx.response.header.set("X-Elysian-Cache", "MISS");
-            ctx.set_body_string("Entity not found");
-
-            return;
-        }
-        Err(_) => {
-            return match acl::read_mode_for(&username, &entity) {
-                Ok(ReadMode::ReadNone) => deny(ctx),
-                _ => send_guard_error(ctx, GuardError::Unreadable),
-            };
-        }
+    let (doc, stored) = match api::find_document(&entity, &id) {
+        Ok(Some(found)) => found,
+        Ok(None) => return not_found(ctx),
+        Err(_) => return unreadable(ctx, &username, &entity),
     };
 
-    match acl::can_read_entity(&username, &entity, &data) {
-        Ok(true) => {}
-        Ok(false) => return deny(ctx),
-        Err(_) => return send_guard_error(ctx, GuardError::Unreadable),
-    }
+    let post_read = hooks_enabled() && entity_has_post_read_hooks(&entity);
+    let plain = !post_read && fields.is_empty() && includes_param.is_empty();
+    let mode = plain.then(|| acl::read_mode_for(&username, &entity));
+    let as_stored =
+        matches!(mode, Some(Ok(ReadMode::ReadAll))) && json::is_canonical_object(&stored);
 
-    if !includes_param.is_empty() {
-        let mut list = vec![data];
-        if let Err(err) = api::read_includes(&mut list, &includes_param) {
-            return send_guard_error(ctx, err);
-        }
-        data = list.pop().unwrap_or_default();
-    }
-
-    if !fields.is_empty() {
-        data = engine::filter_fields(&data, &fields);
-    }
-
-    let response = if hooks_enabled() && entity_has_post_read_hooks(&entity) {
-        if admission_refused(ctx) {
-            return;
-        }
-        let guard = request_guard(ctx);
-        let doc = hook_request(&username).with_guard(guard.clone()).post_read(
-            hook_entity(&entity).unwrap_or_default(),
-            &hook::document_from_json(&data),
-        );
-        if guard_stopped(ctx, &guard) {
-            release_document(&doc);
-            return;
-        }
-
-        let response = marshal_document(&doc);
-        release_document(&doc);
-        response
+    let response = if as_stored {
+        Ok(stored.to_vec())
     } else {
-        marshal_map(&data)
+        let mut data = match api::decode_bytes(&doc, &stored) {
+            Ok(Some(data)) => data,
+            Ok(None) => return not_found(ctx),
+            Err(_) => return unreadable(ctx, &username, &entity),
+        };
+
+        match may_read(mode, &username, &entity, &data) {
+            Ok(true) => {}
+            Ok(false) => return deny(ctx),
+            Err(_) => return send_guard_error(ctx, GuardError::Unreadable),
+        }
+
+        if !includes_param.is_empty() {
+            let mut list = vec![data];
+            if let Err(err) = api::read_includes(&mut list, &includes_param) {
+                return send_guard_error(ctx, err);
+            }
+            data = list.pop().unwrap_or_default();
+        }
+
+        if !fields.is_empty() {
+            data = engine::filter_fields(&data, &fields);
+        }
+
+        if post_read {
+            if admission_refused(ctx) {
+                return;
+            }
+            let guard = request_guard(ctx);
+            let doc = hook_request(&username).with_guard(guard.clone()).post_read(
+                hook_entity(&entity).unwrap_or_default(),
+                &hook::document_from_json(&data),
+            );
+            if guard_stopped(ctx, &guard) {
+                release_document(&doc);
+                return;
+            }
+
+            let response = marshal_document(&doc);
+            release_document(&doc);
+            response
+        } else {
+            marshal_map(&data)
+        }
     };
 
     let response = match response {
@@ -123,6 +129,36 @@ pub fn get_by_id_controller(ctx: &mut RequestCtx) {
     ctx.response.header.set("X-Elysian-Cache", "MISS");
     ctx.set_status_code(STATUS_OK);
     ctx.set_body(response);
+}
+
+fn may_read(
+    mode: Option<Result<ReadMode, Unreadable>>,
+    username: &[u8],
+    entity: &[u8],
+    data: &Map,
+) -> Result<bool, Unreadable> {
+    let Some(mode) = mode else {
+        return acl::can_read_entity(username, entity, data);
+    };
+
+    Ok(match mode? {
+        ReadMode::ReadAll => true,
+        ReadMode::ReadOwned => acl::owned_by(data, username),
+        ReadMode::ReadNone => false,
+    })
+}
+
+fn not_found(ctx: &mut RequestCtx) {
+    ctx.set_status_code(STATUS_NOT_FOUND);
+    ctx.response.header.set("X-Elysian-Cache", "MISS");
+    ctx.set_body_string("Entity not found");
+}
+
+fn unreadable(ctx: &mut RequestCtx, username: &[u8], entity: &[u8]) {
+    match acl::read_mode_for(username, entity) {
+        Ok(ReadMode::ReadNone) => deny(ctx),
+        _ => send_guard_error(ctx, GuardError::Unreadable),
+    }
 }
 
 fn deny(ctx: &mut RequestCtx) {

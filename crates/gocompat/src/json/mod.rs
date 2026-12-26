@@ -1,3 +1,4 @@
+mod canonical;
 mod decode;
 mod encode;
 mod error;
@@ -8,6 +9,7 @@ mod scanner;
 mod stream;
 mod value;
 
+pub use canonical::is_canonical_object;
 pub use decode::{
     Base64Bytes, Decode, DecodeQuoted, DecodeState, MapKey, RawMessage, decode_quoted,
     decode_slice_elements, unmarshal, unquote_bytes,
