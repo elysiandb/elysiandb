@@ -10,6 +10,8 @@ use elysiandb::api;
 use elysiandb::ariane::LOG_FOLDER;
 use elysiandb::boot;
 use elysiandb::durable::{DirEntry, File, Fs, FsError, OpenFlags, OsFs};
+use elysiandb::gocompat::json::{Map, Value};
+use elysiandb::httpd::worker_limit;
 use elysiandb::security::{self, BasicUser, Role};
 use elysiandb::storage::{self, restoring};
 use elysiandb::sync::{Condvar, Mutex};
@@ -970,6 +972,49 @@ fn test_no_write_is_refused_with_many_writers_on_a_held_disk() {
         }
         settled(&s);
     }
+}
+
+#[test]
+fn test_a_long_write_sent_behind_a_short_one_waits_for_its_own_place() {
+    let s = served("fsync", None);
+    let most = worker_limit() / 2;
+    for id in 0..=most {
+        let mut document = Map::from([("id".to_string(), Value::String("d".to_string()))]);
+        assert!(api::write_entity(format!("gone{id}").as_bytes(), &mut document).is_empty());
+    }
+    let hold = Hold::new(&s.disk);
+    let change = r#"[{"set":{"moved":1}}]"#;
+    let mut kept: Vec<TcpStream> = (0..most)
+        .map(|id| send(&s, "POST", &format!("/api/gone{id}/migrate"), change))
+        .collect();
+    wait_for("the migrations did not take their places", || {
+        s.running.server.path_view().serving == most as i64
+    });
+
+    let mut both = text("PUT", "/api/items", "{", "keep-alive");
+    both.push_str(&text(
+        "POST",
+        &format!("/api/gone{most}/migrate"),
+        change,
+        "close",
+    ));
+    let mut behind = s.running.send(both.as_bytes());
+    wait_for("the write before it was not answered", || {
+        !unanswered(&behind)
+    });
+    wait_for("the migration behind it did not queue", || {
+        let view = s.running.server.path_view();
+        view.serving == most as i64 && view.queued == 1
+    });
+
+    drop(hold);
+    for write in &mut kept {
+        assert_eq!(status(write), "HTTP/1.1 200 OK");
+    }
+    let got = answer(&mut behind);
+    assert!(got.contains("HTTP/1.1 400 Bad Request"), "{got}");
+    assert!(got.contains("HTTP/1.1 200 OK"), "{got}");
+    settled(&s);
 }
 
 #[test]

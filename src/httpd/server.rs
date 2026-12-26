@@ -25,7 +25,9 @@ use super::received::{MAX_RECEIVED_BYTES, Received, ReceivedHold};
 use super::request::{
     DEFAULT_MAX_REQUEST_BODY_SIZE, HeadError, MSG_REQUEST_TIMEOUT, RequestError, quiet_io,
 };
-use super::workers::{Job, Overload, Pool, PoolView, RESERVE_WORKERS, Turn, pool, started_pool};
+use super::workers::{
+    Job, Lane, Overload, Pool, PoolView, RESERVE_WORKERS, Turn, pool, started_pool,
+};
 use crate::kv;
 use crate::log::{self, Logger, Throttle, ToValue, for_component};
 use crate::metrics::{self, PathTimes};
@@ -107,7 +109,7 @@ pub struct ServerConfig {
     pub handler: Handler,
     pub header_received: Option<HeaderReceived>,
     pub reserved: Option<Reserved>,
-    pub writes: Option<Reserved>,
+    pub writes: Option<fn(&RequestHeader) -> Lane>,
     pub admission: Option<Admission>,
     pub workers: usize,
     pub queue_timeout: Duration,
@@ -955,7 +957,7 @@ impl ServerInner {
         st.reserved = false;
         st.hooked = false;
         st.whole = false;
-        st.inner.writes.store(false, Ordering::Relaxed);
+        st.inner.set_lane(Lane::Plain);
     }
 
     fn hold_of<'a>(&self, st: &'a mut ConnState) -> &'a mut ReceivedHold {
@@ -1148,8 +1150,8 @@ impl ServerInner {
                 st.hooked = true;
             }
             st.reserved = self.cfg.reserved.is_some_and(|f| f(h));
-            let writes = self.cfg.writes.is_some_and(|f| f(h));
-            st.inner.writes.store(writes, Ordering::Relaxed);
+            st.inner
+                .set_lane(self.cfg.writes.map_or(Lane::Plain, |f| f(h)));
             if h.may_continue() && st.interim.is_none() && !st.inner.write_deadline_passed() {
                 st.interim = Some(0);
             }
@@ -1680,10 +1682,9 @@ impl ServerInner {
             return;
         }
         let wrap = |st: ConnState| -> Job { Box::new(move |turn| server.run_conn(st, &turn)) };
-        let submitted = if st.inner.writes.load(Ordering::Relaxed) {
-            self.pool().submit_http_write(st, now, expires, wrap)
-        } else {
-            self.pool().submit_http(st, now, expires, wrap)
+        let submitted = match st.inner.lane() {
+            Lane::Plain => self.pool().submit_http(st, now, expires, wrap),
+            lane => self.pool().submit_http_write(st, now, expires, wrap, lane),
         };
         if let Err((st, overload)) = submitted {
             self.shed(st, overload);
@@ -1953,12 +1954,11 @@ impl ServerInner {
         st.queued_at = Some(Instant::now());
         let server = self.clone();
         let reserved = st.reserved;
-        let writes = st.inner.writes.load(Ordering::Relaxed);
+        let lane = st.inner.lane();
         let job: Job = Box::new(move |turn| server.run_conn(st, &turn));
-        if writes {
-            self.pool().submit_write(job, None);
-        } else {
-            self.pool().submit(job, reserved, None);
+        match lane {
+            Lane::Plain => self.pool().submit(job, reserved, None),
+            lane => self.pool().submit_write(job, lane, None),
         }
     }
 
@@ -2110,7 +2110,7 @@ impl ServerInner {
         guard: &OpenGuard<'_>,
         serving: &ServingMark<'_>,
     ) -> Outcome {
-        let writing = st.inner.writes.load(Ordering::Relaxed);
+        let running = st.inner.lane();
         let name = self.server_name().to_string();
         let mut ctx = RequestCtx::new();
         ctx.attach(
@@ -2335,7 +2335,8 @@ impl ServerInner {
             if reserve && !st.reserved {
                 return Outcome::Requeue(st);
             }
-            if !writing && st.inner.writes.load(Ordering::Relaxed) {
+            let next = st.inner.lane();
+            if next != Lane::Plain && next != running {
                 return Outcome::Queue(st);
             }
         }

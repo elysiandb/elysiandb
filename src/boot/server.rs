@@ -9,8 +9,8 @@ use crate::ariane::{self, ERR_WRITE_FAILED};
 use crate::globals;
 use crate::gocompat::json::append_string;
 use crate::httpd::{
-    Admission, DEFAULT_MAX_REQUEST_BODY_SIZE, HEADER_EXPECT, Handler, RequestCtx, RequestHeader,
-    STATUS_BAD_REQUEST, STATUS_INSUFFICIENT_STORAGE, STATUS_INTERNAL_SERVER_ERROR,
+    Admission, DEFAULT_MAX_REQUEST_BODY_SIZE, HEADER_EXPECT, Handler, Lane, RequestCtx,
+    RequestHeader, STATUS_BAD_REQUEST, STATUS_INSUFFICIENT_STORAGE, STATUS_INTERNAL_SERVER_ERROR,
     STATUS_SERVICE_UNAVAILABLE, Server, ServerConfig, bind_tcp4,
 };
 use crate::httprouter::{Router, trim_slashes};
@@ -241,9 +241,9 @@ fn reserved_route(h: &RequestHeader) -> bool {
     path == b"/health" || path == b"/ready"
 }
 
-fn write_route(h: &RequestHeader) -> bool {
+fn write_lane(h: &RequestHeader) -> Lane {
     if h.is_get() || h.is_head() || h.is_options() {
-        return false;
+        return Lane::Plain;
     }
     let uri = h.request_uri();
     let path = match uri.iter().position(|&c| c == b'?') {
@@ -254,7 +254,14 @@ fn write_route(h: &RequestHeader) -> bool {
         path,
         b"/api/query" | b"/api/security/login" | b"/api/security/logout" | b"/api/restore"
     ) || path.starts_with(b"/api/tx/") && !path.ends_with(b"/commit");
-    !reads && (path.starts_with(b"/api/") || path.starts_with(b"/kv/"))
+    if reads || !(path.starts_with(b"/api/") || path.starts_with(b"/kv/")) {
+        return Lane::Plain;
+    }
+    let schema = globals::config().is_some_and(|cfg| cfg.api.schema.enabled);
+    match later_route(h.method(), path, schema) {
+        Some(_) => Lane::Write,
+        None => Lane::LongWrite,
+    }
 }
 
 pub fn new_http_server() -> Server {
@@ -265,7 +272,7 @@ pub fn new_http_server() -> Server {
     )));
     sc.header_received = Some(http_api::streaming_routes);
     sc.reserved = Some(reserved_route);
-    sc.writes = Some(write_route);
+    sc.writes = Some(write_lane);
     sc.admission = Some(Admission {
         classify: http_api::admission_route,
         permits: http_api::admission_permits,
@@ -403,6 +410,32 @@ mod tests {
         let mut h = RequestHeader::new();
         h.parse(raw.as_bytes()).expect("a valid head");
         reserved_route(&h)
+    }
+
+    #[test]
+    fn test_writes_that_keep_their_worker_are_told_apart() {
+        for (method, target, lane) in [
+            ("PUT", "/kv/k", Lane::Write),
+            ("DELETE", "/kv/k", Lane::Write),
+            ("POST", "/api/items", Lane::Write),
+            ("PUT", "/api/items/1?x=1", Lane::Write),
+            ("DELETE", "/api/items", Lane::Write),
+            ("POST", "/api/tx/1/commit", Lane::Write),
+            ("POST", "/api/import", Lane::LongWrite),
+            ("POST", "/api/items/migrate", Lane::LongWrite),
+            ("PUT", "/api/security/user/bob/password", Lane::LongWrite),
+            ("GET", "/api/items", Lane::Plain),
+            ("POST", "/api/query", Lane::Plain),
+            ("POST", "/api/restore", Lane::Plain),
+            ("POST", "/api/tx/begin", Lane::Plain),
+            ("POST", "/save", Lane::Plain),
+        ] {
+            let mut h = RequestHeader::new();
+            let head =
+                format!("{method} {target} HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\n\r\n");
+            h.parse(head.as_bytes()).expect("a valid head");
+            assert_eq!(write_lane(&h), lane, "{method} {target}");
+        }
     }
 
     #[test]
