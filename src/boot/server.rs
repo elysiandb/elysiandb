@@ -283,6 +283,7 @@ fn administers(path: &[u8]) -> bool {
     [&b"/api/security/"[..], b"/api/acl/", b"/api/hook/"]
         .iter()
         .any(|root| path.starts_with(root))
+        && !path.ends_with(b"/migrate")
         && !path.contains(&b'%')
         && !path.windows(2).any(|w| w == b"//" || w == b"/.")
 }
@@ -451,6 +452,7 @@ mod tests {
             ("PUT", "/api/acl/bob/items", Lane::Write),
             ("PUT", "/api/acl/bob/items/default", Lane::Write),
             ("DELETE", "/api/hook/items/1", Lane::Write),
+            ("POST", "/api/acl/migrate", Lane::LongWrite),
             ("POST", "/api/security/../import", Lane::LongWrite),
             ("POST", "/api/acl/./x/y", Lane::LongWrite),
             ("POST", "/api/hook//x/y", Lane::LongWrite),
