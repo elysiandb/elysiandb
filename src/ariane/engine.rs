@@ -248,6 +248,10 @@ impl Bell {
         }
     }
 
+    pub(crate) fn withdraw_flush(&self) {
+        self.st.lock().flush = false;
+    }
+
     pub(crate) fn signal_flushed(&self) {
         let mut g = self.st.lock();
         g.flushed = g.flushed.wrapping_add(1);

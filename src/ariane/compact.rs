@@ -389,7 +389,9 @@ impl Engine {
                 {
                     self.log_checkpoint_failure(&err);
                 }
-                self.measure_dirty();
+                if self.measure_dirty() < self.dirty_flush_bytes() {
+                    self.bell.withdraw_flush();
+                }
                 self.signal_flushed();
                 false
             }
