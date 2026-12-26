@@ -428,7 +428,7 @@ fn test_a_read_passes_when_writes_outnumber_the_automatic_workers() {
 }
 
 #[test]
-fn test_a_read_waits_when_writes_that_keep_their_worker_hold_them_all() {
+fn test_a_read_passes_when_writes_that_keep_their_worker_hold_all_theirs() {
     let s = served(WorkerCount(0));
     for id in 0..WRITES {
         let mut document = Map::from([("id".to_string(), Value::String("d".to_string()))]);
@@ -443,21 +443,18 @@ fn test_a_read_waits_when_writes_that_keep_their_worker_hold_them_all() {
             )
         })
         .collect();
-    wait_for("the writes did not fill the workers", || {
+    let most = worker_limit() as i64 / 2;
+    wait_for("the writes did not take their workers", || {
         let view = s.running.server.path_view();
-        view.serving >= worker_limit() as i64 && view.queued + view.serving >= WRITES as i64
+        view.serving == most && view.queued + view.serving >= WRITES as i64
     });
     assert_eq!(s.running.server.parked_answers(), (0, 0));
 
-    let mut read = s.running.get("/api/items/seed");
-    read.set_read_timeout(Some(Duration::from_secs(1)))
-        .expect("read timeout");
-    assert!(read.read(&mut [0]).is_err());
+    let got = answer(&mut s.running.get("/api/items/seed"));
+    assert!(got.starts_with("HTTP/1.1 200 OK"), "{got}");
+    assert!(writes.iter().all(unanswered));
 
     drop(hold);
-    read.set_read_timeout(Some(PATIENCE)).expect("read timeout");
-    let got = answer(&mut read);
-    assert!(got.starts_with("HTTP/1.1 200 OK"), "{got}");
     for write in &mut writes {
         let got = answer(write);
         assert!(got.starts_with("HTTP/1.1 204"), "{got}");

@@ -239,6 +239,22 @@ fn reserved_route(h: &RequestHeader) -> bool {
     path == b"/health" || path == b"/ready"
 }
 
+fn write_route(h: &RequestHeader) -> bool {
+    if h.is_get() || h.is_head() || h.is_options() {
+        return false;
+    }
+    let uri = h.request_uri();
+    let path = match uri.iter().position(|&c| c == b'?') {
+        Some(i) => &uri[..i],
+        None => uri,
+    };
+    let reads = matches!(
+        path,
+        b"/api/query" | b"/api/security/login" | b"/api/security/logout" | b"/api/restore"
+    ) || path.starts_with(b"/api/tx/") && !path.ends_with(b"/commit");
+    !reads && (path.starts_with(b"/api/") || path.starts_with(b"/kv/"))
+}
+
 pub fn new_http_server() -> Server {
     let cfg = config();
 
@@ -247,6 +263,7 @@ pub fn new_http_server() -> Server {
     )));
     sc.header_received = Some(http_api::streaming_routes);
     sc.reserved = Some(reserved_route);
+    sc.writes = Some(write_route);
     sc.admission = Some(Admission {
         classify: http_api::admission_route,
         permits: http_api::admission_permits,

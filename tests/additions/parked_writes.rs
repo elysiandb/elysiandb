@@ -288,16 +288,21 @@ struct Served {
 }
 
 fn served(durability: &str, segment_size: Option<i64>) -> Served {
-    served_as(durability, segment_size, false)
+    served_as(durability, segment_size, false, -1)
 }
 
-fn served_as(durability: &str, segment_size: Option<i64>, users: bool) -> Served {
+fn served_as(
+    durability: &str,
+    segment_size: Option<i64>,
+    users: bool,
+    queue_timeout_ms: i64,
+) -> Served {
     let setup = crate::hook::setup_with(|cfg| {
         cfg.api.hooks.enabled = false;
         cfg.security.authentication.enabled = users;
         cfg.security.authentication.mode = "user".to_string();
         cfg.store.durability = durability.to_string();
-        cfg.server.http.queue_timeout_ms = -1;
+        cfg.server.http.queue_timeout_ms = queue_timeout_ms;
         cfg.server.http.max_request_body_mb = 32;
     });
     let disk = Arc::new(Disk::default());
@@ -603,7 +608,7 @@ fn test_a_shutdown_while_the_disk_fails_never_answers_success() {
 
 #[test]
 fn test_a_document_and_its_rights_survive_a_failing_disk_and_a_restart() {
-    let s = served_as("fsync", None, true);
+    let s = served_as("fsync", None, true, -1);
     let account = r#"{"username":"admin","password":"password-one"}"#;
     let login = answer(&mut send(&s, "POST", "/api/security/login", account));
     let session = login
@@ -746,6 +751,28 @@ fn test_a_large_parked_answer_reaches_a_client_that_reads_late() {
         got.len()
     );
     settled(&s);
+}
+
+#[test]
+fn test_no_write_is_refused_with_many_writers_on_a_held_disk() {
+    for writers in [200, 1000] {
+        let s = served_as("fsync", None, false, 0);
+        let hold = Hold::new(&s.disk);
+        let mut writes: Vec<TcpStream> = (0..writers)
+            .map(|id| send(&s, "PUT", &format!("/kv/k{id}"), "v"))
+            .collect();
+        parked(&s, writers);
+
+        drop(hold);
+        for write in &mut writes {
+            assert_eq!(
+                status(write),
+                "HTTP/1.1 204 No Content",
+                "{writers} writers"
+            );
+        }
+        settled(&s);
+    }
 }
 
 #[test]

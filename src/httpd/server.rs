@@ -25,7 +25,7 @@ use super::received::{MAX_RECEIVED_BYTES, Received, ReceivedHold};
 use super::request::{
     DEFAULT_MAX_REQUEST_BODY_SIZE, HeadError, MSG_REQUEST_TIMEOUT, RequestError, quiet_io,
 };
-use super::workers::{Overload, Pool, PoolView, RESERVE_WORKERS, Turn, pool, started_pool};
+use super::workers::{Job, Overload, Pool, PoolView, RESERVE_WORKERS, Turn, pool, started_pool};
 use crate::kv;
 use crate::log::{self, Logger, Throttle, ToValue, for_component};
 use crate::metrics::{self, PathTimes};
@@ -107,6 +107,7 @@ pub struct ServerConfig {
     pub handler: Handler,
     pub header_received: Option<HeaderReceived>,
     pub reserved: Option<Reserved>,
+    pub writes: Option<Reserved>,
     pub admission: Option<Admission>,
     pub workers: usize,
     pub queue_timeout: Duration,
@@ -138,6 +139,7 @@ impl ServerConfig {
             handler,
             header_received: None,
             reserved: None,
+            writes: None,
             admission: None,
             workers: 0,
             queue_timeout: Duration::ZERO,
@@ -663,6 +665,7 @@ enum Outcome {
     Deferred,
     Detached,
     Parked,
+    Queue(ConnState),
 }
 
 enum Filled {
@@ -952,6 +955,7 @@ impl ServerInner {
         st.reserved = false;
         st.hooked = false;
         st.whole = false;
+        st.inner.writes.store(false, Ordering::Relaxed);
     }
 
     fn hold_of<'a>(&self, st: &'a mut ConnState) -> &'a mut ReceivedHold {
@@ -1144,6 +1148,8 @@ impl ServerInner {
                 st.hooked = true;
             }
             st.reserved = self.cfg.reserved.is_some_and(|f| f(h));
+            let writes = self.cfg.writes.is_some_and(|f| f(h));
+            st.inner.writes.store(writes, Ordering::Relaxed);
             if h.may_continue() && st.interim.is_none() && !st.inner.write_deadline_passed() {
                 st.interim = Some(0);
             }
@@ -1673,9 +1679,12 @@ impl ServerInner {
             );
             return;
         }
-        let submitted = self.pool().submit_http(st, now, expires, |st| {
-            Box::new(move |turn| server.run_conn(st, &turn))
-        });
+        let wrap = |st: ConnState| -> Job { Box::new(move |turn| server.run_conn(st, &turn)) };
+        let submitted = if st.inner.writes.load(Ordering::Relaxed) {
+            self.pool().submit_http_write(st, now, expires, wrap)
+        } else {
+            self.pool().submit_http(st, now, expires, wrap)
+        };
         if let Err((st, overload)) = submitted {
             self.shed(st, overload);
         }
@@ -1825,6 +1834,7 @@ impl ServerInner {
             Outcome::Idle(st) => self.park_idle(st),
             Outcome::Partial(st) => self.park_partial(st),
             Outcome::Requeue(st) => self.requeue(st),
+            Outcome::Queue(st) => self.queue_behind(st),
             Outcome::Writing(st) => self.park_writing(st),
             Outcome::Behind(st) => self.park_behind(st),
             Outcome::Close(st) => self.close_conn(st),
@@ -1933,18 +1943,22 @@ impl ServerInner {
             Next::Close => self.close_conn(st),
             Next::Idle => self.park_idle(st),
             Next::Partial => self.park_partial(st),
-            Next::Ready => {
-                self.count_received(&mut st);
-                self.phases.workers.requeued.fetch_add(1, Ordering::Relaxed);
-                st.queued_at = Some(Instant::now());
-                let server = self.clone();
-                let reserved = st.reserved;
-                self.pool().submit(
-                    Box::new(move |turn| server.run_conn(st, &turn)),
-                    reserved,
-                    None,
-                );
-            }
+            Next::Ready => self.queue_behind(st),
+        }
+    }
+
+    fn queue_behind(self: &Arc<Self>, mut st: ConnState) {
+        self.count_received(&mut st);
+        self.phases.workers.requeued.fetch_add(1, Ordering::Relaxed);
+        st.queued_at = Some(Instant::now());
+        let server = self.clone();
+        let reserved = st.reserved;
+        let writes = st.inner.writes.load(Ordering::Relaxed);
+        let job: Job = Box::new(move |turn| server.run_conn(st, &turn));
+        if writes {
+            self.pool().submit_write(job, None);
+        } else {
+            self.pool().submit(job, reserved, None);
         }
     }
 
@@ -2096,6 +2110,7 @@ impl ServerInner {
         guard: &OpenGuard<'_>,
         serving: &ServingMark<'_>,
     ) -> Outcome {
+        let writing = st.inner.writes.load(Ordering::Relaxed);
         let name = self.server_name().to_string();
         let mut ctx = RequestCtx::new();
         ctx.attach(
@@ -2319,6 +2334,9 @@ impl ServerInner {
             }
             if reserve && !st.reserved {
                 return Outcome::Requeue(st);
+            }
+            if !writing && st.inner.writes.load(Ordering::Relaxed) {
+                return Outcome::Queue(st);
             }
         }
     }
