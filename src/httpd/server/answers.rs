@@ -272,7 +272,74 @@ impl Held {
 
 #[cfg(test)]
 mod tests {
+    use super::super::interim_tests::pair;
+    use super::super::{Server, ServerConfig, handler};
     use super::*;
+    use std::io::Read;
+    use std::sync::atomic::Ordering;
+
+    struct Braked(Instant);
+
+    impl Unsettled for Braked {
+        fn is_settled(&self) -> bool {
+            false
+        }
+
+        fn watch(&self, _: u64, _: Arc<dyn Outbox>) -> Option<Verdict> {
+            Some(Ok(()))
+        }
+
+        fn until(&self) -> Option<Instant> {
+            Some(self.0)
+        }
+
+        fn rescuer(&self) -> Rescue {
+            Box::new(|_, _, _| {})
+        }
+
+        fn wait(&self) -> Verdict {
+            Ok(())
+        }
+
+        fn finish(self: Box<Self>, _: &mut RequestCtx, _: Verdict) {}
+    }
+
+    #[test]
+    fn test_a_braked_answer_is_not_sent_before_its_pause_ends() {
+        let mut cfg = ServerConfig::new(handler(|_| {}));
+        cfg.workers = 1;
+        let server = Server::new(cfg).inner;
+        let (st, mut peer) = pair();
+        server.open.fetch_add(1, Ordering::SeqCst);
+        let mut ctx = RequestCtx::new();
+        ctx.set_body("later");
+        let hold = server.reserve_as(5, true).expect("room");
+        assert!(server.answers.admit(5));
+        let started = Instant::now();
+        let pause = Duration::from_millis(300);
+        server.answers.park(Held {
+            server: server.clone(),
+            st,
+            ctx,
+            write: Box::new(Braked(started + pause)),
+            shape: Shape {
+                connection_close: true,
+                write_timeout: Duration::from_secs(5),
+                times: PathTimes::default(),
+                write_from: started,
+                hijacked: false,
+                hijack_no_response: false,
+            },
+            hold,
+            size: 5,
+        });
+        let mut got = String::new();
+        peer.read_to_string(&mut got).expect("the answer");
+        assert!(started.elapsed() >= pause, "sent before its pause ended");
+        assert!(got.starts_with("HTTP/1.1 200 OK"), "{got}");
+        assert!(got.ends_with("later"), "{got}");
+        assert_eq!(server.answers.held(), (0, 0));
+    }
 
     #[test]
     fn test_answers_past_a_limit_are_not_taken() {

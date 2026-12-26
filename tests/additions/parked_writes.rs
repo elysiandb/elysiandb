@@ -677,6 +677,35 @@ fn test_a_request_sent_behind_a_parked_write_is_answered_after_it() {
 }
 
 #[test]
+fn test_a_large_parked_answer_reaches_a_client_that_reads_late() {
+    let s = served("fsync", None);
+    let hold = Hold::new(&s.disk);
+    let text = "x".repeat(12 << 20);
+    let document = format!(r#"{{"id":"big","text":"{text}"}}"#);
+    let mut late = send(&s, "POST", "/api/items", &document);
+    parked(&s, 1);
+    drop(hold);
+    wait_for("the answer was not left for the client to read", || {
+        s.running.server.path_view().writing == 1
+    });
+    assert_eq!(s.running.server.parked_answers(), (0, 0));
+
+    let mut small = send(&s, "PUT", "/kv/k", "v");
+    assert_eq!(status(&mut small), "HTTP/1.1 204 No Content");
+    let got = answer(&mut s.running.get("/api/items/seed"));
+    assert!(got.starts_with("HTTP/1.1 200 OK"), "{got}");
+
+    let got = answer(&mut late);
+    assert!(got.starts_with("HTTP/1.1 200 OK"));
+    assert!(
+        got.contains(&text),
+        "the answer was cut: {} bytes",
+        got.len()
+    );
+    settled(&s);
+}
+
+#[test]
 fn test_writes_past_the_unwritten_limit_wait_on_their_workers() {
     let s = served("fsync", None);
     let hold = Hold::new(&s.disk);
