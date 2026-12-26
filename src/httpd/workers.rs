@@ -739,6 +739,74 @@ mod shedding_tests {
     }
 
     #[test]
+    fn test_no_queued_job_is_left_behind_while_workers_are_free() {
+        let pool = Pool::new("test-worker", 1 << 20, 4, 1);
+        let (done, ran) = mpsc::channel::<()>();
+        let jobs = 2000;
+        std::thread::scope(|scope| {
+            for thread in 0..4 {
+                let done = done.clone();
+                let pool = &pool;
+                scope.spawn(move || {
+                    for job in 0..jobs / 4 {
+                        let done = done.clone();
+                        let run: Job = Box::new(move |_| {
+                            let _ = done.send(());
+                        });
+                        if (thread + job) % 3 == 0 {
+                            pool.submit(run, false, None);
+                        } else {
+                            pool.submit_write(run, None);
+                        }
+                        if job % 16 == 0 {
+                            std::thread::yield_now();
+                        }
+                    }
+                });
+            }
+        });
+        for job in 0..jobs {
+            assert_eq!(
+                ran.recv_timeout(Duration::from_secs(20)),
+                Ok(()),
+                "job {job} was left in a queue"
+            );
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while pool.view() != PoolView::default() {
+            assert!(Instant::now() < deadline, "the workers come back to rest");
+            std::thread::sleep(MS);
+        }
+    }
+
+    #[test]
+    fn test_the_reserve_serves_while_writes_and_other_jobs_hold_the_workers() {
+        let pool = Pool::new("test-worker", 1 << 20, 2, 1);
+        let write = block_write(&pool);
+        let other = block(&pool);
+        let (done, ran) = mpsc::channel::<&str>();
+        let health = done.clone();
+        pool.submit(
+            Box::new(move |turn| {
+                let _ = health.send(if turn.reserve { "health" } else { "busy" });
+            }),
+            true,
+            None,
+        );
+        let patience = Duration::from_secs(20);
+        assert_eq!(ran.recv_timeout(patience), Ok("health"));
+        pool.submit_write(
+            Box::new(move |turn| {
+                let _ = done.send(if turn.expired { "expired" } else { "run" });
+            }),
+            Some(Instant::now() + 20 * MS),
+        );
+        assert_eq!(ran.recv_timeout(patience), Ok("expired"));
+        write.send(()).expect("release the write");
+        other.send(()).expect("release the other job");
+    }
+
+    #[test]
     fn test_requests_taken_once_expired_leave_the_http_queue() {
         let pool = Pool::new("test-worker", 1 << 20, 1, 1);
         let release = block(&pool);
