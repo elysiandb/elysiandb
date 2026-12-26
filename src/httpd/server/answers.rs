@@ -10,7 +10,7 @@ use crate::globals::procs;
 use crate::gocompat::errors::BoxError;
 use crate::journal::{Outbox, Verdict};
 use crate::metrics::PathTimes;
-use crate::sync::{Condvar, Mutex, MutexGuard, spawn_with_stack};
+use crate::sync::{Condvar, Mutex, MutexGuard, panic_message, spawn_with_stack};
 
 const PARKED_LIMIT: usize = 4096;
 const PARKED_BYTES_LIMIT: usize = 32 << 20;
@@ -201,10 +201,10 @@ impl Answers {
         state.count -= 1;
         state.bytes -= held.size;
         drop(state);
-        if catch_unwind(AssertUnwindSafe(|| held.answer(verdict))).is_err() {
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| held.answer(verdict))) {
             http_log().error(
                 "a response stopped on a panic, its connection is closed",
-                &[],
+                crate::kv!["panic" => panic_message(payload.as_ref())],
             );
         }
         self.state.lock()
