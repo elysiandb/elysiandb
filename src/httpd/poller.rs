@@ -139,8 +139,10 @@ impl<T: Parked> Poller<T> {
                 None => Ok(()),
             };
         }
+        let wakes = !reg.held.is_empty()
+            || deadline.is_some_and(|d| reg.deadlines.first() == Some(&(d, token)));
         drop(reg);
-        if deadline.is_some() {
+        if wakes {
             self.wake();
         }
         Ok(())
@@ -486,6 +488,65 @@ mod tests {
 
         std::thread::sleep(STOP_TICK * 4);
         assert_eq!(r.seen.rounds.load(Ordering::SeqCst), 0);
+    }
+
+    fn quiet(id: usize) -> (Waiting, TcpStream) {
+        let ln = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let peer = TcpStream::connect(ln.local_addr().expect("local addr")).expect("connect");
+        let (stream, _) = ln.accept().expect("accept");
+        let conn = Waiting {
+            id,
+            stream: Some(stream),
+        };
+        (conn, peer)
+    }
+
+    #[test]
+    fn test_a_deadline_wakes_the_poller_only_when_nearest_or_while_requests_are_held() {
+        let p = poller();
+        let now = Instant::now();
+        let mut peers = Vec::new();
+        let mut register = |id: usize, after: Option<u64>| {
+            let (conn, peer) = quiet(id);
+            peers.push(peer);
+            let deadline = after.map(|s| now + Duration::from_secs(s));
+            assert!(p.register(conn, deadline, None).is_ok());
+            let woken = p.woken();
+            p.wake.drain();
+            woken
+        };
+
+        assert!(!register(0, None));
+        assert!(register(1, Some(60)));
+        assert!(!register(2, Some(90)));
+        assert!(!register(3, Some(60)));
+        assert!(!register(4, None));
+        assert!(register(5, Some(30)));
+
+        hold(&p, 6, None, now);
+        assert!(register(7, Some(90)));
+        assert!(register(8, None));
+    }
+
+    #[test]
+    fn test_a_nearer_deadline_registered_while_the_poller_sleeps_expires_in_time() {
+        let r = Running::start(poller(), true);
+        let (far, _far_peer) = quiet(1);
+        let now = Instant::now();
+        assert!(
+            r.poller
+                .register(far, Some(now + Duration::from_secs(60)), None)
+                .is_ok()
+        );
+        std::thread::sleep(STOP_TICK * 2);
+
+        let (near, _near_peer) = quiet(2);
+        let soon = Instant::now() + Duration::from_millis(50);
+        assert!(r.poller.register(near, Some(soon), None).is_ok());
+        wait_for("the nearer deadline expires", || {
+            !r.seen.expired.lock().is_empty()
+        });
+        assert_eq!(*r.seen.expired.lock(), [2]);
     }
 
     fn with_input(id: usize) -> (Waiting, TcpStream) {
