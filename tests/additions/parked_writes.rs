@@ -870,6 +870,12 @@ fn test_without_schemas_a_document_named_schema_is_an_ordinary_write() {
 }
 
 fn created_by_an_admin(s: &Served) -> TcpStream {
+    let conn = create_as_an_admin(s, r#"{"fields":{}}"#);
+    parked(s, 1);
+    conn
+}
+
+fn create_as_an_admin(s: &Served, body: &str) -> TcpStream {
     let account = r#"{"username":"admin","password":"password-one"}"#;
     let login = answer(&mut send(s, "POST", "/api/security/login", account));
     let session = login
@@ -877,14 +883,11 @@ fn created_by_an_admin(s: &Served) -> TcpStream {
         .find_map(|line| line.strip_prefix("Set-Cookie: "))
         .and_then(|value| value.split(';').next())
         .expect("a session");
-    let body = r#"{"fields":{}}"#;
     let request = format!(
         "POST /api/films/create HTTP/1.1\r\nHost: h\r\nConnection: close\r\nCookie: {session}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
-    let conn = s.running.send(request.as_bytes());
-    parked(s, 1);
-    conn
+    s.running.send(request.as_bytes())
 }
 
 #[test]
@@ -912,6 +915,32 @@ fn test_a_type_on_the_disk_is_audited_even_if_its_rights_are_not() {
         drop(hold);
     });
     assert_eq!(lines.matches("entity type created").count(), 1, "{lines}");
+    settled(&s);
+}
+
+#[test]
+fn test_a_type_written_on_its_worker_is_audited_even_if_its_rights_are_not_stored() {
+    let s = served_as("fsync", None, true, -1, true);
+    let body = format!(
+        r#"{{"fields":{{"{}":{{"type":"string"}}}}}}"#,
+        "f".repeat(17 << 20)
+    );
+    let lines = logged_by(|| {
+        s.disk.fail_after_one_more_sync();
+        let got = answer(&mut create_as_an_admin(&s, &body));
+        assert!(
+            got.starts_with("HTTP/1.1 503"),
+            "{}",
+            &got[..got.len().min(200)]
+        );
+        s.disk.set(false, false);
+    });
+    assert_eq!(
+        lines.matches("entity type created").count(),
+        1,
+        "{} bytes of log lines",
+        lines.len()
+    );
     settled(&s);
 }
 
