@@ -1036,7 +1036,7 @@ mod shedding_tests {
                 let _ = wait.recv();
             }),
             Lane::Write,
-            Some(Instant::now() + patience),
+            None,
         );
         let (done, ran) = mpsc::channel::<bool>();
         pool.submit_write(
