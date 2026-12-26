@@ -537,14 +537,15 @@ fn run(shared: &Shared, slot: Option<usize>) {
     let mut wrote = Lane::Plain;
     loop {
         let mut st = shared.state.lock();
-        st.finish(std::mem::take(&mut wrote));
+        let freed = std::mem::take(&mut wrote);
+        st.finish(freed);
         let (job, expired) = loop {
             if st.closed {
                 return;
             }
             if let Some(job) = st.reserved.pop_front() {
                 if slot.is_some()
-                    && st.may_write()
+                    && (!st.ordinary.is_empty() || st.may_write())
                     && let Some(other) = st.idle.pop()
                 {
                     shared.wake[other].notify_one();
@@ -562,7 +563,8 @@ fn run(shared: &Shared, slot: Option<usize>) {
                     st.write_turn = lane == Lane::Plain;
                     st.start(lane);
                     wrote = lane;
-                    if (!st.ordinary.is_empty() || st.may_write())
+                    if freed != Lane::Plain
+                        && st.may_write()
                         && let Some(other) = st.idle.pop()
                     {
                         shared.wake[other].notify_one();
@@ -953,6 +955,51 @@ mod shedding_tests {
             None,
         );
         assert_eq!(ran.recv_timeout(Duration::from_secs(20)), Ok(()));
+    }
+
+    fn pool_with_sleepers() -> Pool {
+        let pool = Pool::start(4, 0, |_, _| true);
+        pool.shared.state.lock().idle = vec![1, 2, 3];
+        pool
+    }
+
+    fn closing(pool: &Pool) -> Job {
+        let shared = pool.shared.clone();
+        Box::new(move |_| shared.state.lock().closed = true)
+    }
+
+    fn queued(job: Job) -> Waiting {
+        Waiting {
+            job,
+            expires: None,
+            http: false,
+        }
+    }
+
+    #[test]
+    fn test_taking_a_read_wakes_no_other_worker() {
+        let pool = pool_with_sleepers();
+        {
+            let mut st = pool.shared.state.lock();
+            st.ordinary.push_back(queued(Box::new(|_| {})));
+            st.ordinary.push_back(queued(closing(&pool)));
+        }
+        run(&pool.shared, Some(0));
+        assert_eq!(pool.shared.state.lock().idle, [1, 2, 3]);
+    }
+
+    #[test]
+    fn test_a_health_check_wakes_a_worker_for_the_work_it_passes() {
+        for lane in [Lane::Plain, Lane::Write] {
+            let pool = pool_with_sleepers();
+            {
+                let mut st = pool.shared.state.lock();
+                st.reserved.push_back(closing(&pool));
+                st.parts(lane).0.push_back(queued(Box::new(|_| {})));
+            }
+            run(&pool.shared, Some(0));
+            assert_eq!(pool.shared.state.lock().idle, [1, 2], "{lane:?}");
+        }
     }
 
     #[test]
